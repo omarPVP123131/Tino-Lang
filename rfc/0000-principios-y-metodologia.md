@@ -1,6 +1,6 @@
 # RFC 0000 — Principios y metodología de trabajo
 
-- **Estado:** aprobado
+- **Estado:** borrador
 - **Fecha:** 2026-12-21
 - **Decide:** cómo se diseña, aprueba, verifica y registra el lenguaje. No define el lenguaje.
 
@@ -20,9 +20,15 @@
 | Primera versión | Herramientas de terminal y cálculo en Linux x86-64: una plataforma bien hecha antes que muchas. |
 | Sintaxis | Menos símbolos, más claridad: la sangría se queda y los símbolos difíciles se vuelven palabras o se reducen. La forma exacta se define en su RFC. |
 | Palabras reservadas | Solo las que hagan falta: si una palabra hace el código más claro (sobre todo en contratos), se reserva. |
-| Idioma | Regla estricta: **todo el código en inglés** — palabras del lenguaje, identificadores y biblioteca, tanto en el compilador como en los programas Tino. En español solo comentarios y documentación; los mensajes de error, en español. |
+| Idioma | Regla estricta: **todo el código y los mensajes de error en inglés** (compilador y programas Tino). Comentarios del compilador en español (cómo se hizo). Documentación en **paridad**: siempre español e inglés, los dos al día. |
 | Concurrencia | La garantía (sin carreras) es de la primera versión; el modelo se diseña en su RFC propio, después del núcleo. |
-| Bibliotecas de C | No entran en la primera versión; se estudian en un RFC posterior. |
+| Bibliotecas de C | No entran en la primera versión; se estudian en un RFC posterior. || Certificado (mecanismo) | Lanzador verificador: el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; `tino run` e `tino install` siempre verifican. |
+| Concurrencia (modelo) | Híbrido desde la primera versión: permisos de dueño para compartir memoria y canales para mensajería. |
+| Módulos | Varios archivos con `use "ruta.tino"`; sin gestor de paquetes y sin red. |
+| Funciones anónimas | Literales de función sin nombre (misma forma que una definición, sin `fn` ni flechas), para `map`/`sort` desde la v1; se formalizan en el RFC 0003. |
+| Números | `Int` con tamaño probado: 1/2/4/8 bytes según el conjunto que demuestre el compilador; `Real` = doble IEEE-754. |
+| Mensajes de error | Estilo rustc: qué pasó, en qué línea, qué regla se incumple, cómo arreglarlo y un ejemplo — en inglés. |
+| Documentación | El `.tex` se trabaja en paralelo con los RFC, como artículo científico; paridad permanente: cada documento en español y en inglés. |
 
 ## 2. Principios
 
@@ -40,7 +46,7 @@
 
 **P7 — Español.** Los RFC, los mensajes de error y la documentación están en español (como los compiladores existentes).
 
-**P8 — Inglés estricto en el código.** Todo el código va en inglés: palabras del lenguaje, identificadores y biblioteca — tanto el del compilador como los programas en Tino. En español solo: comentarios, documentación y mensajes de error. Regla estricta.
+**P8 — Inglés estricto en el código y en los errores.** Todo el código va en inglés: palabras del lenguaje, identificadores y biblioteca — tanto el del compilador como los programas en Tino — y también los mensajes de error. En español: los comentarios del compilador, que explican cómo se hizo. La documentación es **bilingüe con paridad**: cada documento existe en español y en inglés, los dos al día. Regla estricta.
 
 ## 3. Metodología de trabajo
 
@@ -52,6 +58,7 @@ tino-lang/
   spec/                 el intérprete de referencia (Python, solo biblioteca estándar)
   src/                  el compilador nuevo (Rust) — solo después de un RFC aprobado
   pruebas/              las pruebas que exigen los criterios de aceptación
+  investigacion/       el artículo científico en .tex — español e inglés en paridad
 ```
 
 ### 3.2 Plantilla de cada RFC
