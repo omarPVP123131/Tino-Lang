@@ -58,6 +58,16 @@ Nada más. Un programa no puede "caerse sin decir nada", ni escribir basura, ni 
 
 **Lo que todavía no se decide aquí** (se cierra en sus RFC): las palabras de los contratos (`requires`/`ensures` son las candidatas, 0005), los nombres de la biblioteca (`print`, `push`…, 0008) y la confirmación de los tipos base `Int`, `Real`, `Bool`, `Text` (0002).
 
+**Hola mundo** — el programa entero, sin nada más:
+
+```tino
+# Comentarios en español; el código, en inglés.
+main()
+  print("hello, world")
+```
+
+`main()` es donde empieza el programa: el compilador la busca y ejecuta su bloque (la regla exacta, en el RFC 0003). Ni imports, ni paquetes, ni llaves.
+
 Ejemplo completo — *las reglas exactas de cada línea van en los RFC 0002 a 0004*:
 
 ```tino
