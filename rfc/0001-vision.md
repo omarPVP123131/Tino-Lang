@@ -36,7 +36,7 @@ Nada más. Un programa no puede "caerse sin decir nada", ni escribir basura, ni 
 
 **Lo que no se toca:** la sangría es la estructura — sin llaves, sin punto y coma, sin flechas.
 
-**Principio de la reducción:** se quedan los símbolos que son matemática (`|` unión, `..` rangos, `==`, `<>`, corchetes); los que no se leen en voz alta se vuelven palabras. Las palabras de la biblioteca (`print`, `push`) no se reservan: son nombres comunes, como los tipos.
+**Principio de la reducción:** se quedan los símbolos que son matemática (`|` unión, `&` intersección, `..` rangos, `==`, `<>`, corchetes); los que no se leen en voz alta se vuelven palabras. Las palabras de la biblioteca (`print`, `push`) no se reservan: son nombres comunes, como los tipos.
 
 **Las palabras propuestas** — reservadas solo estas; cada una con su porqué:
 
@@ -122,9 +122,42 @@ scores: [Text: Int] = ["ana": 10]      # mapa
 maybe: Age or none = none              # opcional
 ```
 
+### El álgebra que se usa
+
+| Operación | Cómo se escribe | Ejemplo |
+|---|---|---|
+| Unión | `A \| B` | `Color = Red \| Green \| Blue`, `Age or none` |
+| Intersección | `A & B` | `Small = Even & 0..10` |
+| Producto | `(A, B)` | `Point = (Real, Real)`: todas las combinaciones |
+| Comprensión | `x: T where P` | `Even = n: Int where n % 2 == 0` |
+| Rangos | `a..b` | `0..150` |
+| Pertenencia | `v in T` | `if x in Even` — si la pertenencia no se puede demostrar, se revisa al correr y falla con mensaje |
+| Subconjunto | lo demuestra el compilador | `Age` se acepta donde se pide `Int` porque `Age ⊆ Int`; sin esa prueba, no compila |
+| Conjunto vacío | `Never` | si un programa exige un valor de `Never`, no compila: es una demostración por absurdo |
+
+El complemento (`not A`) queda fuera de la primera versión: necesita un universo explícito; dentro de un conjunto se escribe con `where not (…)`.
+
+**Esta tabla es el corazón matemático:** subtipado = subconjunto, comprobación de tipos = pertenencia, y el compilador actúa como demostrador de subconjuntos en el fragmento decidible (rangos, variantes, predicados simples).
+
 Lo que se demuestra en compilación no se revisa al correr; lo que no se puede demostrar y es inevitable (un índice de una lista, un desbordamiento, dividir entre cero) **falla con mensaje**, nunca en silencio. Ese es el contrato de los números: **o cabe o se dice**.
 
-## 5. La memoria: dueño único por bloque
+## 5. Qué paradigma es Tino
+
+**Imperativo estructurado, con contratos y tipos-conjunto.** No es orientado a objetos, no es funcional puro, no es lógico. Cada pieza se elige por uno de tus cuatro objetivos:
+
+| Pieza | De dónde viene | Para qué |
+|---|---|---|
+| Imperativo: variables, bucles, bloques | C | velocidad y compilación rápida — el programador manda, sin máquinas ocultas |
+| Contratos en las firmas | Eiffel (design by contract) | seguridad en la interfaz: demostrar o no compilar |
+| Tipos-conjunto con álgebra | sello propio (§4) | comprobación matemática: subtipado = subconjunto |
+| Dueño único por bloque | sello propio (§6) | memoria sin fugas y concurrencia sin carreras |
+| Funciones como valores, captura por copia (propuesta) | funcional, con mesura | escribir `map` y `filter` sin punteros colgando; la forma de las funciones anónimas se cierra en el RFC 0003 |
+
+**Sin clases ni herencia:** las estructuras son datos y las funciones son funciones; los métodos de la biblioteca son funciones comunes con el receptor de más. La herencia abriría conjuntos que los tipos-conjunto mantienen cerrados.
+
+**Sin actores ni hilos sueltos:** la concurrencia (RFC 0007) hereda la misma regla de siempre — compartir solo con permiso comprobable.
+
+## 6. La memoria: dueño único por bloque
 
 - **Un dueño por valor.** Sin colector de basura; nadie comparte lo que no deba.
 - **Se libera al salir del bloque donde nació** — la regla es local y se puede demostrar: no hay fugas ni dobles liberaciones.
@@ -133,9 +166,9 @@ Lo que se demuestra en compilación no se revisa al correr; lo que no se puede d
 
 Los detalles y sus demostraciones: RFC 0004 (memoria).
 
-## 6. Las dos innovaciones
+## 7. Las dos innovaciones
 
-### 6.1 Contratos en las firmas (RFC 0005)
+### 7.1 Contratos en las firmas (RFC 0005)
 
 Quien escribe una función escribe lo que asume y lo que garantiza, en la firma:
 
@@ -148,11 +181,11 @@ withdraw(change balance: Int, amount: Int): Int
 
 **Regla elegida:** si el compilador **no demuestra** que se cumplen, **no compila**. Los contratos nunca se revisan en ejecución: cero sorpresas, cero costo al correr. (Qué cuenta como "demostración" y qué hace el compilador cuando no puede — se diseña en el RFC 0005.)
 
-### 6.2 Certificado de compilación (RFC 0006)
+### 7.2 Certificado de compilación (RFC 0006)
 
 Cada binario sale con un **certificado** que lo ata a las reglas de su RFC, y un **verificador independiente** —escrito contra las reglas, no contra el compilador— lo valida **antes de que el binario pueda ejecutarse**. No se confía en el compilador: se comprueba. (Cómo se consigue esa obligación en Linux sin tocar el kernel: se diseña en el RFC 0006.)
 
-## 7. Garantías de la primera versión
+## 8. Garantías de la primera versión
 
 | Garantía | Cómo se comprueba (en su RFC) |
 |---|---|
@@ -161,7 +194,7 @@ Cada binario sale con un **certificado** que lo ata a las reglas de su RFC, y un
 | Números siempre definidos: o caben o fallan mostrando la operación | pruebas de desbordes en los bordes |
 | Concurrencia sin carreras: compartir solo con permiso comprobable | reglas del RFC 0007 + pruebas con hilos |
 
-## 8. Alcance de la primera versión
+## 9. Alcance de la primera versión
 
 **Sí:** terminal, cálculos, texto, archivos, simulaciones; concurrencia; Linux x86-64; binarios estáticos.
 
@@ -169,7 +202,7 @@ Cada binario sale con un **certificado** que lo ata a las reglas de su RFC, y un
 
 **Herramientas:** el compilador nuevo en Rust, cero dependencias; el intérprete de referencia en Python (solo biblioteca estándar); las pruebas, en Python.
 
-## 9. Mapa de RFCs
+## 10. Mapa de RFCs
 
 | RFC | Tema | Estado |
 |---|---|---|
@@ -183,7 +216,7 @@ Cada binario sale con un **certificado** que lo ata a las reglas de su RFC, y un
 | 0007 | Concurrencia sin carreras | por escribir |
 | 0008… | Biblioteca, C, plataformas, red | por escribir |
 
-## 10. Defectos de Tino que hay que corregir (catálogo)
+## 11. Defectos de Tino que hay que corregir (catálogo)
 
 Pendientes de dueño — cada uno se asigna al RFC que lo arregle:
 
@@ -195,14 +228,14 @@ Pendientes de dueño — cada uno se asigna al RFC que lo arregle:
 6. Faltan: funciones sin nombre, más de una plataforma, red.
 7. Copias invisibles (`ys = xs` copia aunque nadie cambie) — tema de semántica/rendimiento para el RFC 0004.
 
-## 11. Criterios de aceptación de este RFC
+## 12. Criterios de aceptación de este RFC
 
 - [ ] Tú lo apruebas: estado `aprobado` en un commit aparte.
-- [ ] Cada tema del mapa (§9) tiene su RFC y ningún tema se queda sin dueño.
-- [ ] Los ejemplos (§3, §4, §6) marcan claramente qué es decisión tomada y qué es propuesta abierta.
+- [ ] Cada tema del mapa (§10) tiene su RFC y ningún tema se queda sin dueño.
+- [ ] Los ejemplos (§3, §4, §7) marcan claramente qué es decisión tomada y qué es propuesta abierta.
 - [ ] No contradice nada del RFC 0000.
-- [ ] Cada defecto del catálogo (§10) está asignado a un RFC.
+- [ ] Cada defecto del catálogo (§11) está asignado a un RFC.
 
-## 12. Fuera de alcance de este RFC
+## 13. Fuera de alcance de este RFC
 
 Las reglas matemáticas (van en 0002–0007), la forma final de la sintaxis, el diseño de contratos, certificado y concurrencia, y cualquier implementación.
