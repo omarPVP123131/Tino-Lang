@@ -1,6 +1,6 @@
 # RFC 0000 — Principios y metodología de trabajo
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** cómo se diseña, aprueba, verifica y registra el lenguaje. No define el lenguaje.
 
