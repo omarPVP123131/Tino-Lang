@@ -18,6 +18,11 @@
 | Garantías de la primera versión | Errores siempre con mensaje, memoria sin fugas, números siempre definidos y concurrencia sin carreras desde el inicio. |
 | Nombre | Tino. |
 | Primera versión | Herramientas de terminal y cálculo en Linux x86-64: una plataforma bien hecha antes que muchas. |
+| Sintaxis | Menos símbolos, más claridad: la sangría se queda y los símbolos difíciles se vuelven palabras o se reducen. La forma exacta se define en su RFC. |
+| Palabras reservadas | Solo las que hagan falta: si una palabra hace el código más claro (sobre todo en contratos), se reserva. |
+| Idioma del código | Regla estricta: identificadores, palabras reservadas y biblioteca en inglés; en español solo comentarios y documentación. Los mensajes de error, en español. |
+| Concurrencia | La garantía (sin carreras) es de la primera versión; el modelo se diseña en su RFC propio, después del núcleo. |
+| Bibliotecas de C | No entran en la primera versión; se estudian en un RFC posterior. |
 
 ## 2. Principios
 
@@ -34,6 +39,8 @@
 **P6 — Innovación obligatoria.** Además de corregir los defectos de Tino, el lenguaje tiene que incluir las dos innovaciones elegidas: contratos en las firmas y certificado de compilación.
 
 **P7 — Español.** Los RFC, los mensajes de error y la documentación están en español (como los compiladores existentes).
+
+**P8 — Inglés en el código, español en los comentarios.** Identificadores, palabras reservadas y la biblioteca van en inglés; comentarios y documentación, en español; los mensajes de error, en español. Regla estricta.
 
 ## 3. Metodología de trabajo
 
@@ -84,17 +91,23 @@ Cada RFC trae su lista. Si se puede automatizar, es un test que pasa o no pasa; 
 
 ## 5. Orden propuesto de los siguientes RFC
 
-1. **RFC 0001 — Visión y núcleo:** la idea completa del lenguaje (qué es un programa, valores, tipos como conjuntos, funciones, memoria por bloque, sintaxis) con sus reglas.
-2. **RFC 0002 — Contratos en las firmas.**
-3. **RFC 0003 — Certificado de compilación.**
-4. **RFC 0004…** biblioteca, concurrencia, plataformas, según lo que priorices.
+1. **RFC 0001 — Visión:** la idea completa con ejemplos — identidad, sintaxis, tipos, memoria, garantías, contratos, certificado, alcance — y el mapa de los RFC siguientes. Es el mapa; no crea reglas.
+2. **RFC 0002 — Valores, tipos y expresiones:** sus reglas matemáticas y criterios.
+3. **RFC 0003 — Funciones, control y errores:** sus reglas y criterios.
+4. **RFC 0004 — Memoria:** dueño único por bloque, sus reglas y criterios.
+5. **RFC 0005 — Contratos en las firmas.**
+6. **RFC 0006 — Certificado de compilación.**
+7. **RFC 0007 — Concurrencia sin carreras.**
+8. **RFC 0008…** biblioteca, bibliotecas de C, plataformas, según prioridad.
+
+El núcleo va en tres RFC (0002 a 0004) para que cada uno se pueda revisar completo. Los números se ajustan si cambia el orden; lo que no cambia: nada se implementa sin su RFC aprobado.
 
 ## 6. Criterios de aceptación de este RFC
 
 - [ ] El repo `tino-lang` existe con git y este archivo está en un commit propio.
 - [ ] Los md5 de los dos compiladores congelados quedan registrados en el anexo A y no vuelven a cambiar.
 - [ ] Tú lo apruebas: el estado pasa a `aprobado` en un commit aparte.
-- [ ] Antes de escribir cualquier código del compilador nuevo, existe el RFC 0001 aprobado.
+- [ ] Antes de escribir cualquier código del compilador nuevo, existe el RFC 0001 aprobado y, para cada área, su RFC de reglas aprobado.
 
 ## 7. Fuera de alcance de este RFC
 
