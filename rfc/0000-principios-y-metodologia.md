@@ -20,7 +20,7 @@
 | Primera versión | Herramientas de terminal y cálculo en Linux x86-64: una plataforma bien hecha antes que muchas. |
 | Sintaxis | Menos símbolos, más claridad: la sangría se queda y los símbolos difíciles se vuelven palabras o se reducen. La forma exacta se define en su RFC. |
 | Palabras reservadas | Solo las que hagan falta: si una palabra hace el código más claro (sobre todo en contratos), se reserva. |
-| Idioma | Regla estricta para el **compilador**: su código fuente en inglés, sus comentarios y documentación en español. **No aplica al lenguaje**: las palabras de Tino (clave, identificadores, biblioteca) se proponen con justificación y las eliges tú — propuesta en el RFC 0001 §3. Los mensajes de error, en español. |
+| Idioma | Regla estricta: **todo el código en inglés** — palabras del lenguaje, identificadores y biblioteca, tanto en el compilador como en los programas Tino. En español solo comentarios y documentación; los mensajes de error, en español. |
 | Concurrencia | La garantía (sin carreras) es de la primera versión; el modelo se diseña en su RFC propio, después del núcleo. |
 | Bibliotecas de C | No entran en la primera versión; se estudian en un RFC posterior. |
 
@@ -40,7 +40,7 @@
 
 **P7 — Español.** Los RFC, los mensajes de error y la documentación están en español (como los compiladores existentes).
 
-**P8 — Inglés en el código del compilador.** El código fuente del compilador va en inglés; sus comentarios y documentación, en español. Esta regla es para escribir el compilador, **no para el lenguaje**: las palabras de Tino se proponen con justificación y las eliges tú (propuesta en el RFC 0001 §3). Los mensajes de error, en español.
+**P8 — Inglés estricto en el código.** Todo el código va en inglés: palabras del lenguaje, identificadores y biblioteca — tanto el del compilador como los programas en Tino. En español solo: comentarios, documentación y mensajes de error. Regla estricta.
 
 ## 3. Metodología de trabajo
 
