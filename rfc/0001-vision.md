@@ -30,57 +30,83 @@ Las reglas futuras se apoyan en tres observables, y solo en tres:
 
 Nada más. Un programa no puede "caerse sin decir nada", ni escribir basura, ni cambiar el mundo fuera de lo que sus reglas permiten.
 
-## 3. La forma del código (propuesta, no cerrada)
+## 3. La forma del código (mi diseño — tú lo juzgas)
 
-**Dirección elegida:** la sangría se queda; los símbolos difíciles se vuelven palabras o se reducen; palabras reservadas **solo las necesarias**, en inglés; comentarios en español (regla estricta, P8).
+**Lo que no se toca:** la sangría es la estructura — sin llaves, sin punto y coma, sin flechas.
 
-Ejemplo de dirección — *la forma final se cierra en los RFC 0002 a 0004, constructo por constructo*:
+**Principio de la reducción:** se quedan los símbolos que son matemática (`|` unión, `..` rangos, `==`, `<>`, corchetes); los que no se leen en voz alta se vuelven palabras. Las palabras de la biblioteca (`escribe`, `lee`, `agrega`) no se reservan: son nombres comunes, como los tipos.
+
+**Las palabras propuestas** — reservadas solo estas; cada una con su porqué:
+
+| Palabra | Sustituye a | Por qué esta y no otra |
+|---|---|---|
+| `si` / `sino` | `?` / `\|` | el par natural del español; 2 y 4 letras |
+| `para` … `en` | `@ i: …`, `@ x: …` | dice la frase completa: "para x en la lista" |
+| `mientras` | `@ cond` | directa; completa el par con `para` |
+| `devuelve` | `<-` | dice lo que hace; la última línea sigue dando el resultado sin palabra |
+| `rompe` / `sigue` | `<- @` / `-> @` | dos verbos cortos en vez de dos flechas |
+| `cambia` | `!` | el permiso dicho en palabras, igual en la firma y en la llamada |
+| `según` … `otro` | `? valor` con casos | los casos se leen como lista y agotan el conjunto — por eso se pueden comprobar |
+| `donde` | `?` de los conjuntos | `Par = n: Int donde n % 2 == 0` se lee solo |
+| `no` | `~` | se entiende sin explicación |
+| `o` | `??` y el tipo `T?` | una palabra para las dos alternativas: `lee() o ""`, `Edad o nada` |
+
+**Catorce palabras para todo el núcleo** (más `exige`/`garantiza` cuando lleguen los contratos). Para comparar: Python tiene 35 y Rust pasa de 50.
+
+**Lo que todavía no se decide aquí** (se cierra en sus RFC): los conectores booleanos (`y`/`o` chocan con las variables `x`, `y`), el nombre del punto de entrada (`principal` es el candidato), las palabras de los contratos (0005), los nombres de los tipos base (`Int`, `Real`, `Bool`, `Text` se quedan si no encuentras mejor, 0002) y la biblioteca en español (0008).
+
+Ejemplo completo — *las reglas exactas de cada línea van en los RFC 0002 a 0004*:
 
 ```tino
-# Los comentarios en español; todo lo demás, en inglés.
+# Los comentarios, en español. Las palabras de Tino, también.
 
-fn average(xs: [Real]) -> Real
-  mut total: Real = 0.0        # antes: total!: Real = 0.0
-  for x in xs                  # antes: @ x: xs
+promedio(xs: [Real]): Real
+  total: Real = 0.0
+  para x en xs
     total = total + x
-  return total / xs.len        # antes: el último valor y <- para salir antes
+  total / xs.len                 # la última línea es el resultado
 
-Age = 0..150                   # un tipo es un conjunto (no cambia)
-Color = Red | Green | Blue     # variantes; nombres en inglés
+Edad = 0..150                     # un tipo es un conjunto
+Color = Rojo | Verde | Azul
+Par = n: Int donde n % 2 == 0     # "enteros donde n % 2 == 0"
 
-fn main()
-  ages: [Age] = [21, 30, 45]
-  print(average([1.0, 2.0, 3.0]), ages.len)
+mostrar(c: Color, edad: Edad)
+  escribe(c, edad)
+
+contar(cambia n: Int)             # este parámetro, con permiso de cambio
+  n = n + 1
+
+principal()
+  edades: [Edad] = [21, 30, 45]
+  mostrar(Verde, 30)
+  c: Int = 0
+  contar(cambia c)                # doy el permiso en la llamada
+  r = si edades.len > 2           # el si también sirve para dar valor
+        promedio([1.0, 2.0, 3.0])
+      sino
+        0.0
+  según c                         # los casos agotan el conjunto
+    0
+      escribe("cero")
+    1
+      escribe("uno")
+    otro
+      escribe("otro")
+  escribe(r, c)
 ```
-
-Tabla de símbolos → palabras: **abierta**, se cierra en los RFC de reglas.
-
-| Hoy en Tino | Candidato | Nota |
-|---|---|---|
-| `?` condición | `if` | |
-| `\|` otro caso | `else` | |
-| `->` resultado de una rama | `then` / dejar `->` | |
-| `<-` salir antes | `return` | el último valor sigue siendo el resultado |
-| `@` repetir | `for` / `while` | |
-| `!` puede cambiar | `mut` | en la firma y en la declaración |
-| `<<` agregar | método `push` o palabra | |
-| `??` alternativa | `or` | |
-| `<>` distinto | `!=` o `<>` | se decide con la sintaxis |
-| `~` no | `not` | |
-| `..` `..<` rangos | quedan | son matemática, se leen solos |
 
 ## 4. Los tipos son conjuntos (la idea que no cambia)
 
 Cada tipo describe **qué valores caben**, y entrar a un conjunto se comprueba:
 
 ```tino
-Age = 0..150                          # enteros entre 0 y 150
-Even = n: Int ? n % 2 == 0             # los pares
-Color = Red | Green | Blue             # tres variantes
-Point = (x: Real, y: Real)             # estructura
-names: [Text] = ["ana", "luis"]        # lista de textos
-scores: [Text: Int] = ["ana": 10]      # mapa
-maybe: Age? = none                     # opcional
+Edad = 0..150                          # enteros entre 0 y 150
+Par = n: Int donde n % 2 == 0          # los pares
+Color = Rojo | Verde | Azul            # tres variantes
+Punto = (x: Real, y: Real)             # estructura
+nombres: [Text] = ["ana", "luis"]      # lista de textos
+notas: [Text: Int] = ["ana": 10]       # mapa
+algo: Edad o nada = nada               # opcional
 ```
 
 Lo que se demuestra en compilación no se revisa al correr; lo que no se puede demostrar y es inevitable (un índice de una lista, un desbordamiento, dividir entre cero) **falla con mensaje**, nunca en silencio. Ese es el contrato de los números: **o cabe o se dice**.
@@ -101,9 +127,9 @@ Los detalles y sus demostraciones: RFC 0004 (memoria).
 Quien escribe una función escribe lo que asume y lo que garantiza, en la firma:
 
 ```tino
-fn withdraw(balance: mut Int, amount: Int) -> Int
-  requires amount > 0
-  ensures  result <= balance
+retirar(saldo: cambia Int, cantidad: Int): Int
+  exige cantidad > 0          # palabras de contrato propuestas: se cierran en el RFC 0005
+  garantiza resultado <= saldo
   ...
 ```
 
@@ -152,7 +178,7 @@ Pendientes de dueño — cada uno se asigna al RFC que lo arregle:
 2. Mensajes engañosos: `@ 1..20 ->`, `usa "otro.tino"`, `Pila(T) = (xs: [T])`.
 3. Un parámetro llamado `true` se acepta y falla después.
 4. `read` convierte bytes que no son UTF-8 en `?` y `save` dice `true` con la salida dañada — hay que decidir: rechazar o conservar los bytes (regla en el RFC 0002).
-5. El README dice "sin una sola palabra reservada" y hay tres — resuelto: reservadas solo las necesarias, en inglés (P8 y decisión de la tercera ronda).
+5. El README dice "sin una sola palabra reservada" y hay tres — resuelto: reservadas solo las necesarias, con las palabras que se proponen en el §3 y eliges tú (P8 enmendado).
 6. Faltan: funciones sin nombre, más de una plataforma, red.
 7. Copias invisibles (`ys = xs` copia aunque nadie cambie) — tema de semántica/rendimiento para el RFC 0004.
 
