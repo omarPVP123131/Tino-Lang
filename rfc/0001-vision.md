@@ -1,6 +1,6 @@
 # RFC 0001 — Visión de Tino
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** la idea completa del lenguaje: qué es, qué promete, qué incluye y qué no. Es el mapa; **no crea reglas** — las reglas van en los RFC 0002 en adelante.
 
@@ -212,8 +212,8 @@ El programa de investigación (tesis) acompaña al proyecto en `investigacion/te
 
 | RFC | Tema | Estado |
 |---|---|---|
-| 0000 | Principios y metodología | borrador (pendiente tu aprobación) |
-| 0001 | Este: visión | borrador |
+| 0000 | Principios y metodología | aprobado |
+| 0001 | Este: visión | aprobado |
 | 0002 | Valores, tipos y expresiones: reglas | por escribir |
 | 0003 | Funciones, control y errores: reglas | por escribir |
 | 0004 | Memoria: dueño único por bloque: reglas | por escribir |
