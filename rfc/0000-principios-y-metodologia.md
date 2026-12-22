@@ -12,6 +12,12 @@
 | Comprobación matemática | Reglas formales en cada RFC más un intérprete de referencia que las ejecuta; las pruebas comparan el compilador contra ese intérprete. |
 | Innovación | Contratos en las firmas (precondiciones y postcondiciones) y certificado de compilación (cada binario se puede comprobar contra la semántica). Cada uno tendrá su RFC. |
 | Compilador nuevo | Tercer compilador, escrito en Rust, sin dependencias. Los dos existentes solo sirven de referencia. |
+| Compatibilidad | Se conserva solo el espíritu: las ideas (tipos como conjuntos, memoria por bloque, notación) se mantienen, pero la sintaxis puede cambiar y los programas viejos se reescriben. |
+| Contratos | Si el compilador no puede demostrar una precondición o postcondición, no compila: los contratos nunca se revisan en ejecución. |
+| Certificado | Un verificador independiente del compilador valida todo binario antes de que pueda ejecutarse. |
+| Garantías de la primera versión | Errores siempre con mensaje, memoria sin fugas, números siempre definidos y concurrencia sin carreras desde el inicio. |
+| Nombre | Tino. |
+| Primera versión | Herramientas de terminal y cálculo en Linux x86-64: una plataforma bien hecha antes que muchas. |
 
 ## 2. Principios
 
