@@ -1,0 +1,376 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\usepackage{hyperref}
+\geometry{margin=2.5cm}
+
+\newtheorem{teorema}{Teorema}
+\newtheorem{definicion}{Definición}
+\newtheorem{hipotesis}{Hipótesis}
+
+\title{Tino: tipos-conjunto, contratos demostrables y\\certificados de compilación\\[6pt]
+\large Programa de investigación científica (borrador)}
+\author{Proyecto Tino}
+\date{21 de diciembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Tino es un lenguaje de programación compilado, sin dependencias y sin colector de
+basura, construido sobre tres decisiones matemáticas: (i) los tipos son conjuntos y
+el subtipado es subconjunto; (ii) los contratos de las firmas se \emph{demuestran} en
+compilación o el programa no compila; (iii) cada binario sale con un certificado que
+un verificador independiente valida antes de poder ejecutarse. Este documento fija la
+pregunta de investigación, los fundamentos matemáticos elegidos y \emph{por qué},
+las líneas de exploración con matemática superior, el estado del arte y el plan de
+trabajo ligado a los RFC del lenguaje.
+\end{abstract}
+
+\section{Introducción y motivación}
+
+Los cuatro objetivos de ingeniería del proyecto, fijados por el usuario, son:
+\begin{enumerate}
+  \item la simplicidad de Python,
+  \item la seguridad de Rust,
+  \item la velocidad de C,
+  \item la velocidad de compilación de Go.
+\end{enumerate}
+A ellos se suman dos exigencias no negociables: el lenguaje debe
+\textbf{comprobarse matemáticamente} y debe \textbf{hacer exactamente lo que dice}.
+El proyecto se rige por RFC: cada tema se define con reglas formales antes de existir
+una sola línea de código del compilador nuevo (RFC 0000, metodología).
+
+La intuición central ya operativa en la visión (RFC 0001) es que estas exigencias
+\emph{confluyen} en una sola arquitectura matemática: si los tipos son conjuntos,
+comprobar un programa es demostrar inclusiones; si los contratos son fórmulas,
+compilar es demostrar teoremas; si el binario lleva certificado, ejecutar es haber
+sido verificado. La investigación consiste en construir y demostrar esa arquitectura
+sobre un lenguaje pequeño y rápido.
+
+\section{Pregunta de investigación e hipótesis}
+
+\begin{hipotesis}
+Existe un lenguaje de programación que, sin dependencias y sin colector de basura,
+satisface simultáneamente: (a) simplicidad de uso, (b) seguridad de memoria y de
+concurrencia demostrable, (c) velocidad de ejecución comparable a C, (d) compilación
+comparable a Go, y (e) reglas formales que permiten \emph{demostrar} que el código
+producido se comporta según esas reglas.
+\end{hipotesis}
+
+\noindent Preguntas de trabajo:
+\begin{enumerate}
+  \item \textbf{R1.} ¿Qué fragmento de álgebra de conjuntos y lógica de Hoare es
+        suficiente para expresar el lenguaje completo y a la vez decidible en
+        compilación?
+  \item \textbf{R2.} ¿Se puede hacer del compilador un \emph{demostrador de
+        subconjuntos} cuya correza se demuestre (interpretación abstracta)?
+  \item \textbf{R3.} ¿Es viable, en la práctica, un certificado por binario con
+        verificación obligatoria previa a la ejecución, en Linux x86-64?
+  \item \textbf{R4.} ¿Qué ganancias reales (velocidad de ejecución y de
+        compilación) se obtienen frente a C, Rust y Go con la misma metodología
+        experimental?
+\end{enumerate}
+
+\section{Fundamentos matemáticos elegidos y por qué}
+
+\subsection{Álgebra de conjuntos y retículas}
+
+Los tipos de Tino son conjuntos de valores: rangos (\texttt{0..150}), comprensiones
+(\texttt{n: Int where n \% 2 == 0}), variantes (unión), estructuras (producto),
+opcionales (\texttt{Age or none}), listas y mapas (conjuntos de contenedores). Las
+operaciones del lenguaje son exactamente las del álgebra de conjuntos:
+unión~$\cup$, intersección~$\cap$, producto~$\times$, pertenencia~$\in$,
+vacío~$\emptyset$ (\texttt{Never}) y subconjunto.
+
+\begin{definicion}[Subtipado como subconjunto]
+Para tipos $A$ y $B$: $A \leq B \iff \llbracket A \rrbracket \subseteq
+\llbracket B \rrbracket$.
+\end{definicion}
+
+\noindent \textbf{Por qué este fundamento:} es el metalenguaje que permite hablar de
+todo lo demás con una sola palabra (inclusión), es lo que el usuario pidió
+(comprobación matemática) y la jerarquía de conjuntos forma una \emph{retícula}
+(lattice) con unión como supremo, intersección como ínfimo, \texttt{Never} como
+elemento mínimo y \texttt{Any} como máximo — lo que da semántica de puntos fijos a
+los bucles (Knaster--Tarski: la denotación de un bucle es el menor punto fijo de su
+ecuación). \emph{Trabajo previo conocido:} el subtipado semántico con tipos
+conjuntuales existe y hay que citarlo y compararlo (ver sección~\ref{estado}).
+
+\subsection{Cálculo lambda tipado como núcleo semántico}
+
+Toda expresión de Tino se interpreta en un cálculo lambda simplemente tipado con
+tipos conjuntuales y recurrencia. Las reglas de tipado tienen la forma
+\[
+  \Gamma \vdash e : T \qquad\text{con}\qquad
+  \text{significado semántico}\qquad
+  \llbracket e \rrbracket \subseteq \llbracket T \rrbracket
+\]
+y la semántica operacional es una relación de paso
+$\langle e, \sigma\rangle \rightarrow \langle e', \sigma'\rangle$ sobre estados
+$\sigma$ (memoria por bloques, dueño único).
+
+\textbf{Por qué:} es el estándar de oro para demostrar los dos primeros teoremas de
+la tesis — \emph{progreso} y \emph{preservación} (si el programa está bien tipado,
+nunca se atasca y cada paso conserva los tipos) — y para enunciar ``hace exactamente
+lo que dice'' como un teorema de corrección semántica, no como una promesa.
+
+\subsection{Interpretación abstracta: el compilador como demostrador}
+
+La comprobación de pertenencia y subconjunto no se hace ``a ojo'': es una
+\emph{interpretación abstracta} sobre dominios decidibles (intervalos de enteros,
+variantes finitas, predicados simples de conjuntos). Formalmente, una conexión de
+Galois $\alpha \dashv \gamma$ entre el dominio concreto de valores y el dominio
+abstracto de conjuntos garantisaba el teorema de correza:
+
+\begin{teorema}[Correza del demostrador, meta-teorema de la tesis]
+Si el compilador acepta un programa, entonces toda ejecución cumple sus reglas de
+tipado y sus contratos, salvo los chequeos en tiempo de ejecución que el propio
+lenguaje define como inevitables (índices, desbordes, pertenencia no demostrable),
+los cuales fallan con mensaje y nunca en silencio.
+\end{teorema}
+
+\textbf{Por qué:} convierte la regla ``demostrar o fallar'' en un artefacto
+demostrable. La conexión de Galois es la herramienta clásica (Cousot y Cousot) para
+demostrar que una abstracción \emph{no se equivoca hacia adelante} — aquí, que
+demostrar $\llbracket A \rrbracket \subseteq \llbracket B \rrbracket$ en el
+fragmento abstracto implica la inclusión real.
+
+\subsection{Lógica de Hoare y contratos en las firmas}
+
+Cada función lleva precondición y postcondición en su firma:
+$\{\mathrm{P}\}\; f\; \{\mathrm{Q}\}$. La regla del lenguaje es que el compilador
+debe \emph{demostrar} que cada llamada satisface $\mathrm{P}$ y que el cuerpo
+transforma $\mathrm{P}$ en $\mathrm{Q}$; si no puede demostrarlo, no compila. Nunca
+se revisan en ejecución.
+
+\textbf{Por qué:} es la formalización de la primera innovación elegida (contratos en
+las firmas) y conecta directamente con la tradición de \emph{design by contract}
+(Eiffel) \emph{pero} con la exigencia fuerte de demostración estática — el punto
+donde la lógica de Hoare se vuelve producto, no solo papel.
+
+\subsection{Certificados de compilación (proof-carrying code)}
+
+El compilador produce, junto al binario, un certificado $\pi$ que liga el binario a
+las reglas de sus RFC; un verificador independiente del compilador, escrito contra
+las reglas, valida $\pi$ antes de que el binario pueda ejecutarse.
+
+\textbf{Por qué:} resuelve la confianza circular ``el compilador dice que hace lo que
+dice''. \emph{Trabajo previo conocido:} proof-carrying code (Necula) y compiladores
+certificadores (Leroy) ya establecen que basta verificar el \emph{receptor} para no
+confiar en el productor (ver sección~\ref{estado}). La vuelta de tuerca de Tino:
+verificación \emph{obligatoria siempre}, por binario, en un sistema sin tocar el
+kernel — la pregunta de ingeniería de R3.
+
+\section{Líneas de exploración con matemática superior}
+\label{exploracion}
+
+Candidatas a contribución novedosa; cada una requiere revisión de estado del arte
+antes de reclamar novedad.
+
+\subsection{Álgebra lineal: dimensiones como tipos}
+
+Tipos de matriz indexados por sus dimensiones:
+\[
+  \mathrm{Mat}_{m \times n} \times \mathrm{Mat}_{n \times p}
+  \;\longrightarrow\;
+  \mathrm{Mat}_{m \times p}
+\]
+La compatibilidad dimensional del producto matricial queda \emph{demostrada en
+compilación} (es una igualdad de índices, una inclusión de conjuntos de formas). Un
+programa que multiplique $3\times4$ por $5\times6$ no compila; el error es
+matemático, no de ejecución. Extensión natural: suma solo con mismas dimensiones,
+transpuesta que cambia el tipo, y vectores como $\mathrm{Mat}_{n \times 1}$ — el
+ álgebra lineal completa viaja en el sistema de tipos. Conexión con el objetivo de
+ velocidad: dimensiones conocidas en compilación habilitan planificación de bucles y
+ vectorización sin comprobaciones en el camino crítico.
+
+\subsection{Estructuras algebraicas como contratos}
+
+Los contratos pueden expresar \emph{leyes} de estructuras: un tipo que declara ser
+monoide asume $\forall x,y,z{:}\;(x{\cdot}y){\cdot}z = x{\cdot}(y{\cdot}z)$ y
+elemento neutro; un grupo agrega inversos. Entonces:
+\begin{itemize}
+  \item biblioteca genérica segura: \texttt{fold}, \texttt{sum}, \texttt{compose}
+        exigen la ley correspondiente y el compilador exige la prueba (o el usuario
+        la declara como supuesto verificable);
+  \item \textbf{optimización con permiso probado}: reasociar o paralelizar un bucle
+        solo si se demuestra conmutatividad/associatividad — no con \texttt{-ffast-math}
+        sino con un teorema. Esto ata directamente velocidad y prueba matemática.
+\end{itemize}
+
+\subsection{Lógica lineal: propiedad de uso único formalizada}
+
+La memoria por bloques y el dueño único de Tino tienen su formalización natural en
+la \emph{lógica lineal} (Girard): un valor se usa exactamente una vez; el permiso
+\texttt{change} es un \emph{contrato de linealidad} en la firma. Comparar con lo que
+Rust hace con préstamos y vidas — la hipótesis es que la formulación conjuntista de
+Tino (conjuntos con un dueño, sin referencias guardables) permite reglas de
+propiedad más simples que las de Rust. \emph{Estado del arte a revisar:} tipos
+lineales, RustBelt, Idris/QTT.
+
+\subsection{Semántica de costes: complejidad como contrato}
+
+Extensión lejana pero natural: la postcondición puede incluir una cota de coste
+\[
+  \{\, n < 2^{31} \,\}\quad \texttt{sort}(xs) \quad
+  \{\, \mathrm{result}\ \text{ordenado} \;\wedge\;
+      \mathrm{coste} \leq c \cdot n \log n \,\}
+\]
+con una semántica de costes que asocia a cada programa una función de uso de
+recursos. Completaría el cuarto objetivo (velocidad) como \emph{propiedad
+demostrable} y no solo medida.
+
+\section{Estado del arte}
+\label{estado}
+
+\paragraph{Tipos conjuntuales y subtipado semántico.}
+La interpretación de tipos como conjuntos con subtipado como inclusión es ciencia
+consolidada: Frisch, Castagna y Benzaken, \emph{Semantic subtyping} (JACM 2008);
+CDuce como lenguaje con conectivas conjuntuales completas (unión, intersección,
+negación)~\cite{castagna2022}; extensión a objetos y clases~\cite{dardha2017}.
+\textbf{Consecuencia honesta:} la novedad de Tino \emph{no} es inventar los tipos
+conjuntuales.
+
+\paragraph{Compiladores verificados y certificados.}
+Leroy distingue compiladores verificados (demostración de preservación semántica)
+de \emph{certifying compilers} y proof-carrying code: el compilador emite código más
+evidencia $\pi$ verificable independientemente, y basta verificar el receptor para
+no confiar en el productor~\cite{leroy2011,leroy2009}. \textbf{Consecuencia honesta:}
+el certificado tampoco es nuevo \emph{per se}.
+
+\paragraph{Contratos.}
+Design by contract (Eiffel/Meyer) y lógica de Hoare (1969) son el linaje; la
+combinación ``contratos en firmas + demostración obligatoria + verificación
+obligatoria del binario'' es la apuesta de Tino.
+
+\paragraph{Donde puede estar la novedad (hipótesis de la tesis).}
+\begin{enumerate}
+  \item La \textbf{combinación} completa: álgebra de conjuntos \emph{y} contratos
+        demostrables en firmas \emph{y} certificado siempre-verificado, en un
+        lenguaje pequeño con objetivos de velocidad medibles.
+  \item El \textbf{compilador-demostrador} con correza demostrada por conexión de
+        Galois sobre el fragmento decidible de Tino (R2).
+  \item Las líneas de la sección~\ref{exploracion} — en particular las \textbf{dimensiones
+        como tipos} (álgebra lineal en el sistema de tipos) y la
+        \textbf{optimización con permiso probado}.
+  \item La \textbf{metodología experimental}: dos compiladores de referencia
+        congelados como oráculos, intérprete de referencia como reglas ejecutables,
+        prueba de mutación del harness — reproducibilidad rara en tesis de lenguajes.
+\end{enumerate}
+
+\section{Contribuciones esperadas}
+
+\begin{enumerate}
+  \item Un lenguaje pequeño (16 palabras reservadas) con álgebra de conjuntos
+        completa, sus reglas formales y su intérprete de referencia.
+  \item La correza del compilador-demostrador (teorema con conexión de Galois).
+  \item La correza de los contratos: si compila, la postcondición se cumple en cada
+        ejecución (salvo los chequeos definidos).
+  \item Un diseño de certificado por binario con verificador independiente y
+        protocolo de verificación obligatoria en Linux x86-64.
+  \item Evaluación experimental reproducible frente a C, Rust y Go (velocidad de
+        ejecución y de compilación) con la misma metodología.
+  \item Como extensión: tipos de matriz con dimensiones y optimización con leyes
+        probadas.
+\end{enumerate}
+
+\section{Plan de trabajo ligado a los RFC}
+
+\begin{center}
+\begin{tabular}{|l|l|l|}
+\hline
+RFC & Contenido matemático & Resultado esperado \\
+\hline
+0000 & Metodología, tres niveles de comprobación & proceso (ya en curso) \\
+0001 & Visión, álgebra, paradigma & este documento + visión aprobada \\
+0002 & Valores, tipos conjuntos, expresiones & progreso y preservación \\
+0003 & Funciones, control, errores & correza del control de flujo \\
+0004 & Memoria por bloques & ``sin fugas'' como teorema \\
+0005 & Contratos demostrables & correza de contratos \\
+0006 & Certificado y verificador & correza del verificador \\
+0007 & Concurrencia sin carreras & ``sin carreras'' como teorema \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Riesgos}
+
+\begin{enumerate}
+  \item \textbf{Decidibilidad:} los contratos son indecidibles en general; hay que
+        fijar el fragmento demostrable y medir qué proporción de contratos reales
+        cae dentro (R1).
+  \item \textbf{Novedad:} verificar el estado del arte línea por línea antes de
+        afirmar novedad (sección~\ref{estado} es el borrador de esa revisión).
+  \item \textbf{Rendimiento:} la base experimental ya muestra cercanía a C en
+        unos microbenchmarks y brecha en otros; cerrar la brecha es trabajo de
+        ingeniería medible, no garantía de las reglas (R4).
+  \item \textbf{Esfuerzo:} demostrar correza completa es costoso; el plan prioriza
+        los teoremas por RFC, no al final.
+\end{enumerate}
+
+\section*{Referencias}
+\begin{thebibliography}{9}
+\bibitem{castagna2022}
+G.~Castagna.
+\newblock Programming with union, intersection, and negation types.
+\newblock 2022. \url{https://www.irif.fr/~gc/papers/set-theoretic-types-2022.pdf}
+
+\bibitem{frisch2008}
+A.~Frisch, G.~Castagna, V.~Benzaken.
+\newblock Semantic subtyping: dealing set-theoretically with function, union,
+intersection, and negation types.
+\newblock \emph{Journal of the ACM} 55(4), 2008.
+
+\bibitem{dardha2017}
+O.~Dardha, D.~Gorla.
+\newblock Semantic subtyping for objects and classes.
+\newblock 2017. \url{https://www.dcs.gla.ac.uk/~ornela/publications/DGV17.pdf}
+
+\bibitem{leroy2011}
+X.~Leroy.
+\newblock Formal verification of a realistic compiler.
+\newblock \emph{Communications of the ACM}, 2011.
+\newblock \url{https://xavierleroy.org/publi/compcert-CACM.pdf}
+
+\bibitem{leroy2009}
+X.~Leroy et~al.
+\newblock A formally verified compiler back-end.
+\newblock 2009. \url{https://inria.hal.science/inria-00360768v1/document}
+
+\bibitem{hoare1969}
+C.~A.~R. Hoare.
+\newblock An axiomatic basis for computer programming.
+\newblock \emph{CACM} 12(10), 1969.
+
+\bibitem{cousot1977}
+P.~Cousot, R.~Cousot.
+\newblock Abstract interpretation: a unified lattice model for static analysis.
+\newblock POPL, 1977.
+
+\bibitem{meyer1997}
+B.~Meyer.
+\newblock \emph{Object-Oriented Software Construction}.
+\newblock Prentice Hall, 1997 (design by contract).
+
+\bibitem{necula1997}
+G.~Necula.
+\newblock Proof-carrying code.
+\newblock POPL, 1997.
+
+\bibitem{girard1987}
+J.-Y. Girard.
+\newblock Linear logic.
+\newblock \emph{Theoretical Computer Science} 50, 1987.
+
+\bibitem{knaster1927}
+B.~Knaster, A.~Tarski.
+\newblock Sur les points fixes des fonctions ordonnées.
+\newblock \emph{Comptes rendus de l'Académie des Sciences}, 1927.
+\end{thebibliography}
+
+\end{document}
