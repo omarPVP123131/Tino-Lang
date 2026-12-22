@@ -298,6 +298,20 @@ RFC & Contenido matemático & Resultado esperado \\
 \end{tabular}
 \end{center}
 
+\section{Decisiones de diseño consolidadas}
+
+Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en los RFC:
+
+\begin{itemize}
+  \item \textbf{Certificado:} lanzador verificador — el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; \texttt{tino run} e \texttt{tino install} siempre verifican.
+  \item \textbf{Concurrencia:} híbrido desde la primera versión — permisos de dueño para compartir memoria y canales para mensajería.
+  \item \textbf{Módulos:} \texttt{use "ruta.tino"}; sin gestor de paquetes y sin red.
+  \item \textbf{Funciones anónimas:} literales sin nombre (misma forma que una definición, sin \texttt{fn} ni flechas) — decisión delegada al criterio de ``mejor lenguaje''.
+  \item \textbf{Números:} \texttt{Int} con tamaño probado (1/2/4/8 bytes según el conjunto que demuestre el compilador); \texttt{Real} = doble IEEE-754.
+  \item \textbf{Errores:} estilo rustc — qué pasó, línea, regla, arreglo y ejemplo; mensajes en inglés.
+  \item \textbf{Documentación:} paridad permanente español/inglés — cada documento existe en los dos idiomas, los dos al día.
+\end{itemize}
+
 \section{Riesgos}
 
 \begin{enumerate}

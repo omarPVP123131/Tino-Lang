@@ -1,0 +1,398 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{geometry}
+\usepackage{hyperref}
+\geometry{margin=2.5cm}
+
+\newtheorem{teorema}{Theorem}
+\newtheorem{definicion}{Definition}
+\newtheorem{hipotesis}{Hypothesis}
+
+\title{Tino: set-theoretic types, provable contracts and\\compilation certificates\\[6pt]
+\large Research program (draft)}
+\author{Tino Project}
+\date{December 21, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Tino is a compiled programming language with no dependencies and no garbage
+collector, built on three mathematical decisions: (i) types are sets and subtyping
+is subset inclusion; (ii) contracts in signatures are \emph{proven} at compile time
+or the program does not compile; (iii) every binary ships with a certificate that an
+independent verifier validates before it can be executed. This document fixes the
+research question, the mathematical foundations chosen and \emph{why}, the
+exploration lines with higher mathematics, the related work, and the plan of work
+linked to the language's RFCs. Spanish/English parity: this document exists in both
+languages, both kept up to date.
+\end{abstract}
+
+\section{Introduction and motivation}
+
+The four engineering goals of the project, fixed by the user, are:
+\begin{enumerate}
+  \item Python's simplicity,
+  \item Rust's safety,
+  \item C's speed,
+  \item Go's compilation speed.
+\end{enumerate}
+Two non-negotiable requirements join them: the language must be
+\textbf{mathematically checkable} and it must \textbf{do exactly what it says}.
+The project is governed by RFCs: every topic is defined with formal rules before a
+single line of the new compiler exists (RFC 0000, methodology).
+
+The central intuition, already operative in the vision (RFC 0001), is that these
+requirements \emph{converge} on a single mathematical architecture: if types are
+sets, checking a program is proving inclusions; if contracts are formulas,
+compiling is proving theorems; if binaries carry certificates, executing means
+having been verified. The research consists in building and proving that
+architecture on a small, fast language.
+
+\section{Research question and hypothesis}
+
+\begin{hipotesis}
+There exists a programming language that, without dependencies and without a
+garbage collector, simultaneously satisfies: (a) usability, (b) demonstrable memory
+and concurrency safety, (c) execution speed comparable to C, (d) compilation speed
+comparable to Go, and (e) formal rules that allow \emph{proving} that the produced
+code behaves according to those rules.
+\end{hipotesis}
+
+\noindent Working questions:
+\begin{enumerate}
+  \item \textbf{R1.} What fragment of set algebra and Hoare logic suffices to
+        express the whole language and is decidable at compile time?
+  \item \textbf{R2.} Can the compiler be made a \emph{subset prover} whose
+        soundness is proven (abstract interpretation)?
+  \item \textbf{R3.} Is a per-binary certificate with mandatory verification
+        before execution viable in practice on Linux x86-64?
+  \item \textbf{R4.} What real gains (execution and compilation speed) are obtained
+        against C, Rust and Go under the same experimental methodology?
+\end{enumerate}
+
+\section{Mathematical foundations chosen and why}
+
+\subsection{Set algebra and lattices}
+
+Tino's types are sets of values: ranges (\texttt{0..150}), comprehensions
+(\texttt{n: Int where n \% 2 == 0}), variants (union), structures (product),
+optionals (\texttt{Age or none}), lists and maps (container sets). The language's
+operations are exactly those of set algebra: union~$\cup$,
+intersection~$\cap$, product~$\times$, membership~$\in$,
+empty~$\emptyset$ (\texttt{Never}), and subset.
+
+\begin{definicion}[Subtyping as subset]
+For types $A$ and $B$: $A \leq B \iff \llbracket A \rrbracket \subseteq
+\llbracket B \rrbracket$.
+\end{definicion}
+
+\noindent \textbf{Why this foundation:} it is the metalanguage that lets us speak
+of everything else with one word (inclusion), it is what the user asked for
+(mathematical checkability), and the hierarchy of sets forms a \emph{lattice} with
+union as join, intersection as meet, \texttt{Never} as bottom and \texttt{Any} as
+top --- which gives loops fixed-point semantics (Knaster--Tarski: the denotation of
+a loop is the least fixed point of its equation). \emph{Known prior work:}
+set-theoretic semantic subtyping exists and must be cited and compared (see
+section~\ref{estado}).
+
+\subsection{Simply typed lambda calculus as semantic core}
+
+Every Tino expression is interpreted in a simply typed lambda calculus with
+set-theoretic types and recursion. Typing rules have the form
+\[
+  \Gamma \vdash e : T \qquad\text{with}\qquad
+  \text{semantic meaning}\qquad
+  \llbracket e \rrbracket \subseteq \llbracket T \rrbracket
+\]
+and the operational semantics is a step relation
+$\langle e, \sigma\rangle \rightarrow \langle e', \sigma'\rangle$ over states
+$\sigma$ (block memory, unique ownership).
+
+\textbf{Why:} it is the gold standard for proving the thesis's first two theorems
+--- \emph{progress} and \emph{preservation} (a well-typed program never gets stuck
+and every step preserves types) --- and for stating ``does exactly what it says''
+as a semantic correctness theorem rather than a promise.
+
+\subsection{Abstract interpretation: the compiler as prover}
+
+Membership and subset checking is not done ``by eye'': it is \emph{abstract
+interpretation} over decidable domains (integer intervals, finite variants, simple
+set predicates). Formally, a Galois connection $\alpha \dashv \gamma$ between the
+concrete domain of values and the abstract domain of sets guarantees the soundness
+theorem:
+
+\begin{teorema}[Soundness of the prover --- meta-theorem of the thesis]
+If the compiler accepts a program, then every execution satisfies its typing rules
+and its contracts, except for the runtime checks the language itself defines as
+unavoidable (indices, overflows, membership not provable), which fail with a
+message and never silently.
+\end{teorema}
+
+\textbf{Why:} it turns the ``prove or fail'' rule into a provable artifact. The
+Galois connection is the classic tool (Cousot and Cousot) to prove that an
+abstraction does not err forwards --- here, that proving
+$\llbracket A \rrbracket \subseteq \llbracket B \rrbracket$ in the abstract
+fragment implies the real inclusion.
+
+\subsection{Hoare logic and contracts in signatures}
+
+Every function carries pre- and post-conditions in its signature:
+$\{\mathrm{P}\}\; f\; \{\mathrm{Q}\}$. The language's rule is that the compiler
+must \emph{prove} that every call satisfies $\mathrm{P}$ and that the body
+transforms $\mathrm{P}$ into $\mathrm{Q}$; if it cannot prove it, it does not
+compile. Contracts are never checked at runtime.
+
+\textbf{Why:} it is the formalization of the first chosen innovation (contracts in
+signatures) and connects directly with the \emph{design by contract} tradition
+(Eiffel) \emph{but} with the strong requirement of static proof --- the point where
+Hoare logic becomes a product, not just paper.
+
+\subsection{Compilation certificates (proof-carrying code)}
+
+The compiler produces, alongside the binary, a certificate $\pi$ that ties the
+binary to the rules of its RFCs; an independent verifier, written against the
+rules, validates $\pi$ before the binary can be executed.
+
+\textbf{Why:} it resolves the circular trust ``the compiler says it does what it
+says''. \emph{Known prior work:} proof-carrying code (Necula) and certifying
+compilers (Leroy) already establish that verifying the \emph{receiver} suffices to
+not trust the producer (see section~\ref{estado}). Tino's twist: \emph{mandatory
+always-on} verification, per binary, on a system without kernel changes --- the
+engineering question of R3.
+
+\section{Exploration lines with higher mathematics}
+\label{exploracion}
+
+Candidates for a novel contribution; each requires a related-work review before
+claiming novelty.
+
+\subsection{Linear algebra: dimensions as types}
+
+Matrix types indexed by their dimensions:
+\[
+  \mathrm{Mat}_{m \times n} \times \mathrm{Mat}_{n \times p}
+  \;\longrightarrow\;
+  \mathrm{Mat}_{m \times p}
+\]
+Dimensional compatibility of matrix multiplication is \emph{proven at compile
+time} (an equality of indices, an inclusion of shape sets). A program that
+multiplies $3\times4$ by $5\times6$ does not compile; the error is mathematical,
+not runtime. Natural extensions: addition only with equal dimensions, transpose
+that changes the type, vectors as $\mathrm{Mat}_{n \times 1}$ --- full linear
+algebra travels in the type system. Connection to the speed goal: dimensions known
+at compile time enable loop planning and vectorization with no checks on the
+critical path.
+
+\subsection{Algebraic structures as contracts}
+
+Contracts can express \emph{laws} of structures: a type declared monoid assumes
+$\forall x,y,z{:}\;(x{\cdot}y){\cdot}z = x{\cdot}(y{\cdot}z)$ with identity;
+a group adds inverses. Then:
+\begin{itemize}
+  \item safe generic library: \texttt{fold}, \texttt{sum}, \texttt{compose}
+        require the corresponding law and the compiler demands the proof (or the
+        user declares a checkable assumption);
+  \item \textbf{optimization with proven permission}: reassociating or parallelizing
+        a loop only when commutativity/associativity is proven --- not with
+        \texttt{-ffast-math} but with a theorem. This ties speed and mathematical
+        proof directly.
+\end{itemize}
+
+\subsection{Linear logic: unique ownership formalized}
+
+Tino's block memory and unique ownership have their natural formalization in
+\emph{linear logic} (Girard): a value is used exactly once; the \texttt{change}
+permission is a \emph{linearity contract} in the signature. Compare with what Rust
+does with borrows and lifetimes --- the hypothesis is that Tino's set-theoretic
+formulation (sets with an owner, no storable references) allows simpler ownership
+rules than Rust's. \emph{Related work to review:} linear types, RustBelt,
+Idris/QTT.
+
+\subsection{Cost semantics: complexity as contract}
+
+A distant but natural extension: post-conditions may include a cost bound
+\[
+  \{\, n < 2^{31} \,\}\quad \texttt{sort}(xs) \quad
+  \{\, \mathrm{result}\ \text{sorted} \;\wedge\;
+      \mathrm{cost} \leq c \cdot n \log n \,\}
+\]
+with a cost semantics associating a resource-use function to every program. It
+would complete the fourth goal (speed) as a \emph{provable property} and not only
+a measured one.
+
+\section{Related work}
+\label{estado}
+
+\paragraph{Set-theoretic types and semantic subtyping.}
+Interpreting types as sets with subtyping as inclusion is established science:
+Frisch, Castagna and Benzaken, \emph{Semantic subtyping} (JACM 2008); CDuce as a
+language with complete set-theoretic connectives (union, intersection,
+negation)~\cite{castagna2022}; extension to objects and
+classes~\cite{dardha2017}. \textbf{Honest consequence:} the novelty of Tino is
+\emph{not} inventing set-theoretic types.
+
+\paragraph{Verified compilers and certificates.}
+Leroy distinguishes verified compilers (semantic preservation proofs) from
+\emph{certifying compilers} and proof-carrying code: the compiler emits code plus
+evidence $\pi$ independently checkable, and verifying the receiver suffices to not
+trust the producer~\cite{leroy2011,leroy2009}. \textbf{Honest consequence:} the
+certificate is not new \emph{per se} either.
+
+\paragraph{Contracts.}
+Design by contract (Eiffel/Meyer) and Hoare logic (1969) are the lineage; the
+combination ``contracts in signatures + mandatory proof + mandatory binary
+verification'' is Tino's bet.
+
+\paragraph{Where the novelty may be (thesis hypothesis).}
+\begin{enumerate}
+  \item The \textbf{combination}: set algebra \emph{and} provable contracts in
+        signatures \emph{and} always-verified certificates, in a small language
+        with measurable speed goals.
+  \item The \textbf{compiler-as-prover} with soundness proven via Galois connection
+        over Tino's decidable fragment (R2).
+  \item The lines of section~\ref{exploracion} --- in particular \textbf{dimensions
+        as types} (linear algebra in the type system) and \textbf{optimization with
+        proven permission}.
+  \item The \textbf{experimental methodology}: two frozen reference compilers as
+        oracles, a reference interpreter as executable rules, harness mutation
+        testing --- reproducibility rare in language theses.
+\end{enumerate}
+
+\section{Expected contributions}
+
+\begin{enumerate}
+  \item A small language (16 reserved words) with a complete set algebra, its
+        formal rules and its reference interpreter.
+  \item Soundness of the compiler-as-prover (theorem via Galois connection).
+  \item Soundness of contracts: if it compiles, the post-condition holds on every
+        execution (modulo the defined checks).
+  \item A per-binary certificate design with independent verifier and mandatory
+        verification protocol on Linux x86-64.
+  \item Reproducible experimental evaluation against C, Rust and Go (execution and
+        compilation speed).
+  \item As an extension: matrix types with dimensions and optimization with proven
+        laws.
+\end{enumerate}
+
+\section{Plan of work linked to the RFCs}
+
+\begin{center}
+\begin{tabular}{|l|l|l|}
+\hline
+RFC & Mathematical content & Expected result \\
+\hline
+0000 & Methodology, three verification levels & process (underway) \\
+0001 & Vision, algebra, paradigm & this document + approved vision \\
+0002 & Values, set types, expressions & progress and preservation \\
+0003 & Functions, control, errors & soundness of control flow \\
+0004 & Block memory & ``no leaks'' as a theorem \\
+0005 & Provable contracts & contract soundness \\
+0006 & Certificate and verifier & verifier soundness \\
+0007 & Race-free concurrency & ``race-free'' as a theorem \\
+\hline
+\end{tabular}
+\end{center}
+
+\section{Consolidated design decisions}
+
+User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
+
+\begin{itemize}
+  \item \textbf{Certificate:} verifying launcher --- the file you execute validates
+        the certificate with the independent verifier before launching;
+        \texttt{tino run} and \texttt{tino install} always verify.
+  \item \textbf{Concurrency:} hybrid from the first version --- ownership
+        permissions for sharing memory and channels for messaging.
+  \item \textbf{Modules:} \texttt{use "path.tino"}; no package manager and no
+        network.
+  \item \textbf{Anonymous functions:} nameless literals (same shape as a
+        definition, no \texttt{fn} and no arrows) --- delegated to the ``best
+        language'' criterion.
+  \item \textbf{Numbers:} \texttt{Int} with proven size (1/2/4/8 bytes according to
+        the set the compiler proves); \texttt{Real} = IEEE-754 double.
+  \item \textbf{Errors:} rustc style --- what happened, location, rule, fix and an
+        example; messages in English.
+  \item \textbf{Documentation:} permanent Spanish/English parity --- every document
+        exists in both languages, both up to date.
+\end{itemize}
+
+\section{Risks}
+
+\begin{enumerate}
+  \item \textbf{Decidability:} contracts are undecidable in general; the provable
+        fragment must be fixed and the fraction of real contracts inside it
+        measured (R1).
+  \item \textbf{Novelty:} review the state of the art line by line before claiming
+        novelty (section~\ref{estado} is the draft of that review).
+  \item \textbf{Performance:} the experimental baseline already shows closeness to
+        C on some microbenchmarks and a gap on others; closing the gap is
+        measurable engineering work, not a guarantee of the rules (R4).
+  \item \textbf{Effort:} proving full correctness is expensive; the plan prioritizes
+        theorems per RFC, not at the end.
+\end{enumerate}
+
+\section*{References}
+\begin{thebibliography}{9}
+\bibitem{castagna2022}
+G.~Castagna.
+\newblock Programming with union, intersection, and negation types.
+\newblock 2022. \url{https://www.irif.fr/~gc/papers/set-theoretic-types-2022.pdf}
+
+\bibitem{frisch2008}
+A.~Frisch, G.~Castagna, V.~Benzaken.
+\newblock Semantic subtyping: dealing set-theoretically with function, union,
+intersection, and negation types.
+\newblock \emph{Journal of the ACM} 55(4), 2008.
+
+\bibitem{dardha2017}
+O.~Dardha, D.~Gorla.
+\newblock Semantic subtyping for objects and classes.
+\newblock 2017. \url{https://www.dcs.gla.ac.uk/~ornela/publications/DGV17.pdf}
+
+\bibitem{leroy2011}
+X.~Leroy.
+\newblock Formal verification of a realistic compiler.
+\newblock \emph{Communications of the ACM}, 2011.
+\newblock \url{https://xavierleroy.org/publi/compcert-CACM.pdf}
+
+\bibitem{leroy2009}
+X.~Leroy et~al.
+\newblock A formally verified compiler back-end.
+\newblock 2009. \url{https://inria.hal.science/inria-00360768v1/document}
+
+\bibitem{hoare1969}
+C.~A.~R. Hoare.
+\newblock An axiomatic basis for computer programming.
+\newblock \emph{CACM} 12(10), 1969.
+
+\bibitem{cousot1977}
+P.~Cousot, R.~Cousot.
+\newblock Abstract interpretation: a unified lattice model for static analysis.
+\newblock POPL, 1977.
+
+\bibitem{meyer1997}
+B.~Meyer.
+\newblock \emph{Object-Oriented Software Construction}.
+\newblock Prentice Hall, 1997 (design by contract).
+
+\bibitem{necula1997}
+G.~Necula.
+\newblock Proof-carrying code.
+\newblock POPL, 1997.
+
+\bibitem{girard1987}
+J.-Y. Girard.
+\newblock Linear logic.
+\newblock \emph{Theoretical Computer Science} 50, 1987.
+
+\bibitem{knaster1927}
+B.~Knaster, A.~Tarski.
+\newblock Sur les points fixes des fonctions ordonnées.
+\newblock \emph{Comptes rendus de l'Académie des Sciences}, 1927.
+\end{thebibliography}
+
+\end{document}
