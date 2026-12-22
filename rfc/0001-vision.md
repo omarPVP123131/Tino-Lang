@@ -202,7 +202,13 @@ Cada binario sale con un **certificado** que lo ata a las reglas de su RFC, y un
 
 **Herramientas:** el compilador nuevo en Rust, cero dependencias; el intérprete de referencia en Python (solo biblioteca estándar); las pruebas, en Python.
 
+**Casos de uso de la v1:** herramientas de terminal (un binario estático y nada más que instalar), cálculo y simulación numérica (sin GC y sin pausas), procesamiento concurrente de millones de registros sin carreras, procesadores de texto y archivos, software que exige confianza — validadores, verificadores, informes reproducibles, con contratos y certificado — y el propio Tino cuando se autocompila.
+
+**Trayectoria (en este orden):** autocompilación → escribir otros lenguajes en Tino (compiladores, intérpretes, analizadores) → RFC de plataformas → target bare-metal → un kernel como meta larga. Para escribir otros lenguajes no falta nada de diseño — solo terminar la implementación; para el kernel hacen falta plataforma sin Linux, escape de ensamblador e I/O volátil, cada uno con su RFC.
+
 ## 10. Mapa de RFCs
+
+El programa de investigación (tesis) acompaña al proyecto en `investigacion/tesis.tex`.
 
 | RFC | Tema | Estado |
 |---|---|---|
