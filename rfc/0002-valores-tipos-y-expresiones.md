@@ -1,6 +1,6 @@
 # RFC 0002 — Valores, tipos y expresiones
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** qué valores existen, qué significa cada tipo como conjunto, y cómo se comprueban y evalúan las expresiones. Es el primer RFC de reglas: sin su aprobación no se escribe código del compilador ni del intérprete de referencia.
 
