@@ -24,6 +24,18 @@ class TestRFC0002(unittest.TestCase):
         res, st, rt, code = run("(1 + 2) * 3")
         self.assertEqual(res, ["9"])
 
+    def test_limites_de_rango(self):
+        src = "0 in 0..150\n150 in 0..150\n151 in 0..150"
+        res, st, rt, code = run(src)
+        self.assertEqual(code, 0, (st, rt))
+        self.assertEqual(res, ["true", "true", "false"])
+
+    def test_bytes(self):
+        # el RFC 0002 (seccion 5) da len para [T], Text y [K: V], no para Bytes
+        res, st, rt, code = run('b"hola" in Bytes\nb"hola" in Text')
+        self.assertEqual(code, 0, (st, rt))
+        self.assertEqual(res, ["true", "false"])
+
     def test_texto_concat(self):
         res, st, rt, code = run('"hola" + " mundo"')
         self.assertEqual(res, ['"hola mundo"'])
