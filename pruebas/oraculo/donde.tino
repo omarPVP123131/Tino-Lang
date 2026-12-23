@@ -1,0 +1,3 @@
+Even = n: Int where n % 2 == 0
+4 in Even
+5 in Even

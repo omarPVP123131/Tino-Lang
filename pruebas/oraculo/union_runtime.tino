@@ -1,0 +1,4 @@
+Even = n: Int where n % 2 == 0
+26 in 0..10 | Even
+25 in 0..10 | Even
+11 in 0..10 | Even

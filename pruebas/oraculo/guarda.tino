@@ -1,0 +1,3 @@
+Even = n: Int where n % 2 == 0
+C = (a: Even)
+C(a: 3)

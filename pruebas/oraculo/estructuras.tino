@@ -1,0 +1,6 @@
+Punto = (x: Int, y: Int)
+Punto(x: 1, y: 2).x
+Punto(x: 1, y: 2).y
+Inner = (v: Int)
+Outer = (i: Inner)
+Outer(i: Inner(v: 5)).i.v
