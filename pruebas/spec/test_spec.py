@@ -147,6 +147,15 @@ class TestRFC0002(unittest.TestCase):
         self.assertIn("cannot be a value of Age", st[0])
         self.assertIn("share no value", st[0])
 
+    def test_reservadas_0003(self):
+        # 0002 §1: las 16 palabras del 0001 §3 se reservan ya
+        for w in ("if", "each", "while", "loop", "return", "stop", "skip",
+                  "change", "cases", "other", "else"):
+            _res, st, _rt, code = run(f"{w} = Int")
+            self.assertEqual(code, 2, w)
+            self.assertEqual(len(st), 1, w)
+            self.assertIn(f"'{w}' is a reserved name", st[0])
+
     def test_reservada_como_nombre(self):
         res, st, rt, code = run("true = Int")
         self.assertEqual(code, 2)

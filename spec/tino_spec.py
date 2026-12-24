@@ -15,7 +15,11 @@ import sys
 # ---------------------------------------------------------------- palabras
 
 RESERVED = {
-    "and", "or", "not", "in", "where",
+    # las 16 palabras del RFC 0001 §3 (0002 §1): se reservan aunque el
+    # fragmento 0002 no las use todavía — llegan con el RFC 0003
+    "if", "else", "each", "in", "while", "loop", "return", "stop", "skip",
+    "change", "cases", "other", "where", "not", "and", "or",
+    # preludio que no se puede sombrear
     "true", "false", "none",
     "Int", "Real", "Bool", "Text", "Bytes", "Never", "Any",
 }

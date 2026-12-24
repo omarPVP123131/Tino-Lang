@@ -45,9 +45,12 @@ pub fn render(err: &StaticError, filename: &str, src_lines: &[&str]) -> String {
     out
 }
 
-const RESERVED: [&str; 15] = [
-    "and", "or", "not", "in", "where", "true", "false", "none", "Int", "Real",
-    "Bool", "Text", "Bytes", "Never", "Any",
+// 16 palabras del RFC 0001 §3 (0002 §1) + preludio no sombreable
+const RESERVED: [&str; 26] = [
+    "if", "else", "each", "in", "while", "loop", "return", "stop", "skip",
+    "change", "cases", "other", "where", "not", "and", "or",
+    "true", "false", "none", "Int", "Real", "Bool", "Text", "Bytes", "Never",
+    "Any",
 ];
 
 pub fn is_reserved(name: &str) -> bool {
