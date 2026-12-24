@@ -1,6 +1,6 @@
 # RFC 0003 — Funciones, control y errores
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** cómo se declaran y llaman las funciones (con nombre y anónimas), cómo se asigna con permiso (`change`), el control de flujo (`if`, `each`, `while`, `loop`, `cases`, `stop`, `skip`), la salida `print` y los errores nuevos. Extiende el fragmento puro del RFC 0002 con estado y llamadas; la memoria (aliasing, liberación) queda para el 0004.
 
