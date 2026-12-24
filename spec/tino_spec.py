@@ -12,6 +12,11 @@ biblioteca estandar de Python. Codigos de salida: 0 ok, 1 fallo en ejecucion,
 """
 import sys
 
+# el limite de 1000 llamadas del RFC 0003 se mide en llamadas de Tino;
+# cada una ocupa varios cuadros de Python, asi que se amplia el propio
+# interprete para que nunca truene antes que el contador del lenguaje
+sys.setrecursionlimit(50000)
+
 # ---------------------------------------------------------------- palabras
 
 RESERVED = {
@@ -106,15 +111,60 @@ def tokenize(src):
     toks = []
     i, line, col = 0, 1, 1
     n = len(src)
+    indents = [0]      # pila de sangrias (RFC 0003, bloques)
+    bracket = 0        # profundidad de ( y [ : dentro, las lineas continuan
     two_char = {"==", "<=", ">=", "<>", ".."}
     one_char = "+-*/%()[]|&:,.<>="
     while i < n:
         c = src[i]
         if c == "\n":
-            toks.append(("nl", "\n", line, col))
+            if bracket == 0:
+                toks.append(("nl", "\n", line, col))
             i += 1
             line += 1
             col = 1
+            if bracket == 0:
+                # la siguiente linea con contenido manda su indentacion
+                p = i
+                scan_line = line
+                indent = None
+                while p < n:
+                    q = p
+                    while q < n and src[q] == " ":
+                        q += 1
+                    if q < n and src[q] == "\t":
+                        raise StaticError(
+                            "tabs are not allowed for indentation",
+                            scan_line, q - p + 1, 1,
+                            help="use spaces for indentation")
+                    if q >= n:
+                        break
+                    if src[q] == "\n":
+                        p = q + 1
+                        scan_line += 1
+                        continue
+                    if src[q] == "#":
+                        while q < n and src[q] != "\n":
+                            q += 1
+                        if q < n:
+                            p = q + 1
+                            scan_line += 1
+                        continue
+                    indent = q - p
+                    break
+                if indent is not None:
+                    top = indents[-1]
+                    if indent > top:
+                        indents.append(indent)
+                        toks.append(("indent", None, scan_line, 1))
+                    elif indent < top:
+                        while indents[-1] > indent:
+                            indents.pop()
+                            toks.append(("dedent", None, scan_line, 1))
+                        if indents[-1] != indent:
+                            raise StaticError(
+                                "inconsistent indentation", scan_line, 1, 1,
+                                help="align the block with its header")
             continue
         if c in " \t\r":
             i += 1
@@ -236,11 +286,18 @@ def tokenize(src):
                               note='Tino spells inequality as "<>" (RFC 0002, section 5)',
                               help='write "<>" instead')
         if c in one_char:
+            if c in "([":
+                bracket += 1
+            elif c in ")]":
+                bracket = max(0, bracket - 1)
             toks.append(("op", c, line, col))
             i += 1
             col += 1
             continue
         raise StaticError(f"unknown symbol '{c}'", line, col, 1)
+    while len(indents) > 1:
+        indents.pop()
+        toks.append(("dedent", None, line, col))
     toks.append(("eof", None, line, col))
     return toks
 
@@ -283,7 +340,30 @@ class Parser:
         self.skip_nls()
         while self.peek()[0] != "eof":
             t = self.peek()
-            if t[0] == "id" and self.peek(1)[0] == "op" and self.peek(1)[1] == "=":
+            if t[0] == "dedent":
+                raise StaticError("unexpected dedent", t[2], t[3], 1)
+            if t[0] == "indent":
+                raise StaticError("unexpected indentation", t[2], t[3], 1)
+            if (t[0] == "id" and self.peek(1)[0] == "op"
+                    and self.peek(1)[1] == "(" and self._fundef_ahead()):
+                items.append(self.parse_fundef())
+            elif (t[0] == "id" and t[1] == "return"
+                    and not (self.peek(1)[0] == "op"
+                             and self.peek(1)[1] in ("=", ":"))):
+                raise StaticError("'return' outside of a function", t[2], t[3],
+                                  6)
+            elif (t[0] == "id" and t[1] in ("stop", "skip")
+                    and not (self.peek(1)[0] == "op"
+                             and self.peek(1)[1] in ("=", ":"))):
+                raise StaticError(f"'{t[1]}' outside of a loop", t[2], t[3],
+                                  len(t[1]))
+            elif (t[0] == "id" and self.peek(1)[0] == "op"
+                    and self.peek(1)[1] == ":"):
+                raise StaticError(
+                    "variable declaration outside of a function", t[2], t[3],
+                    len(t[1]),
+                    help="declare it inside 'main' or another function")
+            elif t[0] == "id" and self.peek(1)[0] == "op" and self.peek(1)[1] == "=":
                 name_tok = self.next()
                 self.next()  # '='
                 if name_tok[1] in RESERVED:
@@ -292,6 +372,11 @@ class Parser:
                                       note="prelude names cannot be redefined "
                                            "(RFC 0002, section 1)",
                                       help="choose another name")
+                if not self._type_ahead():
+                    raise StaticError(
+                        "variable declaration outside of a function",
+                        name_tok[2], name_tok[3], len(name_tok[1]),
+                        help="declare it inside 'main' or another function")
                 ty = self.parse_type()
                 items.append(_node("decl", name_tok[2], name=name_tok[1], type=ty,
                                    col=name_tok[3]))
@@ -301,6 +386,309 @@ class Parser:
                 self.expect_end()
             self.skip_nls()
         return items
+
+    def _type_ahead(self):
+        """True si lo que sigue a '=' puede empezar un tipo (0002)."""
+        t = self.peek()
+        if t[0] == "id":
+            return True
+        if t[0] == "op" and t[1] in ("[", "("):
+            return True
+        if t[0] == "int" and self.peek(1)[0] == "op" and self.peek(1)[1] == "..":
+            return True
+        return False
+
+    def _fundef_ahead(self):
+        """La posicion esta en 'id' y peek(1) es '(': ¿sigue forma de
+        fundef (params) [: tipo] nl indent? (RFC 0003, seccion 2)."""
+        p = self.pos + 2          # primer token dentro de '('
+        depth = 1
+        while p < len(self.toks):
+            t = self.toks[p]
+            if t[0] == "eof":
+                return False
+            if t[0] == "op" and t[1] == "(":
+                depth += 1
+            elif t[0] == "op" and t[1] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            p += 1
+        else:
+            return False
+        p += 1                    # despues del ')' que cierra
+        if p < len(self.toks) and self.toks[p][0] == "op" \
+                and self.toks[p][1] == ":":
+            while p < len(self.toks) and self.toks[p][0] != "nl":
+                p += 1
+        if p >= len(self.toks) or self.toks[p][0] != "nl":
+            return False
+        p += 1
+        return p < len(self.toks) and self.toks[p][0] == "indent"
+
+    def parse_fundef(self):
+        name_tok = self.next()          # id
+        if name_tok[1] in RESERVED:
+            raise StaticError(f"'{name_tok[1]}' is a reserved name",
+                              name_tok[2], name_tok[3], len(name_tok[1]),
+                              note="prelude names cannot be redefined "
+                                   "(RFC 0002, section 1)",
+                              help="choose another name")
+        self.expect_op("(")
+        params = self.parse_params()
+        ret = None
+        if self.peek()[0] == "op" and self.peek()[1] == ":":
+            self.next()
+            ret = self.parse_type()
+        t = self.next()
+        if t[0] != "nl":
+            raise StaticError("expected end of line after function header",
+                              t[2], t[3], 1)
+        ind = self.next()
+        if ind[0] != "indent":
+            raise StaticError("expected an indented block after function header",
+                              ind[2], ind[3], 1)
+        body = self.parse_block()
+        return _node("fundef", name_tok[2], name=name_tok[1], params=params,
+                     ret=ret, body=body, col=name_tok[3])
+
+    def parse_params(self):
+        params = []
+        if self.peek()[0] == "op" and self.peek()[1] == ")":
+            self.next()
+            return params
+        while True:
+            change = False
+            t = self.peek()
+            if t[0] == "id" and t[1] == "change":
+                self.next()
+                change = True
+            nt = self.next()
+            if nt[0] != "id":
+                raise StaticError("expected parameter name", nt[2], nt[3], 1)
+            if nt[1] in RESERVED:
+                raise StaticError(f"'{nt[1]}' is a reserved name", nt[2], nt[3],
+                                  len(nt[1]),
+                                  note="prelude names cannot be redefined "
+                                       "(RFC 0002, section 1)",
+                                  help="choose another name")
+            self.expect_op(":")
+            ty = self.parse_type()
+            params.append({"name": nt[1], "type": ty, "change": change,
+                           "line": nt[2], "col": nt[3], "len": len(nt[1])})
+            if self.peek()[0] == "op" and self.peek()[1] == ",":
+                self.next()
+                continue
+            break
+        self.expect_op(")")
+        return params
+
+    def parse_block(self):
+        stmts = []
+        while True:
+            self.skip_nls()
+            if self.peek()[0] in ("dedent", "eof"):
+                break
+            st = self.parse_stmt()
+            stmts.append(st)
+            # fin de sentencia: nl propio, dedent de cierre, o — si la
+            # sentencia era multiliena — el nl que ya consumio su
+            # estructura anidada (bloques, literales de funcion)
+            nt = self.peek()
+            if nt[0] == "nl":
+                self.next()
+            elif nt[0] in ("dedent", "eof"):
+                pass
+            elif nt[2] > st.get("line", 0):
+                pass
+            else:
+                raise StaticError(
+                    f"expected end of line, found {show_tok(nt)}",
+                    nt[2], nt[3], 1)
+        if self.peek()[0] == "dedent":
+            self.next()
+        if not stmts:
+            raise StaticError("expected at least one statement in the block",
+                              self.peek()[2], self.peek()[3], 1)
+        return stmts
+
+    def _expect_body(self, header):
+        t = self.next()
+        if t[0] != "nl":
+            raise StaticError(f"expected end of line after '{header}'",
+                              t[2], t[3], 1)
+        ind = self.next()
+        if ind[0] != "indent":
+            raise StaticError(f"expected an indented block after '{header}'",
+                              ind[2], ind[3], 1)
+        return self.parse_block()
+
+    def parse_stmt(self):
+        t = self.peek()
+        if t[0] == "id":
+            w = t[1]
+            if w == "if":
+                return self.parse_if(is_expr=False)
+            if w == "each":
+                return self.parse_each()
+            if w == "while":
+                return self.parse_while()
+            if w == "loop":
+                self.next()
+                body = self._expect_body("loop")
+                return _node("loop", t[2], body=body, col=t[3])
+            if w in ("stop", "skip"):
+                self.next()
+                return _node(w, t[2], col=t[3])
+            if w == "return":
+                self.next()
+                if self.peek()[0] in ("nl", "dedent", "eof"):
+                    e = _node("lit", t[2], v=NONE_VALUE, col=t[3])
+                else:
+                    e = self.parse_expr()
+                return _node("return", t[2], e=e, col=t[3])
+            if w == "cases":
+                return self.parse_cases()
+            if self.peek(1)[0] == "op" and self.peek(1)[1] == ":":
+                name_tok = self.next()
+                self.next()  # ':'
+                if name_tok[1] in RESERVED:
+                    raise StaticError(f"'{name_tok[1]}' is a reserved name",
+                                      name_tok[2], name_tok[3],
+                                      len(name_tok[1]),
+                                      note="prelude names cannot be redefined "
+                                           "(RFC 0002, section 1)",
+                                      help="choose another name")
+                ty = self.parse_type()
+                self.expect_op("=")
+                init = self.parse_expr()
+                return _node("vardecl", name_tok[2], name=name_tok[1], type=ty,
+                             init=init, col=name_tok[3])
+            if self.peek(1)[0] == "op" and self.peek(1)[1] == "=":
+                name_tok = self.next()
+                self.next()  # '='
+                if name_tok[1] in RESERVED:
+                    raise StaticError(f"'{name_tok[1]}' is a reserved name",
+                                      name_tok[2], name_tok[3],
+                                      len(name_tok[1]),
+                                      note="prelude names cannot be redefined "
+                                           "(RFC 0002, section 1)",
+                                      help="choose another name")
+                init = self.parse_expr()
+                return _node("assign", name_tok[2], name=name_tok[1], init=init,
+                             col=name_tok[3])
+            if (self.peek(1)[0] == "op" and self.peek(1)[1] == "("
+                    and self._fundef_ahead()):
+                raise StaticError(
+                    "nested function declarations are not allowed", t[2], t[3],
+                    len(t[1]), help="move the function to the top level")
+        e = self.parse_expr()
+        return _node("exprstmt", t[2], e=e)
+
+    def parse_if(self, is_expr):
+        if_tok = self.next()            # 'if'
+        cond = self.parse_expr()
+        t = self.next()
+        if t[0] != "nl":
+            raise StaticError("expected end of line after 'if'", t[2], t[3], 1)
+        ind = self.next()
+        if ind[0] != "indent":
+            raise StaticError("expected an indented block under 'if'",
+                              ind[2], ind[3], 1)
+        then_body = self.parse_block()
+        else_body = None
+        if self.peek()[0] == "id" and self.peek()[1] == "else":
+            self.next()
+            t2 = self.next()
+            if t2[0] != "nl":
+                raise StaticError("expected end of line after 'else'",
+                                  t2[2], t2[3], 1)
+            ind2 = self.next()
+            if ind2[0] != "indent":
+                raise StaticError("expected an indented block under 'else'",
+                                  ind2[2], ind2[3], 1)
+            else_body = self.parse_block()
+        elif is_expr:
+            raise StaticError(
+                "an 'if' used as a value needs an 'else' branch",
+                if_tok[2], if_tok[3], 2,
+                help="add an 'else' branch with the other value")
+        return _node("if", if_tok[2], cond=cond, then=then_body,
+                     else_=else_body, is_expr=is_expr, col=if_tok[3])
+
+    def parse_each(self):
+        t = self.next()                  # 'each'
+        v = self.next()
+        if v[0] != "id":
+            raise StaticError("expected a loop variable after 'each'",
+                              v[2], v[3], 1)
+        if v[1] in RESERVED:
+            raise StaticError(f"'{v[1]}' is a reserved name", v[2], v[3],
+                              len(v[1]),
+                              note="prelude names cannot be redefined "
+                                   "(RFC 0002, section 1)",
+                              help="choose another name")
+        it = self.next()
+        if not (it[0] == "id" and it[1] == "in"):
+            raise StaticError("expected 'in' after the loop variable",
+                              it[2], it[3], 2 if it[0] == "id" else 1)
+        seq = self.parse_expr()
+        body = self._expect_body("each")
+        return _node("each", t[2], var=v[1], var_line=v[2], var_col=v[3],
+                     seq=seq, body=body, col=t[3])
+
+    def parse_while(self):
+        t = self.next()                  # 'while'
+        cond = self.parse_expr()
+        body = self._expect_body("while")
+        return _node("while", t[2], cond=cond, body=body, col=t[3])
+
+    def parse_cases(self):
+        t = self.next()                  # 'cases'
+        scrut = self.parse_expr()
+        body_t = self.next()
+        if body_t[0] != "nl":
+            raise StaticError("expected end of line after 'cases'",
+                              body_t[2], body_t[3], 1)
+        ind = self.next()
+        if ind[0] != "indent":
+            raise StaticError("expected an indented block under 'cases'",
+                              ind[2], ind[3], 1)
+        arms = []
+        other = None
+        while True:
+            self.skip_nls()
+            if self.peek()[0] in ("dedent", "eof"):
+                break
+            pt = self.peek()
+            if pt[0] == "id" and pt[1] == "other":
+                self.next()
+                t_o = self.next()
+                if t_o[0] != "nl":
+                    raise StaticError("expected end of line after 'other'",
+                                      t_o[2], t_o[3], 1)
+                ind_o = self.next()
+                if ind_o[0] != "indent":
+                    raise StaticError(
+                        "expected an indented block under 'other'",
+                        ind_o[2], ind_o[3], 1)
+                other = self.parse_block()
+                self.skip_nls()
+                break
+            pat = self.parse_expr()
+            self.expect_end()
+            pind = self.next()
+            if pind[0] != "indent":
+                raise StaticError("expected an indented block under the case",
+                                  pind[2], pind[3], 1)
+            ablock = self.parse_block()
+            arms.append({"pat": pat, "body": ablock})
+        if self.peek()[0] == "dedent":
+            self.next()
+        if not arms and other is None:
+            raise StaticError("expected at least one case", t[2], t[3], 1)
+        return _node("cases", t[2], scrut=scrut, arms=arms, other=other,
+                     col=t[3])
 
     def expect_end(self):
         t = self.next()
@@ -486,11 +874,42 @@ class Parser:
                 idx = self.parse_expr()
                 self.expect_op("]")
                 e = _node("index", t[2], a=e, idx=idx, col=t[3])
+            elif t[0] == "op" and t[1] == "(":
+                self.next()
+                args = []
+                if not (self.peek()[0] == "op" and self.peek()[1] == ")"):
+                    while True:
+                        ct = self.peek()
+                        if ct[0] == "id" and ct[1] == "change":
+                            chg = self.next()   # 'change'
+                            nxt = self.peek()
+                            if (nxt[0] != "id" or nxt[1] in RESERVED
+                                    or (self.peek(1)[0] == "op"
+                                        and self.peek(1)[1] in (".", "(", "["))):
+                                raise StaticError(
+                                    "'change' argument must be a variable",
+                                    nxt[2], nxt[3], 1)
+                            vt = self.next()
+                            vnode = _node("var", vt[2], name=vt[1],
+                                          col=vt[3])
+                            vnode["change_arg"] = True
+                            args.append(vnode)
+                        else:
+                            args.append(self.parse_expr())
+                        if self.peek()[0] == "op" and self.peek()[1] == ",":
+                            self.next()
+                            continue
+                        break
+                self.expect_op(")")
+                e = _node("call", t[2], f=e, args=args, col=t[3])
             else:
                 break
         return e
 
     def parse_primary(self):
+        t = self.peek()
+        if t[0] == "id" and t[1] == "if":
+            return self.parse_if(is_expr=True)
         t = self.next()
         if t[0] in ("int", "float", "text", "bytes"):
             return _node("lit", t[2], v=t[1], col=t[3])
@@ -499,8 +918,9 @@ class Parser:
                 return _node("lit", t[2], v=(t[1] == "true"), col=t[3])
             if t[1] == "none":
                 return _node("lit", t[2], v=NONE_VALUE, col=t[3])
-            if self.peek()[0] == "op" and self.peek()[1] == "(":
-                self.next()
+            if (self.peek()[0] == "op" and self.peek(1)[0] == "id"
+                    and self.peek(2)[0] == "op" and self.peek(2)[1] == ":"):
+                self.next()  # '('
                 args = []
                 while True:
                     f = self.next()
@@ -518,6 +938,18 @@ class Parser:
                 return _node("ctor", t[2], name=t[1], args=args, col=t[3])
             return _node("var", t[2], name=t[1], col=t[3])
         if t[0] == "op" and t[1] == "(":
+            if ((self.peek()[0] == "id" and self.peek(1)[0] == "op"
+                 and self.peek(1)[1] == ":")
+                    or (self.peek()[0] == "op" and self.peek()[1] == ")"
+                        and self.peek(1)[0] == "op"
+                        and self.peek(1)[1] == ":")):
+                # literal de funcion: (p: T, ...): R  nl  INDENT  bloque
+                params = self.parse_params()
+                self.expect_op(":")
+                ret = self.parse_type()
+                body = self._expect_body("function literal")
+                return _node("fnlit", t[2], params=params, ret=ret,
+                             body=body, col=t[3])
             e = self.parse_expr()
             self.expect_op(")")
             return e
@@ -551,6 +983,10 @@ class Parser:
 def show_tok(t):
     if t[0] == "eof":
         return "end of input"
+    if t[0] == "indent":
+        return "indentation"
+    if t[0] == "dedent":
+        return "end of block"
     if t[0] == "nl":
         return "end of line"
     if t[0] in ("int", "float"):
@@ -668,6 +1104,8 @@ def fit_in(value, t, aliases):
     k = t["k"]
     if k == "any":
         return True
+    if k == "func":
+        return isinstance(value, (FunctionRef, Closure))
     if k == "never":
         return False
     if k == "name":  # atomo sin definir
@@ -741,6 +1179,12 @@ def subset3(a, b, aliases, _seen=None):
     a, b = resolve(a, aliases), resolve(b, aliases)
     if b["k"] == "any" or a["k"] == "never":
         return "yes"
+    if a["k"] == "none":
+        if b["k"] == "none":
+            return "yes"
+        if b["k"] == "union":
+            return "unknown"
+        return "no"
     if b["k"] == "never":
         return "no"
     if a["k"] == "any":
@@ -1002,6 +1446,594 @@ def check_union_operand(t, aliases, statics):
     check_type(t, aliases, statics)
 
 
+# Contexto del chequeo de funciones (RFC 0003): se reemplaza en cada
+# fundef/fnlit y se restaura al salir. "types" es el env plano que lee
+# check_expr; "mut" guarda permisos por nombre.
+CHECK = {"types": {}, "mut": {}, "blocks": [set()], "loop": 0,
+         "ret": None, "refs": set(), "funcs": {}, "locals": set(),
+         "in_fn": False}
+
+
+def ck_save():
+    c = CHECK
+    return (c["types"], c["mut"], c["blocks"], c["loop"], c["ret"],
+            c["refs"], c["funcs"], c["locals"], c["in_fn"])
+
+
+def ck_restore(st):
+    (CHECK["types"], CHECK["mut"], CHECK["blocks"], CHECK["loop"],
+     CHECK["ret"], CHECK["refs"], CHECK["funcs"], CHECK["locals"],
+     CHECK["in_fn"]) = st
+
+
+def widen(t, aliases):
+    """RFC 0003, seccion 3: los tipos cuyo conjunto son enteros se
+    ensanchan a Int (recursivo dentro de estructuras); el resto tal cual."""
+    if is_intish(t, aliases):
+        return t_base("Int")
+    r = resolve(t, aliases)
+    if r["k"] == "list":
+        return {"k": "list", "elem": widen(r["elem"], aliases)}
+    if r["k"] == "map":
+        return {"k": "map", "key": widen(r["key"], aliases),
+                "val": widen(r["val"], aliases)}
+    if r["k"] == "struct":
+        return {"k": "struct",
+                "fields": [(f, widen(ft, aliases)) for f, ft in r["fields"]]}
+    if r["k"] == "union":
+        return union_node(widen(r["a"], aliases), widen(r["b"], aliases))
+    return t
+
+
+def pattern_key(pat):
+    """Clave de un patron de 'cases' para duplicados/exhaustividad;
+    en un solo espacio con finite_members (atomos, bool, literales)."""
+    k = pat["k"]
+    if k == "var":
+        return pat["name"]
+    if k == "lit":
+        v = pat["v"]
+        if v is NONE_VALUE:
+            return "none"
+        if v is True or v is False:
+            return "true" if v else "false"
+        return str(v)
+    if k == "neg":
+        return f"-{pat['a']['v']}"
+    return "?"
+
+
+def pattern_render(pat):
+    k = pat["k"]
+    if k == "var":
+        return pat["name"]
+    if k == "lit":
+        return fmt(pat["v"])
+    if k == "neg":
+        return f"-{pat['a']['v']}"
+    return "?"
+
+
+def returns_always(stmts):
+    """¿El bloque termina siempre con 'return' o un 'loop' infinito?"""
+    if not stmts:
+        return False
+    last = stmts[-1]
+    k = last["k"]
+    if k == "return":
+        return True
+    if k == "if" and last["else_"] is not None:
+        return (returns_always(last["then"])
+                and returns_always(last["else_"]))
+    if k == "loop":
+        return returns_always(last["body"])
+    if k == "cases":
+        if last["other"] is None:
+            return False
+        return (returns_always(last["other"])
+                and all(returns_always(a["body"]) for a in last["arms"]))
+    return False
+
+
+def block_value_node(stmts):
+    if not stmts:
+        return None
+    return stmts[-1]
+
+
+def check_cond(node, aliases, statics, note):
+    tc = check_expr(node, aliases, CHECK["types"], statics)
+    boolt = t_base("Bool")
+    r = subset3(tc, boolt, aliases)
+    if r == "no":
+        raise type_mismatch(node, tc, boolt, aliases, note)
+    if r == "unknown":
+        node["guard"] = boolt
+    return tc
+
+
+def pass_signatures(items, aliases, statics):
+    """Firmas de todas las funciones antes de chequear cuerpos (permite
+    la recursion mutua). Tambien valida la forma de 'main' (RFC 0003)."""
+    funcs = {}
+    for it in items:
+        if it["k"] != "fundef":
+            continue
+        name = it["name"]
+        if name in funcs:
+            raise StaticError(f"function '{name}' is already defined",
+                              it["line"], it["col"], len(name),
+                              help="remove one of the definitions")
+        if name in aliases:
+            raise StaticError(f"'{name}' is a type, not a function",
+                              it["line"], it["col"], len(name),
+                              note="types and functions share one namespace")
+        for pr in it["params"]:
+            check_type(pr["type"], aliases, statics)
+        if it["ret"] is not None:
+            check_type(it["ret"], aliases, statics)
+        funcs[name] = it
+    if "print" not in funcs:
+        funcs["print"] = {"builtin": "print"}
+    if "main" in funcs:
+        fd = funcs["main"]
+        if fd["params"]:
+            raise StaticError("main must take no arguments", fd["line"],
+                              fd["col"], 4,
+                              help="remove the parameters")
+        if fd["ret"] is not None and resolve(fd["ret"], aliases)["k"] != "none":
+            raise StaticError("main must return none", fd["line"], fd["col"],
+                              4, help="remove the return type or use none")
+    return funcs
+
+
+def check_fundef(fd, funcs, aliases, statics):
+    snap = ck_save()
+    CHECK["types"] = {}
+    CHECK["mut"] = {}
+    CHECK["blocks"] = [set()]
+    CHECK["loop"] = 0
+    CHECK["refs"] = set()
+    CHECK["funcs"] = funcs
+    CHECK["locals"] = set()
+    CHECK["in_fn"] = True
+    CHECK["ret"] = fd["ret"] if fd["ret"] is not None else t_none()
+    seen = set()
+    for pr in fd["params"]:
+        if pr["name"] in seen:
+            raise StaticError(f"duplicate parameter '{pr['name']}'",
+                              pr["line"], pr["col"], pr["len"],
+                              help="give each parameter a distinct name")
+        seen.add(pr["name"])
+        CHECK["types"][pr["name"]] = pr["type"]
+        CHECK["mut"][pr["name"]] = {"change": pr["change"], "loop": False,
+                                    "param": True}
+        CHECK["blocks"][0].add(pr["name"])
+        CHECK["locals"].add(pr["name"])
+    try:
+        ret_ty = check_block(fd["body"], aliases, statics)
+        if not returns_always(fd["body"]):
+            r = subset3(ret_ty, CHECK["ret"], aliases)
+            node = block_value_node(fd["body"])
+            if r == "no":
+                raise type_mismatch(node, ret_ty, CHECK["ret"], aliases,
+                                    "the function must end with a value "
+                                    "of its return type")
+            if r == "unknown" and node is not None:
+                node["guard"] = CHECK["ret"]
+    finally:
+        ck_restore(snap)
+
+
+def check_block(stmts, aliases, statics):
+    snap_t = CHECK["types"]
+    snap_m = CHECK["mut"]
+    CHECK["types"] = dict(snap_t)
+    CHECK["mut"] = dict(snap_m)
+    CHECK["blocks"].append(set())
+    last_ty = t_none()
+    try:
+        for st in stmts:
+            last_ty = check_stmt(st, aliases, statics)
+    finally:
+        CHECK["blocks"].pop()
+        CHECK["types"] = snap_t
+        CHECK["mut"] = snap_m
+    return last_ty
+
+
+def check_stmt(st, aliases, statics):
+    k = st["k"]
+    if k == "vardecl":
+        check_type(st["type"], aliases, statics)
+        ti = check_expr(st["init"], aliases, CHECK["types"], statics)
+        r = subset3(ti, st["type"], aliases)
+        if r == "no":
+            raise type_mismatch(st["init"], ti, st["type"], aliases,
+                                "value does not fit the declared type")
+        if r == "unknown":
+            st["init"]["guard"] = st["type"]
+        name = st["name"]
+        if name in CHECK["blocks"][-1]:
+            raise StaticError(
+                f"variable '{name}' is already declared", st["line"],
+                st["col"], st.get("len", len(name)),
+                note="each name is declared once per block",
+                help="use another name or remove the first declaration")
+        CHECK["types"][name] = widen(st["type"], aliases)
+        CHECK["mut"][name] = {"change": False, "loop": False, "param": False}
+        CHECK["blocks"][-1].add(name)
+        CHECK["locals"].add(name)
+        return t_none()
+    if k == "assign":
+        name = st["name"]
+        # un literal de funcion se declara antes de chequear su cuerpo
+        # (permite la recursion directa; el tipo solo depende de la firma)
+        if name not in CHECK["types"] and st["init"]["k"] == "fnlit":
+            CHECK["types"][name] = func_type_of(
+                {"params": st["init"]["params"], "ret": st["init"]["ret"]})
+            CHECK["mut"][name] = {"change": False, "loop": False,
+                                  "param": False}
+            CHECK["blocks"][-1].add(name)
+            CHECK["locals"].add(name)
+        ti = check_expr(st["init"], aliases, CHECK["types"], statics)
+        if name in CHECK["types"]:
+            mi = CHECK["mut"].get(name)
+            if mi is None:
+                mi = {"change": False, "loop": False, "param": False}
+            if mi["param"] and not mi["change"]:
+                raise StaticError(
+                    f"cannot assign to immutable parameter '{name}'",
+                    st["line"], st["col"], len(name),
+                    help=f"declare it as 'change {name}: T' to allow "
+                         "assignment")
+            if mi["loop"]:
+                raise StaticError(
+                    f"cannot assign to loop variable '{name}'", st["line"],
+                    st["col"], len(name),
+                    help="use a variable declared before the loop")
+            want = CHECK["types"][name]
+            r = subset3(ti, want, aliases)
+            if r == "no":
+                raise type_mismatch(st["init"], ti, want, aliases,
+                                    "value does not fit the variable's type")
+            if r == "unknown":
+                st["init"]["guard"] = want
+            return t_none()
+        # declaracion implicita con inferencia
+        CHECK["types"][name] = widen(ti, aliases)
+        CHECK["mut"][name] = {"change": False, "loop": False, "param": False}
+        CHECK["blocks"][-1].add(name)
+        CHECK["locals"].add(name)
+        return t_none()
+    if k == "exprstmt":
+        return check_expr(st["e"], aliases, CHECK["types"], statics)
+    if k == "if":
+        check_cond(st["cond"], aliases, statics,
+                   "'if' needs a Bool condition")
+        then_ty = check_block(st["then"], aliases, statics)
+        if st["else_"] is None:
+            return t_none()
+        else_ty = check_block(st["else_"], aliases, statics)
+        return union_node(then_ty, else_ty)
+    if k == "each":
+        ts = check_expr(st["seq"], aliases, CHECK["types"], statics)
+        rs = resolve(ts, aliases)
+        if rs["k"] not in ("list", "map"):
+            raise StaticError(
+                f"'each' needs a list or a map, found {render(ts, aliases)}",
+                st["line"], st["col"], 4,
+                help="iterate over a list or over the keys of a map")
+        elem = rs["elem"] if rs["k"] == "list" else rs["key"]
+        snap_t = CHECK["types"]
+        snap_m = CHECK["mut"]
+        CHECK["types"] = dict(snap_t)
+        CHECK["mut"] = dict(snap_m)
+        CHECK["types"][st["var"]] = widen(elem, aliases)
+        CHECK["mut"][st["var"]] = {"change": False, "loop": True,
+                                   "param": False}
+        CHECK["loop"] += 1
+        try:
+            check_block(st["body"], aliases, statics)
+        finally:
+            CHECK["loop"] -= 1
+            CHECK["types"] = snap_t
+            CHECK["mut"] = snap_m
+        return t_none()
+    if k == "while":
+        check_cond(st["cond"], aliases, statics,
+                   "'while' needs a Bool condition")
+        CHECK["loop"] += 1
+        try:
+            check_block(st["body"], aliases, statics)
+        finally:
+            CHECK["loop"] -= 1
+        return t_none()
+    if k == "loop":
+        CHECK["loop"] += 1
+        try:
+            check_block(st["body"], aliases, statics)
+        finally:
+            CHECK["loop"] -= 1
+        return t_none()
+    if k == "cases":
+        return check_cases(st, aliases, statics)
+    if k in ("stop", "skip"):
+        if CHECK["loop"] == 0:
+            raise StaticError(f"'{k}' outside of a loop", st["line"],
+                              st["col"], len(k))
+        return t_none()
+    if k == "return":
+        if not CHECK["in_fn"]:
+            raise StaticError("'return' outside of a function", st["line"],
+                              st["col"], 6)
+        te = check_expr(st["e"], aliases, CHECK["types"], statics)
+        r = subset3(te, CHECK["ret"], aliases)
+        if r == "no":
+            raise type_mismatch(st["e"], te, CHECK["ret"], aliases,
+                                "the returned value does not fit the "
+                                "declared return type")
+        if r == "unknown":
+            st["e"]["guard"] = CHECK["ret"]
+        return t_none()
+    raise StaticError(f"unsupported statement '{k}'", st.get("line", 1),
+                      st.get("col", 1), 1)
+
+
+def finite_members(t, aliases, _seen=None):
+    """Conjunto de valores de un tipo finito (variantes, Bool, atomos);
+    None si el tipo es infinito (Int, Text, ...)."""
+    if _seen is None:
+        _seen = set()
+    if id(t) in _seen:
+        return None
+    _seen = _seen | {id(t)}
+    t = resolve(t, aliases)
+    if t["k"] == "name":
+        return {t["name"]}
+    if t["k"] == "union":
+        a = finite_members(t["a"], aliases, _seen)
+        b = finite_members(t["b"], aliases, _seen)
+        if a is not None and b is not None:
+            return a | b
+        return None
+    if t["k"] == "base" and t["name"] == "Bool":
+        return {"true", "false"}
+    return None
+
+
+def check_cases(st, aliases, statics):
+    tsc = check_expr(st["scrut"], aliases, CHECK["types"], statics)
+    rsc = resolve(tsc, aliases)
+    seen = set()
+    for arm in st["arms"]:
+        pat = arm["pat"]
+        pk = pat["k"]
+        if pk == "var" and pat["name"] in CHECK["types"]:
+            raise StaticError(
+                "case pattern must be an atom, integer, boolean, or text "
+                "literal", pat["line"], pat["col"], len(pat["name"]),
+                help="use a variant name such as 'Red'")
+        if pk == "var":
+            if pat["name"] not in ATOMS:
+                raise StaticError(
+                    f"unknown name '{pat['name']}'", pat["line"], pat["col"],
+                    len(pat["name"]), help="declare it or check the spelling")
+            tp = {"k": "name", "name": pat["name"]}
+        elif pk == "lit":
+            tp = check_expr(pat, aliases, CHECK["types"], statics)
+        elif pk == "neg" and pat["a"]["k"] == "lit" \
+                and isinstance(pat["a"]["v"], int) \
+                and not isinstance(pat["a"]["v"], bool):
+            tp = check_expr(pat, aliases, CHECK["types"], statics)
+        else:
+            raise StaticError(
+                "case pattern must be an atom, integer, boolean, or text "
+                "literal", pat.get("line", st["line"]),
+                pat.get("col", st["col"]), 1,
+                help="use a variant name, a number, true/false, or text")
+        r = subset3(tp, tsc, aliases)
+        if r == "no":
+            shared = (f"no value is shared with {render(tsc, aliases)}")
+            raise StaticError(
+                f"case {render(tp, aliases)} cannot be a value of "
+                f"{render(tsc, aliases)}", pat["line"], pat["col"], 1,
+                note=shared)
+        if r == "unknown":
+            pat["guard"] = tsc
+        key = pattern_key(pat)
+        if key in seen:
+            raise StaticError(f"duplicate case '{pattern_render(pat)}'",
+                              pat["line"], pat["col"], 1,
+                              note="each value is matched only once")
+        seen.add(key)
+    # exhaustividad
+    other = st["other"]
+    finite = finite_members(tsc, aliases)
+    if finite is not None:
+        if other is None:
+            missing = sorted(finite - {k for k in seen})
+            if missing:
+                raise StaticError(
+                    f"cases does not cover '{render(tsc, aliases)}'",
+                    st["line"], st["col"], 5,
+                    note="missing: " + ", ".join(missing),
+                    help="add the missing cases or an 'other' branch")
+    else:
+        if other is None:
+            raise StaticError(
+                f"cases on {render(tsc, aliases)} needs 'other'",
+                st["line"], st["col"], 5,
+                note="no finite set of patterns covers every value",
+                help="add an 'other' branch")
+    CHECK["loop"] += 1
+    value = None
+    try:
+        for arm in st["arms"]:
+            vt = check_block(arm["body"], aliases, statics)
+            value = vt if value is None else union_node(value, vt)
+        if other is not None:
+            vt = check_block(other, aliases, statics)
+            value = vt if value is None else union_node(value, vt)
+    finally:
+        CHECK["loop"] -= 1
+    if value is None:
+        value = t_none()
+    # como ultimo elemento del bloque, 'cases' aporta sus valores de rama
+    # (mismo criterio que un 'if' con 'else'); si no, es sentencia: none
+    return value
+
+
+def func_type_of(fd):
+    if fd.get("builtin") == "print":
+        return {"k": "func", "builtin": "print", "args": [],
+                "changes": [], "pnames": [], "ret": t_none()}
+    return {"k": "func",
+            "args": [pr["type"] for pr in fd["params"]],
+            "changes": [pr["change"] for pr in fd["params"]],
+            "pnames": [pr["name"] for pr in fd["params"]],
+            "ret": fd["ret"] if fd["ret"] is not None else t_none()}
+
+
+def check_if_expr(e, aliases, statics):
+    check_cond(e["cond"], aliases, statics, "'if' needs a Bool condition")
+    then_ty = check_block(e["then"], aliases, statics)
+    if e["else_"] is None:
+        return t_none()
+    else_ty = check_block(e["else_"], aliases, statics)
+    return union_node(then_ty, else_ty)
+
+
+def check_call(e, aliases, statics):
+    tf = check_expr(e["f"], aliases, CHECK["types"], statics)
+    rf = resolve(tf, aliases)
+    if rf["k"] != "func":
+        raise StaticError(
+            f"cannot call a value of type {render(tf, aliases)}",
+            e["line"], e["col"], 1, help="only functions can be called")
+    # print: builtin variadic
+    if rf.get("builtin") == "print":
+        for a in e["args"]:
+            ta = check_expr(a, aliases, CHECK["types"], statics)
+            if resolve(ta, aliases)["k"] == "func":
+                raise StaticError(
+                    "cannot print a function", a.get("line", e["line"]),
+                    a.get("col", e["col"]), 1,
+                    help="call it first or pass a value")
+        return t_none()
+    args_t = rf["args"]
+    fname = (e["f"]["name"] if e["f"].get("k") == "var" else "function")
+    if len(e["args"]) != len(args_t):
+        raise StaticError(
+            f"wrong number of arguments for '{fname}': expected "
+            f"{len(args_t)}, found {len(e['args'])}", e["line"], e["col"], 1,
+            note="wrong call signature",
+            help="check the number of arguments")
+    seen_change = set()
+    for i, (a, want) in enumerate(zip(e["args"], args_t)):
+        ta = check_expr(a, aliases, CHECK["types"], statics)
+        if a.get("change_arg"):
+            if a["k"] != "var":
+                raise StaticError(
+                    "'change' argument must be a variable", a.get(
+                        "line", e["line"]), a.get("col", e["col"]), 1)
+            nm = a["name"]
+            if nm in seen_change:
+                raise StaticError(
+                    f"variable '{nm}' passed with 'change' twice",
+                    a.get("line", e["line"]), a.get("col", e["col"]),
+                    len(nm), help="pass it once")
+            seen_change.add(nm)
+            mi = CHECK["mut"].get(nm)
+            if mi is None or (mi["param"] and not mi["change"]) \
+                    or mi["loop"]:
+                help_txt = ("use a variable declared before the loop"
+                            if mi and mi["loop"] else
+                            f"declare it as 'change {nm}: T' to allow "
+                            "assignment")
+                raise StaticError(
+                    f"variable '{nm}' cannot be passed with 'change'",
+                    a.get("line", e["line"]), a.get("col", e["col"]),
+                    len(nm), help=help_txt)
+            changes = rf.get("changes") or []
+            if i < len(changes) and not changes[i]:
+                pns = rf.get("pnames") or ["?"]
+                raise StaticError(
+                    f"cannot pass 'change' to parameter '{pns[i]}': it is "
+                    "not declared with 'change'",
+                    a.get("line", e["line"]), a.get("col", e["col"]), 1,
+                    help=f"declare it as 'change {pns[i]}: "
+                         f"{render(want, aliases)}'")
+        r = subset3(ta, want, aliases)
+        if r == "no":
+            raise type_mismatch(a, ta, want, aliases,
+                                f"argument {i + 1} does not fit the "
+                                "parameter type")
+        if r == "unknown":
+            a["guard"] = want
+    return rf["ret"]
+
+
+def check_fnlit(e, aliases, statics):
+    outer_t = CHECK["types"]
+    outer_m = CHECK["mut"]
+    outer_blocks = CHECK["blocks"]
+    outer_refs = CHECK["refs"]
+    outer_locals = CHECK["locals"]
+    outer_loop = CHECK["loop"]
+    outer_ret = CHECK["ret"]
+    outer_infn = CHECK["in_fn"]
+    outer_funcs = CHECK["funcs"]
+    CHECK["types"] = dict(outer_t)
+    CHECK["mut"] = dict(outer_m)
+    CHECK["blocks"] = [set()]
+    CHECK["refs"] = set()
+    CHECK["locals"] = set()
+    CHECK["loop"] = 0
+    CHECK["in_fn"] = True
+    CHECK["ret"] = e["ret"] if e["ret"] is not None else t_none()
+    seen = set()
+    for pr in e["params"]:
+        check_type(pr["type"], aliases, statics)
+        if pr["name"] in seen:
+            raise StaticError(f"duplicate parameter '{pr['name']}'",
+                              pr["line"], pr["col"], pr["len"],
+                              help="give each parameter a distinct name")
+        seen.add(pr["name"])
+        CHECK["types"][pr["name"]] = pr["type"]
+        CHECK["mut"][pr["name"]] = {"change": pr["change"], "loop": False,
+                                    "param": True}
+        CHECK["blocks"][0].add(pr["name"])
+        CHECK["locals"].add(pr["name"])
+    try:
+        ret_ty = check_block(e["body"], aliases, statics)
+        if not returns_always(e["body"]):
+            r = subset3(ret_ty, CHECK["ret"], aliases)
+            node = block_value_node(e["body"])
+            if r == "no":
+                raise type_mismatch(node, ret_ty, CHECK["ret"], aliases,
+                                    "the function must end with a value "
+                                    "of its return type")
+            if r == "unknown" and node is not None:
+                node["guard"] = CHECK["ret"]
+        # capturas: variables libres del entorno exterior (por copia)
+        body_refs = CHECK["refs"]
+        e["captures"] = sorted(
+            (body_refs & set(outer_t)) - CHECK["locals"])
+    finally:
+        refs = CHECK["refs"]
+        CHECK["types"] = outer_t
+        CHECK["mut"] = outer_m
+        CHECK["blocks"] = outer_blocks
+        CHECK["refs"] = outer_refs | refs
+        CHECK["locals"] = outer_locals
+        CHECK["loop"] = outer_loop
+        CHECK["ret"] = outer_ret
+        CHECK["in_fn"] = outer_infn
+        CHECK["funcs"] = outer_funcs
+    return func_type_of({"params": e["params"], "ret": e["ret"]})
+
+
 def check_expr(e, aliases, env, statics):
     if "ty" in e:
         return e["ty"]
@@ -1029,15 +2061,24 @@ def _check_expr(e, aliases, env, statics):
         raise StaticError("unsupported literal", e.get("line", 1), e.get("col", 1), 1)
     if k == "var":
         if e["name"] in env:
+            CHECK["refs"].add(e["name"])
             return env[e["name"]]
         if e["name"] in aliases:
             raise StaticError(f"'{e['name']}' is a type, not a value", e["line"],
                               e.get("col", 1), len(e["name"]),
                               note="types cannot be used as values")
+        if e["name"] in CHECK["funcs"]:
+            return func_type_of(CHECK["funcs"][e["name"]])
         if e["name"] in ATOMS:
             return {"k": "name", "name": e["name"]}
         raise StaticError(f"unknown name '{e['name']}'", e["line"], e.get("col", 1),
                           len(e["name"]), help="declare it or check the spelling")
+    if k == "call":
+        return check_call(e, aliases, statics)
+    if k == "fnlit":
+        return check_fnlit(e, aliases, statics)
+    if k == "if":
+        return check_if_expr(e, aliases, statics)
     if k == "un":
         ta = check_expr(e["a"], aliases, env, statics)
         boolt = t_base("Bool")
@@ -1190,6 +2231,11 @@ def check_bin(e, aliases, env, statics):
                 node["guard"] = boolt
         return boolt
     if op in ("==", "<>"):
+        if resolve(ta, aliases)["k"] == "func" or \
+                resolve(tb, aliases)["k"] == "func":
+            raise StaticError(
+                "functions cannot be compared", e["line"], e["col"], 1,
+                help="compare their results instead")
         return boolt  # igualdad siempre permitida entre valores (el runtime decide)
     if op in ("<", "<=", ">", ">="):
         if subset3(ta, tb, aliases) == "no" and subset3(tb, ta, aliases) == "no":
@@ -1329,6 +2375,204 @@ def strip_none(t, aliases):
 
 # ---------------------------------------------------------------- evaluacion (seccion 6)
 
+class _Return(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+class _Stop(Exception):
+    pass
+
+
+class _Skip(Exception):
+    pass
+
+
+class FunctionRef:
+    """Referencia a una funcion nombrada (se guarda como valor)."""
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+
+class Closure:
+    """Literal de funcion con capturas por copia (RFC 0003, seccion 5)."""
+    __slots__ = ("params", "ret", "body", "caps", "names")
+
+    def __init__(self, params, ret, body, caps, names=()):
+        self.params = params
+        self.ret = ret
+        self.body = body
+        self.caps = caps
+        self.names = names
+
+
+FUNCS = {}     # nombre -> nodo fundef o {"builtin": "print"} (por corrida)
+OUTPUT = []    # lineas de 'print' en orden de aparicion
+DEPTH = 0      # profundidad de llamadas; limite 1000 (RFC 0003, seccion 8)
+_MISSING = object()
+
+
+def call_function(fd, args, caller_env, line, aliases, arg_nodes=None,
+                  count=True):
+    """Ejecuta un fundef o un literal; aplica el limite de pila, el valor
+    de retorno y la escritura de parametros 'change' (seccion 4)."""
+    global DEPTH
+    if isinstance(fd, dict) and fd.get("builtin") == "print":
+        OUTPUT.append(" ".join(fmt(v) for v in args))
+        return NONE_VALUE
+    if isinstance(fd, Closure):
+        params, body = fd.params, fd.body
+        scope = dict(fd.caps)
+    else:
+        params, body = fd["params"], fd["body"]
+        scope = {}
+    if len(args) != len(params):
+        raise RuntimeFail(
+            f"function takes {len(params)} arguments but {len(args)} were "
+            f"given (line {line})")
+    for pr, av in zip(params, args):
+        scope[pr["name"]] = av
+    if count:
+        DEPTH += 1
+        if DEPTH > 1000:
+            DEPTH -= 1
+            raise RuntimeFail(f"call stack overflow (line {line})")
+    try:
+        try:
+            v = eval_block(body, scope, aliases)
+        except _Return as r:
+            v = r.value
+    finally:
+        if count:
+            DEPTH -= 1
+    if arg_nodes is not None:
+        for pr, an in zip(params, arg_nodes):
+            if pr["change"] and an is not None and an.get("change_arg"):
+                caller_env[an["name"]] = scope[pr["name"]]
+    return v
+
+
+def eval_call(e, env, aliases):
+    callee, _ = eval_node(e["f"], env, aliases)
+    line = e.get("line", 1)
+    args = [eval_node(a, env, aliases)[0] for a in e["args"]]
+    if isinstance(callee, FunctionRef):
+        fd = FUNCS.get(callee.name)
+        if fd is None:
+            raise RuntimeFail(f"unknown name '{callee.name}' (line {line})")
+    elif isinstance(callee, Closure):
+        fd = callee
+    else:
+        raise RuntimeFail(f"cannot call a value (line {line})")
+    return call_function(fd, args, env, line, aliases, arg_nodes=e["args"])
+
+
+def eval_block(stmts, env, aliases):
+    v = NONE_VALUE
+    for st in stmts:
+        v = eval_stmt(st, env, aliases)
+        if "guard" in st and not fit_in(v, st["guard"], aliases):
+            raise RuntimeFail(
+                f"value {fmt(v)} does not fit "
+                f"{render(st['guard'], aliases, True)} "
+                f"(line {st.get('line', 1)})")
+    return v
+
+
+def eval_stmt(st, env, aliases):
+    k = st["k"]
+    if k in ("vardecl", "assign"):
+        v, _ = eval_node(st["init"], env, aliases)
+        env[st["name"]] = v
+        if isinstance(v, Closure):
+            for n in v.names:
+                if n not in v.caps and n in env:
+                    v.caps[n] = env[n]
+        return NONE_VALUE
+    if k == "exprstmt":
+        v, _ = eval_node(st["e"], env, aliases)
+        return v
+    if k == "if":
+        return _eval_if(st, env, aliases)
+    if k == "each":
+        sv, _ = eval_node(st["seq"], env, aliases)
+        if isinstance(sv, dict):
+            items = list(sv.keys())
+        else:
+            items = list(sv)      # copia instantanea (RFC 0003, seccion 6)
+        prev = env.get(st["var"], _MISSING)
+        try:
+            for it in items:
+                env[st["var"]] = it
+                try:
+                    eval_block(st["body"], env, aliases)
+                except _Skip:
+                    continue
+                except _Stop:
+                    break
+        finally:
+            if prev is _MISSING:
+                env.pop(st["var"], None)
+            else:
+                env[st["var"]] = prev
+        return NONE_VALUE
+    if k == "while":
+        while True:
+            cv, _ = eval_node(st["cond"], env, aliases)
+            if not cv:
+                break
+            try:
+                eval_block(st["body"], env, aliases)
+            except _Skip:
+                continue
+            except _Stop:
+                break
+        return NONE_VALUE
+    if k == "loop":
+        while True:
+            try:
+                eval_block(st["body"], env, aliases)
+            except _Skip:
+                continue
+            except _Stop:
+                break
+        return NONE_VALUE
+    if k == "cases":
+        sv, _ = eval_node(st["scrut"], env, aliases)
+        for arm in st["arms"]:
+            pat = arm["pat"]
+            if pat["k"] == "var":
+                pv = Atom(pat["name"])
+            else:
+                pv, _ = eval_node(pat, env, aliases)
+            if _eq(sv, pv):
+                return eval_block(arm["body"], env, aliases)
+        if st["other"] is not None:
+            return eval_block(st["other"], env, aliases)
+        raise RuntimeFail(
+            f"no case matched (line {st.get('line', 1)})")
+    if k == "stop":
+        raise _Stop()
+    if k == "skip":
+        raise _Skip()
+    if k == "return":
+        v, _ = eval_node(st["e"], env, aliases)
+        raise _Return(v)
+    raise RuntimeFail(
+        f"cannot evaluate statement '{k}' (line {st.get('line', 1)})")
+
+
+def _eval_if(st, env, aliases):
+    cv, _ = eval_node(st["cond"], env, aliases)
+    if cv:
+        return eval_block(st["then"], env, aliases)
+    if st["else_"] is not None:
+        return eval_block(st["else_"], env, aliases)
+    return NONE_VALUE
+
+
 def eval_node(e, env, aliases):
     """Evalua y aplica la guarda central del nodo (contexto Check del RFC)."""
     v, _t = _eval_inner(e, env, aliases)
@@ -1346,9 +2590,19 @@ def _eval_inner(e, env, aliases):
     if k == "var":
         if e["name"] in env:
             return env[e["name"]], None
+        if e["name"] in FUNCS:
+            return FunctionRef(e["name"]), None
         if e["name"] in ATOMS:
             return Atom(e["name"]), None
         raise RuntimeFail(f"unknown name '{e['name']}' (line {e.get('line', 1)})")
+    if k == "call":
+        return eval_call(e, env, aliases), None
+    if k == "fnlit":
+        names = e.get("captures", [])
+        caps = {name: env[name] for name in names if name in env}
+        return Closure(e["params"], e["ret"], e["body"], caps, names), None
+    if k == "if":
+        return _eval_if(e, env, aliases), None
     if k == "un":
         v, _ = eval_node(e["a"], env, aliases)
         return (not v), None
@@ -1574,6 +2828,10 @@ def fmt(v):
         return "[" + ", ".join(fmt(x) for x in v) + "]"
     if isinstance(v, dict):
         return "[" + ", ".join(f"{fmt(k)}: {fmt(val)}" for k, val in v.items()) + "]"
+    if isinstance(v, FunctionRef):
+        return f"<function {v.name}>"
+    if isinstance(v, Closure):
+        return "<function>"
     if isinstance(v, Atom):
         return v.name
     if isinstance(v, StructVal):
@@ -1684,10 +2942,44 @@ def run_source(src, filename="program.tino"):
             except StaticError as e:
                 statics.append(e)
 
-    # pase 4: chequear las expresiones
+    # pase 4 (RFC 0003): firmas de funciones y forma del programa
+    fundefs = [it for it in items if it["k"] == "fundef"]
+    top_exprs = [it for it in items
+                 if it["k"] not in ("decl", "fundef")]
+    funcs = {}
+    try:
+        funcs = pass_signatures(items, aliases, statics)
+    except StaticError as e:
+        statics.append(e)
+    has_main = "main" in funcs
+    if has_main and top_exprs:
+        first = top_exprs[0]
+        statics.append(StaticError(
+            "program has top-level expressions and 'main'",
+            first.get("line", 1), first.get("col", 1), 1,
+            help="move the expressions into 'main'"))
+
+    # pase 5: cuerpos de las funciones
+    if not statics:
+        for fd in fundefs:
+            try:
+                check_fundef(fd, funcs, aliases, statics)
+            except StaticError as e:
+                statics.append(e)
+
+    # pase 6: expresiones del fragmento (solo sin 'main')
     exprs = []
-    for it in items:
-        if it["k"] != "decl":
+    if not statics and not has_main:
+        CHECK["funcs"] = funcs
+        CHECK["types"] = {}
+        CHECK["mut"] = {}
+        CHECK["blocks"] = [set()]
+        CHECK["loop"] = 0
+        CHECK["ret"] = None
+        CHECK["refs"] = set()
+        CHECK["locals"] = set()
+        CHECK["in_fn"] = False
+        for it in top_exprs:
             try:
                 it["ty"] = check_expr(it, aliases, {}, statics)
                 exprs.append(it)
@@ -1698,14 +2990,27 @@ def run_source(src, filename="program.tino"):
         rendered = [render_static(e, filename, src_lines) for e in statics]
         return [], rendered, [], 2
 
-    results = []
+    # ejecucion (RFC 0003): 'main' manda; sin 'main', el fragmento imprime
+    # los resultados de sus expresiones. 'print' acumula en OUTPUT.
+    FUNCS.clear()
+    FUNCS.update(funcs)
+    OUTPUT.clear()
+    global DEPTH
+    DEPTH = 0
+    if has_main:
+        try:
+            call_function(FUNCS["main"], [], {}, funcs["main"].get("line", 1),
+                          aliases, count=False)
+        except RuntimeFail as ex:
+            return list(OUTPUT), [], [f"error: {ex.body}"], 1
+        return list(OUTPUT), [], [], 0
     try:
         for e in exprs:
             v, _ = eval_node(e, {}, aliases)
-            results.append(fmt(v))
+            OUTPUT.append(fmt(v))
     except RuntimeFail as ex:
-        return results, [], [f"error: {ex.body}"], 1
-    return results, [], [], 0
+        return list(OUTPUT), [], [f"error: {ex.body}"], 1
+    return list(OUTPUT), [], [], 0
 
 
 def main(argv):
