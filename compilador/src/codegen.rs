@@ -697,7 +697,16 @@ pub fn compile(
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
             }
+            // valor implicito del ultimo renglon: copia si es agregado
+            if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
+                if is_aggregate(&e.ty(), aliases) {
+                    a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                }
+            }
             a.mark(&ret_l);
+            if let crate::parser::Item::Fundef { params, .. } = item {
+                emit_writeback(&mut a, params);
+            }
             a.b.push(0xC9); // leave
             a.b.push(0xC3); // ret
             ctx.epilogue = save_ep;
@@ -722,8 +731,16 @@ pub fn compile(
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
             }
+            if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
+                if is_aggregate(&e.ty(), aliases) {
+                    a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                }
+            }
         }
         a.mark(&ret_l);
+        if let Kind::Fnlit { params, .. } = &node.kind {
+            emit_writeback(&mut a, params);
+        }
         a.b.push(0xC9); // leave
         a.b.push(0xC3); // ret
         ctx.epilogue = save_ep;
@@ -819,6 +836,33 @@ fn copy_args(a: &mut Asm, nparams: usize) {
     }
 }
 
+/// Escritura de regreso de los parametros 'change' (RFC 0004, 4): si la
+/// llamada concedio un puntero (≠ 0), el valor actual del slot vuelve al
+/// almacenamiento del llamador. Se emite en el epilogo de cada funcion.
+fn emit_writeback(a: &mut Asm, params: &[crate::parser::Param]) {
+    let np = params.len() as i32;
+    let mut j: i32 = 0;
+    for (i, p) in params.iter().enumerate() {
+        if !p.change {
+            continue;
+        }
+        let slot = -120 - 8 * i as i32;
+        let disp = 16 + 8 * np + 8 * j;
+        a.b.push(0x50); // push rax (valor de retorno)
+        a.b.extend(&[0x48, 0x8B, 0x85]); // mov rax, [rbp+disp] (puntero)
+        a.b.extend(&disp.to_le_bytes());
+        a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+        let lbl = a.label();
+        a.jcc(4, &lbl); // je (sin concesion: no se escribe)
+        a.b.extend(&[0x48, 0x8B, 0x8D]); // mov rcx, [rbp+slot]
+        a.b.extend(&slot.to_le_bytes());
+        a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+        a.mark(&lbl);
+        a.b.push(0x58); // pop rax
+        j += 1;
+    }
+}
+
 fn prologue(a: &mut Asm, frame: i32) {
     a.b.push(0x55); // push rbp
     a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
@@ -855,6 +899,19 @@ fn heap_alloc(a: &mut Asm, n: i64) {
     a.b.extend(&(n as i32).to_le_bytes());
     a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+}
+
+/// ¿El tipo es un agregado que se copia al asignar? (RFC 0004, 3)
+fn is_aggregate(ty: &Ty, aliases: &Aliases) -> bool {
+    matches!(resolve(ty, aliases), Ty::List(_) | Ty::Struct(_))
+}
+
+/// ¿El valor nace fresco en el sitio (literal/ctor)? Entonces no se copia.
+fn is_fresh(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::List { .. } | Kind::Ctor { .. } | Kind::Map { .. } | Kind::Call { .. }
+    )
 }
 
 fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
@@ -974,15 +1031,20 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 _ => -1,
             });
         }
-        Kind::Assign { name, init } => {
+        Kind::Assign { name, path, init } => {
             bind_expr(init, b);
-            if b.lookup(name).is_none() {
+            if path.is_empty() && b.lookup(name).is_none() {
                 b.alloc(name);
             }
             st.slot.set(match b.lookup(name) {
                 Some(Binding::Slot(off)) => off,
                 _ => -1,
             });
+            for step in path {
+                if let crate::parser::TargetStep::Index { idx, .. } = step {
+                    bind_expr(idx, b);
+                }
+            }
         }
         Kind::ExprStmt { e } => bind_expr(e, b),
         Kind::If { cond, then, els, .. } => {
@@ -1226,29 +1288,29 @@ impl Asm {
                 }
             },
             Kind::Index { a, idx } => {
-                let n = match &a.kind {
-                    Kind::List { elems } => elems.len() as i64,
-                    _ => {
-                        return Err(unsupported(
-                            e,
-                            "indexing needs a constant list literal",
-                        ))
-                    }
-                };
                 self.emit(a, frame, ctx, aliases)?;
                 self.emit(idx, frame, ctx, aliases)?;
                 self.pop_rcx(); // indice
                 self.pop_rax(); // puntero [len][elems]
-                let fail = self.new_fail(
-                    &format!(
-                        "index {} out of range for list of length {n} (line {})",
-                        const_eval(idx)
-                            .map(|v| v.fmt())
-                            .unwrap_or_else(|| "?".into()),
-                        e.line
+                // el fallo: mensaje estatico si la lista es un literal
+                // (largo conocido); si no, helper con el largo real.
+                let const_n = match &a.kind {
+                    Kind::List { elems } => Some(elems.len() as i64),
+                    _ => None,
+                };
+                let fail = match const_n {
+                    Some(n) => self.new_fail(
+                        &format!(
+                            "index {} out of range for list of length {n} (line {})",
+                            const_eval(idx)
+                                .map(|v| v.fmt())
+                                .unwrap_or_else(|| "?".into()),
+                            e.line
+                        ),
+                        ctx.upto,
                     ),
-                    ctx.upto,
-                );
+                    None => self.label(), // se marca tras el codigo de exito
+                };
                 self.b.extend(&[0x48, 0x8B, 0x10]); // mov rdx, [rax] = n
                 self.b.extend(&[0x49, 0x89, 0xCA]); // mov r10, rcx: real = idx
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
@@ -1267,6 +1329,18 @@ impl Asm {
                 self.b.extend(&[0x4E, 0x8D, 0x44, 0x10, 0x08]); // lea r8,[rax+r10+8]
                 self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+                if const_n.is_none() {
+                    // bloque dinamico: rcx=idx y rdx=n siguen intactos
+                    let end = self.label();
+                    self.jmp(&end);
+                    self.mark(&fail);
+                    self.b.extend(&[0x48, 0x89, 0xCF]); // mov rdi, rcx = idx
+                    self.b.extend(&[0x48, 0x89, 0xD6]); // mov rsi, rdx = n
+                    self.b.extend(&[0x48, 0xC7, 0xC2]); // mov edx, line
+                    self.b.extend(&(e.line as i32).to_le_bytes());
+                    self.call("fail_index"); // no retorna
+                    self.mark(&end);
+                }
             }
             Kind::Field { a, name } => {
                 self.emit(a, frame, ctx, aliases)?;
@@ -1301,18 +1375,33 @@ impl Asm {
                 self.lea_rbp(base, Reg::Rax);
             }
             Kind::List { elems } => {
-                if elems.is_empty() {
-                    return Err(unsupported(e, "empty lists are not compiled yet"));
+                // RFC 0004: la lista es un valor fresco en el heap
+                // [len][e0]...; cada literal crea su propio arbol.
+                let n = elems.len() as i64;
+                heap_alloc(self, 8 + 8 * n);
+                self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = dst
+                self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
+                self.b.extend(&n.to_le_bytes());
+                self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+                if n > 0 {
+                    self.b.extend(&[0x51]); // push rcx = dst
+                    for (i, x) in elems.iter().enumerate() {
+                        self.emit(x, frame, ctx, aliases)?;
+                        self.pop_rax(); // valor
+                        self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
+                        let off = (8 + 8 * i) as i32;
+                        if (-128..=127).contains(&off) {
+                            self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
+                        } else {
+                            self.b.extend(&[0x48, 0x89, 0x81]);
+                            self.b.extend(&off.to_le_bytes());
+                        }
+                    }
+                    self.b.extend(&[0x58]); // pop rax = dst
+                } else {
+                    // dst ya esta en rax desde heap_alloc
                 }
-                let mut body: Vec<u8> = Vec::new();
-                body.extend(&(elems.len() as u64).to_le_bytes());
-                for x in elems {
-                    let v = const_eval(x)
-                        .ok_or_else(|| unsupported(x, "list elements must be constant"))?;
-                    body.extend(&value_bits(&v, self)?.to_le_bytes());
-                }
-                let lbl = self.str_blob(body);
-                self.movabs_rax_label(&lbl);
+                // el valor queda en rax; el cierre de emit() lo empuja
             }
             Kind::Map { .. } => {
                 return Err(unsupported(e, "map literals are not compiled yet"));
@@ -1333,18 +1422,29 @@ impl Asm {
                     self.call("nl");
                     self.mov_rax_imm32(0); // print devuelve none
                 } else {
-                    // valores de los argumentos (izq. a der.)
-                    for arg in args.iter() {
-                        self.emit(arg, frame, ctx, aliases)?;
-                    }
-                    // punteros de change al final de la pila
+                    // RFC 0004, 4: primero los punteros change (uno por
+                    // parametro de firma change; 0 si la llamada no concede),
+                    // luego los valores. El j-esimo puntero queda en
+                    // [rbp + 16 + 8*np + 8j] para la escritura de regreso.
                     let mut nchg = 0;
                     for arg in args.iter() {
-                        if arg.change_arg.get() {
+                        if arg.change_sig.get() {
                             nchg += 1;
+                        }
+                    }
+                    let chg: Vec<&Node> =
+                        args.iter().filter(|a| a.change_sig.get()).collect();
+                    for arg in chg.iter().rev() {
+                        if arg.change_arg.get() {
                             if arg.slot.get() != -1 {
-                                self.b.extend(&[0x48, 0x8D, 0x45]); // lea rax,[rbp+d8]
-                                self.b.push(arg.slot.get() as u8);
+                                let off = arg.slot.get();
+                                if (-128..=127).contains(&off) {
+                                    self.b.extend(&[0x48, 0x8D, 0x45]); // lea rax,[rbp+d8]
+                                    self.b.push(off as u8);
+                                } else {
+                                    self.b.extend(&[0x48, 0x8D, 0x85]); // lea rax,[rbp+d32]
+                                    self.b.extend(&off.to_le_bytes());
+                                }
                             } else if arg.cap_idx.get() >= 0 {
                                 self.load_rbp(frame.clos, Reg::Rax);
                                 let off = (8 + 8 * arg.cap_idx.get()) as u8;
@@ -1353,6 +1453,26 @@ impl Asm {
                                 return Err(internal("change sin slot"));
                             }
                             self.push_rax();
+                        } else {
+                            // firma change sin change en la llamada: sin vista
+                            // (el valor se copia abajo; spec cpy)
+                            self.mov_rax_imm32(0);
+                            self.push_rax();
+                        }
+                    }
+                    // valores de los argumentos (izq. a der.); los agregados de
+                    // un change no concedido se copian (spec: cpy(av))
+                    for arg in args.iter() {
+                        if arg.change_sig.get()
+                            && !arg.change_arg.get()
+                            && is_aggregate(&arg.ty(), aliases)
+                        {
+                            self.emit(arg, frame, ctx, aliases)?;
+                            self.pop_rax();
+                            self.emit_copy(&arg.ty(), frame, ctx, aliases)?;
+                            self.push_rax();
+                        } else {
+                            self.emit(arg, frame, ctx, aliases)?;
                         }
                     }
                     // el cierre (o el codigo) en r10; el codigo en rax
@@ -1457,6 +1577,191 @@ impl Asm {
         Ok(())
     }
 
+    /// Resuelve el camino de un objetivo de escritura (RFC 0004, 5) y
+    /// deja en rax la DIRECCION del nodo hoja.
+    fn emit_place(
+        &mut self,
+        root_slot: i32,
+        path: &[crate::parser::TargetStep],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        use crate::parser::TargetStep;
+        self.load_rbp(root_slot, Reg::Rax); // rax = valor de la raiz
+        let n = path.len();
+        for (i, step) in path.iter().enumerate() {
+            let leaf = i + 1 == n;
+            match step {
+                TargetStep::Field { idx, .. } => {
+                    let off = idx.get() * 8;
+                    if leaf {
+                        if (-128..=127).contains(&off) {
+                            self.b.extend(&[0x48, 0x8D, 0x40, off as u8]);
+                        } else {
+                            self.b.extend(&[0x48, 0x8D, 0x80]);
+                            self.b.extend(&off.to_le_bytes());
+                        }
+                    } else if (-128..=127).contains(&off) {
+                        self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x80]);
+                        self.b.extend(&off.to_le_bytes());
+                    }
+                }
+                TargetStep::Index { idx, line, .. } => {
+                    self.push_rax(); // contenedor
+                    self.emit(idx, frame, ctx, aliases)?;
+                    self.pop_rcx(); // indice
+                    self.pop_rax(); // contenedor
+                    let fail = self.label();
+                    let pos = self.label();
+                    let chk = self.label();
+                    let end = self.label();
+                    self.b.extend(&[0x48, 0x8B, 0x10]); // mov rdx,[rax]=n
+                    self.b.extend(&[0x49, 0x89, 0xCA]); // r10 = idx
+                    self.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx,0
+                    self.jcc(9, &pos); // jns
+                    self.b.extend(&[0x49, 0x01, 0xD2]); // add r10, rdx
+                    self.b.extend(&[0x49, 0x83, 0xFA, 0x00]); // cmp r10,0
+                    self.jcc(12, &fail); // jl
+                    self.jmp(&chk);
+                    self.mark(&pos);
+                    self.mark(&chk);
+                    self.b.extend(&[0x49, 0x39, 0xD2]); // cmp r10, rdx
+                    self.jcc(13, &fail); // jge
+                    self.b.extend(&[0x49, 0xC1, 0xE2, 0x03]); // shl r10,3
+                    if leaf {
+                        // lea rax,[rax+r10+8]
+                        self.b.extend(&[0x4A, 0x8D, 0x44, 0x10, 0x08]);
+                    } else {
+                        self.b.extend(&[0x4E, 0x8D, 0x44, 0x10, 0x08]);
+                        self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8,[r8]
+                        self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+                    }
+                    self.jmp(&end);
+                    self.mark(&fail);
+                    // rcx=idx y rdx=n siguen intactos en este camino
+                    self.b.extend(&[0x48, 0x89, 0xCF]); // mov rdi, rcx
+                    self.b.extend(&[0x48, 0x89, 0xD6]); // mov rsi, rdx
+                    self.b.extend(&[0x48, 0xC7, 0xC2]); // mov edx, line
+                    self.b.extend(&(*line as i32).to_le_bytes());
+                    self.call("fail_index");
+                    self.mark(&end);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copia un valor agregado (RFC 0004, 3): rax = origen, rax = copia.
+    /// Listas: largo en runtime; structs: campos estaticos. Los escalares,
+    /// texto y atomos son inmutables: se reutilizan.
+    fn emit_copy(
+        &mut self,
+        ty: &Ty,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let rt = resolve(ty, aliases);
+        match rt {
+            Ty::List(elem) => {
+                // ---- salvar r12-r15 (los usa el bucle) ----
+                self.b.push(0x41); self.b.push(0x54); // push r12
+                self.b.push(0x41); self.b.push(0x55); // push r13
+                self.b.push(0x41); self.b.push(0x56); // push r14
+                self.b.push(0x41); self.b.push(0x57); // push r15
+                self.b.extend(&[0x50]); // push origen
+                self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[origen]
+                self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
+                // bytes = 8 + 8*n
+                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx,3
+                self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
+                // alloc dinamico: rax = bytes -> rax = dst
+                self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
+                self.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
+                self.b.extend(&[0x4C, 0x8B, 0x01]); // mov r8,[rcx]
+                self.b.extend(&[0x4D, 0x89, 0xC1]); // mov r9, r8
+                self.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
+                self.b.extend(&[0x49, 0x89, 0x09]); // mov [rcx], r9
+                self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
+                self.b.extend(&[0x50]); // push dst  (=[dst][origen])
+                // r15 = dst, r14 = origen, r13 = n, r12 = i
+                self.b.extend(&[0x4C, 0x8B, 0x3C, 0x24]); // mov r15,[rsp]=dst
+                self.b.extend(&[0x4C, 0x8B, 0x74, 0x24, 0x08]); // r14=[rsp+8]
+                self.b.extend(&[0x4D, 0x8B, 0x2E]); // mov r13,[r14] = n
+                self.b.extend(&[0x4D, 0x31, 0xE4]); // xor r12,r12 = i=0
+                // [r15] = n
+                self.b.extend(&[0x4D, 0x89, 0x2F]); // mov [r15], r13
+                let loop_l = self.label();
+                let done = self.label();
+                self.mark(&loop_l);
+                self.b.extend(&[0x4D, 0x39, 0xEC]); // cmp r13, r12
+                self.jcc(4, &done); // je (i == n)
+                // valor = [r14 + 8 + 8*i]
+                self.b.extend(&[0x4F, 0x8D, 0x44, 0xE6, 0x08]); // lea r8,[r14+r12*8+8]
+                self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8,[r8]
+                // si el elemento es agregado, copiar
+                if is_aggregate(&elem, aliases) {
+                    self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+                    self.emit_copy(&elem, frame, ctx, aliases)?;
+                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                }
+                // [dst + 8 + 8*i] = valor
+                self.b.extend(&[0x4F, 0x8D, 0x4C, 0xE7, 0x08]); // lea r9,[r15+r12*8+8]
+                self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                self.b.extend(&[0x49, 0xFF, 0xC4]); // inc r12
+                self.jmp(&loop_l);
+                self.mark(&done);
+                // rax = dst
+                self.b.extend(&[0x4C, 0x89, 0xF8]); // mov rax, r15
+                // restaurar: pop origen/dst (2) + r15..r12 (4)
+                self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp,16
+                self.b.push(0x41); self.b.push(0x5F); // pop r15
+                self.b.push(0x41); self.b.push(0x5E); // pop r14
+                self.b.push(0x41); self.b.push(0x5D); // pop r13
+                self.b.push(0x41); self.b.push(0x5C); // pop r12
+                Ok(())
+            }
+            Ty::Struct(fields) => {
+                let n = fields.len() as i64;
+                if n == 0 {
+                    return Ok(());
+                }
+                self.b.extend(&[0x50]); // push origen
+                heap_alloc(self, 8 * n); // rax = dst
+                self.b.extend(&[0x50]); // push dst  (=[dst][origen])
+                for (i, (_, ft)) in fields.iter().enumerate() {
+                    let off = (8 * i) as i32;
+                    // valor = [origen + off]
+                    self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax,[rsp+8]
+                    if (-128..=127).contains(&off) {
+                        self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x80]);
+                        self.b.extend(&off.to_le_bytes());
+                    }
+                    if is_aggregate(ft, aliases) {
+                        self.emit_copy(ft, frame, ctx, aliases)?;
+                    }
+                    // [dst + off] = rax
+                    self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
+                    if (-128..=127).contains(&off) {
+                        self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
+                    } else {
+                        self.b.extend(&[0x48, 0x89, 0x81]);
+                        self.b.extend(&off.to_le_bytes());
+                    }
+                }
+                self.b.extend(&[0x58]); // pop rax = dst
+                self.b.extend(&[0x48, 0x83, 0xC4, 0x08]); // add rsp,8 (origen)
+                Ok(())
+            }
+            _ => Ok(()), // escalar/texto/atomos: identidad
+        }
+    }
+
     /// Emite una sentencia. Con `want_value` deja el valor en la pila.
     fn emit_stmt(
         &mut self,
@@ -1467,9 +1772,13 @@ impl Asm {
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
         match &st.kind {
-            Kind::VarDecl { init, .. } | Kind::Assign { init, .. } => {
+            Kind::VarDecl { init, .. } => {
                 self.emit(init, frame, ctx, aliases)?;
                 self.pop_rax();
+                // RFC 0004, 3: valor agregado que no nacio fresco => copia
+                if is_aggregate(&init.ty(), aliases) && !is_fresh(&init.kind) {
+                    self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                }
                 let off = st.slot.get();
                 if off == -1 {
                     return Err(internal("slot de declaracion sin asignar"));
@@ -1477,6 +1786,49 @@ impl Asm {
                 self.store_rbp(off, Reg::Rax);
                 if want_value {
                     self.push_rax();
+                }
+            }
+            Kind::Assign { path, init, .. } => {
+                if path.is_empty() {
+                    self.emit(init, frame, ctx, aliases)?;
+                    self.pop_rax();
+                    if is_aggregate(&init.ty(), aliases)
+                        && !is_fresh(&init.kind)
+                    {
+                        self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                    }
+                    let off = st.slot.get();
+                    if off == -1 {
+                        return Err(internal("slot de asignacion sin asignar"));
+                    }
+                    self.store_rbp(off, Reg::Rax);
+                    if want_value {
+                        self.push_rax();
+                    }
+                } else {
+                    // RFC 0004, 5: valor, luego camino, luego escritura
+                    self.emit(init, frame, ctx, aliases)?; // valor en pila
+                    let off = st.slot.get();
+                    if off == -1 {
+                        return Err(internal("slot de camino sin asignar"));
+                    }
+                    self.emit_place(off, path, frame, ctx, aliases)?; // dir
+                    self.pop_rcx(); // valor
+                    if is_aggregate(&init.ty(), aliases)
+                        && !is_fresh(&init.kind)
+                    {
+                        self.b.extend(&[0x50]); // push dir
+                        self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+                        self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                        self.pop_rcx(); // dir
+                        self.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
+                    } else {
+                        self.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+                    }
+                    if want_value {
+                        self.mov_rax_imm32(0);
+                        self.push_rax();
+                    }
                 }
             }
             Kind::ExprStmt { e } => {
@@ -1634,6 +1986,10 @@ impl Asm {
             Kind::Return { e } => {
                 self.emit(e, frame, ctx, aliases)?;
                 self.pop_rax();
+                // RFC 0004, 3: el retorno de un agregado es una copia
+                if is_aggregate(&e.ty(), aliases) {
+                    self.emit_copy(&e.ty(), frame, ctx, aliases)?;
+                }
                 let ep = ctx
                     .epilogue
                     .clone()
@@ -2094,6 +2450,9 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
 // ------------------------------------------------------------- ayudantes
 
 fn emit_helpers(a: &mut Asm, frame: &Frame) {
+    // fail_index: rdi = idx, rsi = n, rdx = line; imprime el mismo
+    // mensaje que el oraculo (RFC 0004, seccion 8) y sale con codigo 1.
+    emit_fail_index(a);
     // p_int: rdi = entero; escribe decimal + "\n"
     a.mark("p_int");
     a.mov_rax_rdi();
@@ -2334,4 +2693,109 @@ fn elf(code: &[u8]) -> Vec<u8> {
     b.resize(PAGE, 0);
     b.extend(code);
     b
+}
+
+
+/// Genera el helper `fail_index` (formato dinamico de idx/n/line).
+/// Construye el mensaje hacia atras en el stack y escribe por partes:
+///   "error: " | "index " | idx | " out of range for list of length " |
+///   n | " (line " | line | ")" | "\n"
+fn emit_fail_index(a: &mut Asm) {
+    use Reg::*;
+    a.mark("fail_index");
+    // rdi=idx rsi=n rdx=line -> r12=idx r13=n r14=line (callee saved: no
+    // importa, no retorna; pero evitamos chocar con rbx=heap)
+    a.b.extend(&[0x49, 0x89, 0xFC]); // mov r12, rdi
+    a.b.extend(&[0x49, 0x89, 0xF5]); // mov r13, rsi
+    a.b.extend(&[0x49, 0x89, 0xD6]); // mov r14, rdx
+    a.b.extend(&[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp,128
+    // r15 = cursor = rsp + 128
+    a.b.extend(&[0x4C, 0x8D, 0x7C, 0x24, 0x80]); // lea r15,[rsp+128]
+
+    // --- '\n' y ')' (el mensaje termina en "(line L)")\n" ---
+    a.b.extend(&[0x49, 0xFF, 0xCF]); // dec r15
+    a.b.extend(&[0x41, 0xC6, 0x07, 0x0A]); // mov byte [r15], '\n'
+    a.b.extend(&[0x49, 0xFF, 0xCF]); // dec r15
+    a.b.extend(&[0x41, 0xC6, 0x07, 0x29]); // mov byte [r15], ')'
+
+    // --- line (r14) ---
+    a.b.extend(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+    emit_fmt_back(a);
+
+    // --- " (line " escrito hacia atras: ' ', 'e','n','i','l','(',' ' ---
+    for b in [b' ', b'e', b'n', b'i', b'l', b'(', b' '] {
+        a.b.extend(&[0x49, 0xFF, 0xCF]); // dec r15
+        a.b.extend(&[0x41, 0xC6, 0x07, b]);
+    }
+
+    // --- n (r13) ---
+    a.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+    emit_fmt_back(a);
+
+    // --- " out of range for list of length " hacia atras ---
+    let seg = b" out of range for list of length ";
+    for b in seg.iter().rev() {
+        a.b.extend(&[0x49, 0xFF, 0xCF]);
+        a.b.extend(&[0x41, 0xC6, 0x07, *b]);
+    }
+
+    // --- idx (r12) ---
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    emit_fmt_back(a);
+
+    // --- "index " hacia atras ---
+    for b in b"index ".iter().rev() {
+        a.b.extend(&[0x49, 0xFF, 0xCF]);
+        a.b.extend(&[0x41, 0xC6, 0x07, *b]);
+    }
+
+    // --- "error: " al inicio: lo escribimos con otro write aparte ---
+    // write(2, ".Serror7", 7)
+    // write(2, "error: ", 7) primero; luego write(2, r15, len)
+    let err_lbl = a.str_blob(b"error: ".to_vec());
+    a.mov_rsi_label(&err_lbl);
+    a.b.extend(&[0x48, 0xC7, 0xC2, 0x07, 0x00, 0x00, 0x00]); // edx=7
+    a.b.extend(&[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]); // eax=1
+    a.b.extend(&[0x48, 0xC7, 0xC7, 0x02, 0x00, 0x00, 0x00]); // edi=2
+    a.syscall();
+    a.b.extend(&[0x48, 0x8D, 0x44, 0x24, 0x80]); // lea rax,[rsp+128]
+    a.b.extend(&[0x4C, 0x29, 0xF8]); // sub rax, r15 = len
+    a.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    a.b.extend(&[0x4C, 0x89, 0xFE]); // mov rsi, r15
+    a.b.extend(&[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]); // eax=1
+    a.b.extend(&[0x48, 0xC7, 0xC7, 0x02, 0x00, 0x00, 0x00]); // edi=2
+    a.syscall();
+    // exit(1)
+    a.b.extend(&[0x48, 0xC7, 0xC0, 0x3C, 0x00, 0x00, 0x00]);
+    a.b.extend(&[0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00]);
+    a.syscall();
+}
+
+/// Escribe el entero rdi hacia atras desde el cursor r15 (lo decrementa).
+/// Preserva r12-r15; usa rax, rcx, rdx, rsi, r8, r9, r10, r11.
+fn emit_fmt_back(a: &mut Asm) {
+    a.mov_rax_rdi();
+    a.b.extend(&[0x49, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]); // r8 = 1 (pos)
+    a.test_rax();
+    let pos = a.label();
+    a.jcc(9, &pos); // jns
+    a.b.extend(&[0x49, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00]); // r8 = 0 (neg)
+    a.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+    a.mark(&pos);
+    a.b.extend(&[0x49, 0xC7, 0xC1, 0x0A, 0x00, 0x00, 0x00]); // r9 = 10
+    let loop_l = a.label();
+    a.mark(&loop_l);
+    a.b.extend(&[0x48, 0x31, 0xD2]); // xor rdx, rdx
+    a.b.extend(&[0x49, 0xF7, 0xF1]); // div r9
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x30]); // add rdx, '0'
+    a.b.extend(&[0x49, 0xFF, 0xCF]); // dec r15
+    a.b.extend(&[0x41, 0x88, 0x17]); // mov [r15], dl
+    a.test_rax();
+    a.jcc(5, &loop_l); // jne
+    let no_sign = a.label();
+    a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+    a.jcc(5, &no_sign); // jne: positivo
+    a.b.extend(&[0x49, 0xFF, 0xCF]); // dec r15
+    a.b.extend(&[0x41, 0xC6, 0x07, 0x2D]); // mov byte [r15], '-'
+    a.mark(&no_sign);
 }

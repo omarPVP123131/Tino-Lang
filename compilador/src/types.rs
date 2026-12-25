@@ -59,6 +59,15 @@ pub enum Trit {
 
 impl Ty {
     pub fn union(a: Ty, b: Ty) -> Ty {
+        // RFC 0004: tipos identicos se colapsan (spec union_node). Ojo con
+        // Where: su PartialEq recorre la celda ty de los predicados y puede
+        // formar un ciclo; se comparan solo los demas tipos.
+        if !matches!(a, Ty::Where { .. })
+            && !matches!(b, Ty::Where { .. })
+            && a == b
+        {
+            return a;
+        }
         if let (Ty::Range { .. }, Ty::Range { .. }) = (&a, &b) {
             let (lo1, hi1, c1) = (&a.range());
             let (lo2, hi2, c2) = (&b.range());

@@ -844,6 +844,14 @@ impl<'a> Checker<'a> {
             } else {
                 None
             };
+        // RFC 0004, 4: anota en cada argumento si la firma lo declara change
+        for (i, a) in args.iter().enumerate() {
+            let sc = match &sig {
+                Some(sp) => i < sp.len() && sp[i].change,
+                None => a.change_arg.get(),
+            };
+            a.change_sig.set(sc);
+        }
         let mut seen_change: HashSet<String> = HashSet::new();
         for (i, (a, want)) in args.iter().zip(argtys.iter()).enumerate() {
             let ta = self.check_expr(a, env, statics)?;
@@ -1234,10 +1242,10 @@ impl<'a> Checker<'a> {
                 env.declare(name, widen(ty, self.aliases), Mut::default());
                 Ok(Ty::None_)
             }
-            Kind::Assign { name, init } => {
+            Kind::Assign { name, path, init } => {
                 // un literal de funcion se declara antes de chequear su
                 // cuerpo (recursion directa; el tipo solo depende de la firma)
-                if !env.types.contains_key(name) {
+                if path.is_empty() && !env.types.contains_key(name) {
                     if let Kind::Fnlit { params, ret, .. } = &init.kind {
                         let info = FnInfo {
                             params: params.clone(),
@@ -1273,7 +1281,11 @@ impl<'a> Checker<'a> {
                                 .to_string());
                         return Err(err);
                     }
-                    let want = env.types[name].clone();
+                    let mut want = env.types[name].clone();
+                    if !path.is_empty() {
+                        want = self.path_target_type(
+                            path, &want, st.line, st.col, env, statics)?;
+                    }
                     match subset3(&ti, &want, self.aliases) {
                         Trit::No => {
                             return Err(type_mismatch(
@@ -1287,6 +1299,16 @@ impl<'a> Checker<'a> {
                         Trit::Yes => {}
                     }
                     return Ok(Ty::None_);
+                }
+                if !path.is_empty() {
+                    // un camino exige una variable ya declarada (sin
+                    // declaracion implicita: no se declara un campo)
+                    let mut err = StaticError::new(
+                        format!("assignment to undeclared variable '{name}'"),
+                        st.line, st.col, name.len(),
+                    );
+                    err.help = Some("declare the variable first".to_string());
+                    return Err(err);
                 }
                 // declaracion implicita con inferencia
                 env.declare(name, widen(&ti, self.aliases), Mut::default());
@@ -2114,5 +2136,138 @@ pub fn run(src: &str) -> Checked {
         aliases,
         atom_ids,
         user_print,
+    }
+}
+
+
+impl<'a> Checker<'a> {
+    /// Tipo del valor al final de un camino de escritura (RFC 0004, 4).
+    /// Reglas identicas a la lectura del RFC 0002: campo de struct,
+    /// indice de lista (Int) y llave de mapa. `prev_col` acompana la
+    /// posicion del paso anterior para los errores de tipo.
+    fn path_target_type(
+        &self,
+        path: &[crate::parser::TargetStep],
+        root: &Ty,
+        line: usize,
+        col: usize,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        use crate::parser::TargetStep;
+        let mut ty = root.clone();
+        let mut prev_col = col;
+        for step in path {
+            let base = ty.clone();
+            let tares = resolve(&base, self.aliases);
+            match step {
+                TargetStep::Field { name, idx, line: fl, col: fc } => {
+                    if name == "len" {
+                        let mut err = StaticError::new(
+                            "invalid assignment target".to_string(),
+                            *fl, *fc, name.len(),
+                        );
+                        err.help = Some(
+                            "assign to a variable, a field like 'p.x', or an \
+                             index like 'xs[i]'"
+                                .to_string(),
+                        );
+                        return Err(err);
+                    }
+                    if let Ty::Struct(fields) = &tares {
+                        for (i, (f, ft)) in fields.iter().enumerate() {
+                            if f == name {
+                                idx.set(i as i32);
+                                ty = ft.clone();
+                                prev_col = *fc;
+                                break;
+                            }
+                        }
+                        if prev_col == *fc {
+                            continue; // encontrado arriba
+                        }
+                        let mut err = StaticError::new(
+                            format!("struct has no field '{name}'"),
+                            *fl, *fc, name.len(),
+                        );
+                        let names: Vec<String> =
+                            fields.iter().map(|(f, _)| f.clone()).collect();
+                        err.note = Some(format!("fields: {}", names.join(", ")));
+                        return Err(err);
+                    }
+                    return Err(Self::path_dummy_mismatch(
+                        line, prev_col, &base,
+                        &Ty::Struct(vec![]), self.aliases,
+                        "field access needs a struct",
+                    ));
+                }
+                TargetStep::Index { idx: node, line: il, col: ic } => {
+                    let ti = self.check_expr(node, env, statics)?;
+                    match &tares {
+                        Ty::List(elem) => {
+                            let intt = Ty::Base("Int".into());
+                            match subset3(&ti, &intt, self.aliases) {
+                                Trit::No => {
+                                    return Err(type_mismatch(
+                                        node, &ti, &intt, self.aliases,
+                                        Some("list index must be Int".to_string()),
+                                    ));
+                                }
+                                Trit::Unknown => {
+                                    node.guard.replace(Some(
+                                        resolve(&intt, self.aliases),
+                                    ));
+                                }
+                                Trit::Yes => {}
+                            }
+                            ty = (**elem).clone();
+                        }
+                        Ty::Map(k, v) => {
+                            match subset3(&ti, k, self.aliases) {
+                                Trit::No => {
+                                    return Err(type_mismatch(
+                                        node, &ti, k, self.aliases,
+                                        Some(
+                                            "map key does not fit the key type"
+                                                .to_string(),
+                                        ),
+                                    ));
+                                }
+                                Trit::Unknown => {
+                                    node.guard.replace(Some(
+                                        resolve(k, self.aliases),
+                                    ));
+                                }
+                                Trit::Yes => {}
+                            }
+                            ty = (**v).clone();
+                        }
+                        _ => {
+                            let _ = (il, ic);
+                            return Err(Self::path_dummy_mismatch(
+                                line, prev_col, &base,
+                                &Ty::List(Box::new(Ty::Any)), self.aliases,
+                                "only lists and maps can be indexed",
+                            ));
+                        }
+                    }
+                    prev_col = *ic;
+                }
+            }
+        }
+        Ok(ty)
+    }
+
+    /// type_mismatch con posicion dada (el camino no es un nodo expr).
+    fn path_dummy_mismatch(
+        line: usize,
+        col: usize,
+        got: &Ty,
+        want: &Ty,
+        aliases: &Aliases,
+        note: &str,
+    ) -> StaticError {
+        let dummy = Node::new(Kind::Lit(Lit::None_), line, col);
+        type_mismatch(&dummy, got, want, aliases, Some(note.to_string()))
     }
 }

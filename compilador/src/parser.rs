@@ -41,7 +41,7 @@ pub enum Kind {
     Call { f: Box<Node>, args: Vec<Node> },
     Fnlit { params: Vec<Param>, ret: Option<Ty>, body: Vec<Node> },
     VarDecl { name: String, ty: Ty, init: Box<Node>, len: usize },
-    Assign { name: String, init: Box<Node> },
+    Assign { name: String, path: Vec<TargetStep>, init: Box<Node> },
     ExprStmt { e: Box<Node> },
     If { cond: Box<Node>, then: Vec<Node>, els: Option<Vec<Node>>,
          is_expr: bool },
@@ -52,6 +52,14 @@ pub enum Kind {
     Return { e: Box<Node> },
     Stop,
     Skip,
+}
+
+/// Paso de un camino de asignacion (RFC 0004, seccion 2): campo de
+/// struct o indice de lista/mapa. `idx` del campo se anota en el chequeo.
+#[derive(Debug, Clone)]
+pub enum TargetStep {
+    Field { name: String, idx: Cell<i32>, line: usize, col: usize },
+    Index { idx: Box<Node>, line: usize, col: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +93,8 @@ pub struct Node {
     pub infold: Cell<Option<bool>>,
     /// argumento marcado con 'change' en la llamada (RFC 0003, seccion 4)
     pub change_arg: Cell<bool>,
+    /// la firma del callee declara 'change' en este parametro (RFC 0004, 4)
+    pub change_sig: Cell<bool>,
     /// variables libres capturadas por un literal (seccion 5)
     pub captures: RefCell<Option<Vec<String>>>,
     /// slot de frame asignado por el pre-paso (decl, uso o ctor)
@@ -106,6 +116,7 @@ impl Node {
             or_fallback: Cell::new(false),
             infold: Cell::new(None),
             change_arg: Cell::new(false),
+            change_sig: Cell::new(false),
             captures: RefCell::new(None),
             slot: Cell::new(-1),
             cap_idx: Cell::new(-1),
@@ -579,23 +590,78 @@ impl<'a> Parser<'a> {
                     name_tok.col,
                 ));
             }
-            // declaracion inferida o asignacion: nombre = expr
-            if self.peek(1).is_op("=") {
+            // declaracion inferida o asignacion con camino:
+            //   nombre = expr
+            //   nombre ('.' nombre | '[' expr ']')* '=' expr
+            // sin '=' tras el camino se retrocede y la linea se parsea
+            // como expresion (los caminos de solo lectura).
+            if self.peek(1).is_op("=")
+                || self.peek(1).is_op(".")
+                || self.peek(1).is_op("[")
+            {
+                let save = self.pos;
                 let name_tok = self.next();
-                self.next(); // '='
                 let name = match &name_tok.t {
                     Tok::Id(w) => w.clone(),
                     _ => String::new(),
                 };
-                if crate::check::is_reserved(&name) {
-                    return Err(self.reserved_err(&name_tok));
+                let mut path: Vec<TargetStep> = Vec::new();
+                let mut walked = true;
+                loop {
+                    if self.peek(0).is_op(".") {
+                        self.next();
+                        let ft = self.next();
+                        match &ft.t {
+                            Tok::Id(w) => path.push(TargetStep::Field {
+                                name: w.clone(),
+                                idx: Cell::new(-1),
+                                line: ft.line,
+                                col: ft.col,
+                            }),
+                            _ => {
+                                walked = false;
+                                break;
+                            }
+                        }
+                    } else if self.peek(0).is_op("[") {
+                        let bt = self.next();
+                        let idx = match self.parse_expr() {
+                            Ok(e) => e,
+                            Err(_) => {
+                                walked = false;
+                                break;
+                            }
+                        };
+                        if self.expect_op("]").is_err() {
+                            walked = false;
+                            break;
+                        }
+                        path.push(TargetStep::Index {
+                            idx: Box::new(idx),
+                            line: bt.line,
+                            col: bt.col,
+                        });
+                    } else {
+                        break;
+                    }
                 }
-                let init = self.parse_expr()?;
-                return Ok(Node::new(
-                    Kind::Assign { name, init: Box::new(init) },
-                    name_tok.line,
-                    name_tok.col,
-                ));
+                if walked && self.peek(0).is_op("=") {
+                    self.next(); // '='
+                    if path.is_empty() && crate::check::is_reserved(&name) {
+                        return Err(self.reserved_err(&name_tok));
+                    }
+                    let init = self.parse_expr()?;
+                    return Ok(Node::new(
+                        Kind::Assign {
+                            name,
+                            path,
+                            init: Box::new(init),
+                        },
+                        name_tok.line,
+                        name_tok.col,
+                    ));
+                }
+                self.pos = save; // no es asignacion: se reanuda como expr
             }
             // funcion anidada: error estatico
             if self.peek(1).is_op("(") && self.fundef_ahead() {
@@ -611,6 +677,26 @@ impl<'a> Parser<'a> {
             }
         }
         let e = self.parse_expr()?;
+        if self.peek(0).is_op("=") {
+            let eq = self.next();
+            let width = if eq.line == e.line && eq.col >= e.col {
+                eq.col - e.col + 1
+            } else {
+                1
+            };
+            return Err(StaticError {
+                msg: "invalid assignment target".to_string(),
+                line: e.line,
+                col: e.col,
+                length: width,
+                note: None,
+                help: Some(
+                    "assign to a variable, a field like 'p.x', or an index \
+                     like 'xs[i]'"
+                        .to_string(),
+                ),
+            });
+        }
         Ok(Node::new(
             Kind::ExprStmt { e: Box::new(e) }, t.line, t.col))
     }
