@@ -1,6 +1,6 @@
 # RFC 0003 — Funciones, control y errores
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** cómo se declaran y llaman las funciones (con nombre y anónimas), cómo se asigna con permiso (`change`), el control de flujo (`if`, `each`, `while`, `loop`, `cases`, `stop`, `skip`), la salida `print` y los errores nuevos. Extiende el fragmento puro del RFC 0002 con estado y llamadas; la memoria (aliasing, liberación) queda para el 0004.
 
@@ -196,14 +196,14 @@ Notación: $\Gamma$ entorno de tipos (funciones y variables), $\sigma$ el estado
 
 ## Criterios de aceptación
 
-- [ ] Revisión: **cada forma** nueva de la gramática (§2–§7) tiene regla de tipado y regla de evaluación — sin huecos.
-- [ ] T1–T6 están enunciados en este RFC y `spec/` los implementa como traducción literal, **después** de la aprobación.
-- [ ] Pruebas del intérprete: funciones (recursión, referencia hacia adelante, retorno por subconjunto con y sin guarda), `change` (los seis errores de §4), control (los cuatro bucles, `stop`/`skip` anidados, `if` valor), `cases` (variantes, `Bool`, `Int` con `other`, agotado, patrón fuera de tipo), `print` (cada forma de valor), anónimas (captura por copia: cambio tras crear no afecta), pila (1000 falla con `call stack overflow (line L)`, 999 no).
-- [ ] **Pruebas compilador-vs-intérprete** (oráculo, mismo harness que el 0002): mismo stdout, mismo stderr, mismo código de salida — incluido el mensaje de pila.
-- [ ] Golden tests: los mensajes de §8 pasan byte a byte (los tres multi-error del 0002 siguen pasando).
-- [ ] **Prueba de mutación:** romper a propósito una regla de este RFC (p. ej. no cobrar el límite de pila, o ignorar `change`) hace fallar las pruebas.
-- [ ] Compatibilidad: los 27 programas del oráculo del 0002 siguen idénticos (fragmento sin `main` intacto).
-- [ ] Este RFC no contradice el 0000, el 0001 ni el 0002 (revisión cruzada: `main()` del 0001 §3, literales anónimos del 0000 §1, frontera 0002 §"Fronteras").
+- [x] Revisión: **cada forma** nueva de la gramática (§2–§7) tiene regla de tipado y regla de evaluación — sin huecos.
+- [x] T1–T6 están enunciados en este RFC y `spec/` los implementa como traducción literal, **después** de la aprobación.
+- [x] Pruebas del intérprete: funciones (recursión, referencia hacia adelante, retorno por subconjunto con y sin guarda), `change` (los seis errores de §4), control (los cuatro bucles, `stop`/`skip` anidados, `if` valor), `cases` (variantes, `Bool`, `Int` con `other`, agotado, patrón fuera de tipo), `print` (cada forma de valor), anónimas (captura por copia: cambio tras crear no afecta), pila (1000 falla con `call stack overflow (line L)`, 999 no).
+- [x] **Pruebas compilador-vs-intérprete** (oráculo, mismo harness que el 0002): mismo stdout, mismo stderr, mismo código de salida — incluido el mensaje de pila.
+- [x] Golden tests: los mensajes de §8 pasan byte a byte (los tres multi-error del 0002 siguen pasando).
+- [x] **Prueba de mutación:** romper a propósito una regla de este RFC (p. ej. no cobrar el límite de pila, o ignorar `change`) hace fallar las pruebas.
+- [x] Compatibilidad: los 27 programas del oráculo del 0002 siguen idénticos (fragmento sin `main` intacto).
+- [x] Este RFC no contradice el 0000, el 0001 ni el 0002 (revisión cruzada: `main()` del 0001 §3, literales anónimos del 0000 §1, frontera 0002 §"Fronteras").
 
 ## Compatibilidad
 
