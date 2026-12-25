@@ -5,6 +5,8 @@ use crate::check::StaticError;
 #[derive(Clone, Debug)]
 pub enum Tok {
     Nl,
+    Indent,
+    Dedent,
     Op(String),
     Id(String),
     Int(i64),
@@ -42,17 +44,105 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
     let mut line = 1usize;
     let mut col = 1usize;
     let two = ["==", "<=", ">=", "<>", ".."];
+    let mut indents: Vec<usize> = vec![0]; // pila de sangrias (RFC 0003)
+    let mut bracket = 0usize;              // profundidad de ( y [
 
     while i < n {
         let c = ch[i];
         if c == '\n' {
-            toks.push(Token { t: Tok::Nl, line, col });
+            if bracket == 0 {
+                toks.push(Token { t: Tok::Nl, line, col });
+            }
             i += 1;
             line += 1;
             col = 1;
+            if bracket == 0 {
+                // la siguiente linea con contenido manda su indentacion
+                let mut p = i;
+                let mut scan_line = line;
+                let mut indent: Option<usize> = None;
+                while p < n {
+                    let mut q = p;
+                    while q < n && ch[q] == ' ' {
+                        q += 1;
+                    }
+                    if q < n && ch[q] == '\t' {
+                        return Err(StaticError {
+                            msg: "tabs are not allowed for indentation"
+                                .to_string(),
+                            line: scan_line,
+                            col: q - p + 1,
+                            length: 1,
+                            note: None,
+                            help: Some(
+                                "use spaces for indentation".to_string(),
+                            ),
+                        });
+                    }
+                    if q >= n {
+                        break;
+                    }
+                    if ch[q] == '\n' {
+                        p = q + 1;
+                        scan_line += 1;
+                        continue;
+                    }
+                    if ch[q] == '#' {
+                        while q < n && ch[q] != '\n' {
+                            q += 1;
+                        }
+                        if q < n {
+                            p = q + 1;
+                            scan_line += 1;
+                        }
+                        continue;
+                    }
+                    indent = Some(q - p);
+                    break;
+                }
+                if let Some(ind) = indent {
+                    let top = *indents.last().unwrap();
+                    if ind > top {
+                        indents.push(ind);
+                        toks.push(Token {
+                            t: Tok::Indent,
+                            line: scan_line,
+                            col: 1,
+                        });
+                    } else if ind < top {
+                        while *indents.last().unwrap() > ind {
+                            indents.pop();
+                            toks.push(Token {
+                                t: Tok::Dedent,
+                                line: scan_line,
+                                col: 1,
+                            });
+                        }
+                        if *indents.last().unwrap() != ind {
+                            return Err(StaticError {
+                                msg: "inconsistent indentation".to_string(),
+                                line: scan_line,
+                                col: 1,
+                                length: 1,
+                                note: None,
+                                help: Some(
+                                    "align the block with its header"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
             continue;
         }
-        if c == ' ' || c == '\t' || c == '\r' {
+        if c == ' ' || c == '\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if c == '\t' && bracket == 0 {
+            // tab fuera de indentacion: se ignora como espacio (como antes)
             i += 1;
             col += 1;
             continue;
@@ -303,6 +393,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             });
         }
         if is_op_char(c) {
+            if c == '(' || c == '[' {
+                bracket += 1;
+            } else if c == ')' || c == ']' {
+                bracket = bracket.saturating_sub(1);
+            }
             toks.push(Token { t: Tok::Op(c.to_string()), line, col });
             i += 1;
             col += 1;
@@ -316,6 +411,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             note: None,
             help: None,
         });
+    }
+    while indents.len() > 1 {
+        indents.pop();
+        toks.push(Token { t: Tok::Dedent, line, col });
     }
     toks.push(Token { t: Tok::Eof, line, col });
     Ok(toks)

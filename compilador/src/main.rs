@@ -71,16 +71,16 @@ fn main() {
     };
 
     let lines: Vec<&str> = src.split('\n').collect();
-    let (exprs, statics, aliases, atom_ids) = check::run(&src);
-    if !statics.is_empty() {
-        for e in &statics {
+    let checked = check::run(&src);
+    if !checked.statics.is_empty() {
+        for e in &checked.statics {
             eprintln!("{}", check::render(e, &src_path, &lines));
         }
         exit(2);
     }
 
     let image =
-        match codegen::compile(&exprs, &aliases, &atom_ids, &src_path, &src) {
+        match codegen::compile(&checked, &src_path, &src) {
         Ok(im) => im,
         Err(e) => {
             eprintln!("{}", check::render(&e, &src_path, &lines));

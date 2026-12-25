@@ -5,7 +5,7 @@ use crate::lexer::{tokenize, Tok, Token};
 use crate::types::Ty;
 use std::cell::{Cell, RefCell};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Lit {
     Int(i64),
     Float(f64),
@@ -15,7 +15,7 @@ pub enum Lit {
     None_,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Arg {
     pub name: String,
     pub v: Node,
@@ -24,7 +24,7 @@ pub struct Arg {
     pub len: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Kind {
     Lit(Lit),
     Var(String),
@@ -37,9 +37,40 @@ pub enum Kind {
     Ctor { name: String, args: Vec<Arg> },
     List { elems: Vec<Node> },
     Map { pairs: Vec<(Node, Node)> },
+    // ---- RFC 0003 ----
+    Call { f: Box<Node>, args: Vec<Node> },
+    Fnlit { params: Vec<Param>, ret: Option<Ty>, body: Vec<Node> },
+    VarDecl { name: String, ty: Ty, init: Box<Node>, len: usize },
+    Assign { name: String, init: Box<Node> },
+    ExprStmt { e: Box<Node> },
+    If { cond: Box<Node>, then: Vec<Node>, els: Option<Vec<Node>>,
+         is_expr: bool },
+    Each { var: String, seq: Box<Node>, body: Vec<Node> },
+    While { cond: Box<Node>, body: Vec<Node> },
+    Loop { body: Vec<Node> },
+    Cases { scrut: Box<Node>, arms: Vec<CaseArm>, other: Option<Vec<Node>> },
+    Return { e: Box<Node> },
+    Stop,
+    Skip,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: Ty,
+    pub change: bool,
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaseArm {
+    pub pat: Node,
+    pub body: Vec<Node>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Node {
     pub kind: Kind,
     pub line: usize,
@@ -52,6 +83,16 @@ pub struct Node {
     pub or_fallback: Cell<bool>,
     /// para `in`: pertenencia decidida estaticamente (Some) o en runtime (None)
     pub infold: Cell<Option<bool>>,
+    /// argumento marcado con 'change' en la llamada (RFC 0003, seccion 4)
+    pub change_arg: Cell<bool>,
+    /// variables libres capturadas por un literal (seccion 5)
+    pub captures: RefCell<Option<Vec<String>>>,
+    /// slot de frame asignado por el pre-paso (decl, uso o ctor)
+    pub slot: Cell<i32>,
+    /// indice de captura si el uso resuelve al cierre (si no, -1)
+    pub cap_idx: Cell<i32>,
+    /// origen de cada captura al crear el cierre: (0, slot) | (1, idx)
+    pub cap_src: RefCell<Option<Vec<(i8, i32)>>>,
 }
 
 impl Node {
@@ -64,6 +105,11 @@ impl Node {
             guard: RefCell::new(None),
             or_fallback: Cell::new(false),
             infold: Cell::new(None),
+            change_arg: Cell::new(false),
+            captures: RefCell::new(None),
+            slot: Cell::new(-1),
+            cap_idx: Cell::new(-1),
+            cap_src: RefCell::new(None),
         }
     }
     pub fn ty(&self) -> Ty {
@@ -75,6 +121,8 @@ impl Node {
 pub enum Item {
     Decl { name: String, ty: Ty, line: usize, col: usize },
     Expr(Node),
+    Fundef { name: String, params: Vec<Param>, ret: Option<Ty>,
+             body: Vec<Node>, line: usize, col: usize, len: usize },
 }
 
 fn show_tok(t: &Token) -> String {
@@ -86,6 +134,8 @@ fn show_tok(t: &Token) -> String {
         Tok::Text(s) => format!("\"{s}\""),
         Tok::Bytes(_) => "bytes literal".to_string(),
         Tok::Id(s) | Tok::Op(s) => format!("'{s}'"),
+        Tok::Indent => "indentation".to_string(),
+        Tok::Dedent => "end of block".to_string(),
     }
 }
 
@@ -96,7 +146,7 @@ fn tok_len(t: &Token) -> usize {
         Tok::Text(s) => s.len() + 2,
         Tok::Bytes(b) => b.len() + 3,
         Tok::Id(s) | Tok::Op(s) => s.len(),
-        Tok::Eof | Tok::Nl => 1,
+        Tok::Eof | Tok::Nl | Tok::Indent | Tok::Dedent => 1,
     }
 }
 
@@ -147,36 +197,85 @@ impl<'a> Parser<'a> {
     pub fn parse_program(&mut self) -> Result<Vec<Item>, StaticError> {
         let mut items = Vec::new();
         self.skip_nls();
-        while !matches!(self.peek(0).t, Tok::Eof) {
+        while !matches!(self.peek(0).t, Tok::Eof | Tok::Dedent) {
             let t = self.peek(0).clone();
-            let is_decl = matches!(&t.t, Tok::Id(_))
-                && self.peek(1).is_op("=");
-            if is_decl {
+            if matches!(t.t, Tok::Indent) {
+                return Err(self.err_here("unexpected indentation", &t));
+            }
+            if matches!(t.t, Tok::Dedent) {
+                return Err(self.err_here("unexpected dedent", &t));
+            }
+            // fundef: nombre ( ... ) [: tipo] nl indent
+            if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op("(")
+                && self.fundef_ahead()
+            {
+                items.push(self.parse_fundef()?);
+            } else if matches!(&t.t, Tok::Id(ref w) if w == "return")
+                && !(self.peek(1).is_op("=") || self.peek(1).is_op(":"))
+            {
+                return Err(self.err_here("'return' outside of a function", &t));
+            } else if matches!(&t.t, Tok::Id(ref w) if w == "stop" || w == "skip")
+                && !(self.peek(1).is_op("=") || self.peek(1).is_op(":"))
+            {
+                return Err(self.err_here(
+                    &format!("'{t_id}' outside of a loop", t_id = match &t.t {
+                        Tok::Id(w) => w.as_str(),
+                        _ => "",
+                    }),
+                    &t,
+                ));
+            } else if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op(":") {
+                let name = match &t.t { Tok::Id(w) => w.clone(), _ => String::new() };
+                return Err(StaticError {
+                    msg: "variable declaration outside of a function".to_string(),
+                    line: t.line,
+                    col: t.col,
+                    length: name.len(),
+                    note: None,
+                    help: Some(
+                        "declare it inside 'main' or another function"
+                            .to_string(),
+                    ),
+                });
+            } else if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op("=") {
                 let name_tok = self.next();
                 self.next(); // '='
-                if let Tok::Id(name) = &name_tok.t {
-                    if crate::check::is_reserved(name) {
-                        return Err(StaticError {
-                            msg: format!("'{name}' is a reserved name"),
-                            line: name_tok.line,
-                            col: name_tok.col,
-                            length: name.len(),
-                            note: Some(
-                                "prelude names cannot be redefined \
-                                 (RFC 0002, section 1)"
-                                    .to_string(),
-                            ),
-                            help: Some("choose another name".to_string()),
-                        });
-                    }
-                    let ty = self.parse_type()?;
-                    items.push(Item::Decl {
-                        name: name.clone(),
-                        ty,
+                let name = match &name_tok.t { Tok::Id(w) => w.clone(), _ => String::new() };
+                if crate::check::is_reserved(&name) {
+                    return Err(StaticError {
+                        msg: format!("'{name}' is a reserved name"),
                         line: name_tok.line,
                         col: name_tok.col,
+                        length: name.len(),
+                        note: Some(
+                            "prelude names cannot be redefined \
+                             (RFC 0002, section 1)"
+                                .to_string(),
+                        ),
+                        help: Some("choose another name".to_string()),
                     });
                 }
+                if !self.type_ahead() {
+                    return Err(StaticError {
+                        msg: "variable declaration outside of a function"
+                            .to_string(),
+                        line: name_tok.line,
+                        col: name_tok.col,
+                        length: name.len(),
+                        note: None,
+                        help: Some(
+                            "declare it inside 'main' or another function"
+                                .to_string(),
+                        ),
+                    });
+                }
+                let ty = self.parse_type()?;
+                items.push(Item::Decl {
+                    name,
+                    ty,
+                    line: name_tok.line,
+                    col: name_tok.col,
+                });
                 self.expect_end()?;
             } else {
                 let e = self.parse_expr()?;
@@ -186,6 +285,64 @@ impl<'a> Parser<'a> {
             self.skip_nls();
         }
         Ok(items)
+    }
+
+    fn err_here(&self, msg: &str, t: &Token) -> StaticError {
+        StaticError {
+            msg: msg.to_string(),
+            line: t.line,
+            col: t.col,
+            length: tok_len(t),
+            note: None,
+            help: None,
+        }
+    }
+
+    /// True si lo que sigue a '=' puede empezar un tipo (0002).
+    fn type_ahead(&self) -> bool {
+        let t = self.peek(0);
+        match &t.t {
+            Tok::Id(_) => true,
+            Tok::Op(s) => s == "[" || s == "(",
+            Tok::Int(_) => self.peek(1).is_op(".."),
+            _ => false,
+        }
+    }
+
+    /// La posicion esta en 'id' y peek(1) es '(': ¿sigue la forma de
+    /// fundef con bloque sangrado? (RFC 0003, seccion 2).
+    fn fundef_ahead(&self) -> bool {
+        let mut p = self.pos + 2;
+        let mut depth = 1i32;
+        loop {
+            if p >= self.toks.len() {
+                return false;
+            }
+            let t = &self.toks[p];
+            match &t.t {
+                Tok::Eof => return false,
+                Tok::Op(s) if s == "(" => depth += 1,
+                Tok::Op(s) if s == ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        p += 1;
+        if p < self.toks.len() && self.toks[p].is_op(":") {
+            while p < self.toks.len() && !matches!(self.toks[p].t, Tok::Nl) {
+                p += 1;
+            }
+        }
+        if p >= self.toks.len() || !matches!(self.toks[p].t, Tok::Nl) {
+            return false;
+        }
+        p += 1;
+        p < self.toks.len() && matches!(self.toks[p].t, Tok::Indent)
     }
 
     fn expect_end(&mut self) -> Result<(), StaticError> {
@@ -201,6 +358,414 @@ impl<'a> Parser<'a> {
             note: None,
             help: None,
         })
+    }
+
+    // ------------------------------------------- funciones y bloques (0003)
+
+    fn reserved_err(&self, t: &Token) -> StaticError {
+        let name = match &t.t { Tok::Id(w) => w.clone(), _ => String::new() };
+        StaticError {
+            msg: format!("'{name}' is a reserved name"),
+            line: t.line,
+            col: t.col,
+            length: name.len(),
+            note: Some(
+                "prelude names cannot be redefined (RFC 0002, section 1)"
+                    .to_string(),
+            ),
+            help: Some("choose another name".to_string()),
+        }
+    }
+
+    fn parse_fundef(&mut self) -> Result<Item, StaticError> {
+        let name_tok = self.next();
+        let name = match &name_tok.t {
+            Tok::Id(w) => w.clone(),
+            _ => String::new(),
+        };
+        if crate::check::is_reserved(&name) {
+            return Err(self.reserved_err(&name_tok));
+        }
+        self.expect_op("(")?;
+        let params = self.parse_params()?;
+        let mut ret = None;
+        if self.peek(0).is_op(":") {
+            self.next();
+            ret = Some(self.parse_type()?);
+        }
+        let t = self.next();
+        if !matches!(t.t, Tok::Nl) {
+            return Err(self.err_here(
+                "expected end of line after function header", &t));
+        }
+        let ind = self.next();
+        if !matches!(ind.t, Tok::Indent) {
+            return Err(self.err_here(
+                "expected an indented block after function header", &ind));
+        }
+        let body = self.parse_block()?;
+        let len = name.chars().count();
+        Ok(Item::Fundef {
+            name,
+            params,
+            ret,
+            body,
+            line: name_tok.line,
+            col: name_tok.col,
+            len,
+        })
+    }
+
+    fn parse_params(&mut self) -> Result<Vec<Param>, StaticError> {
+        let mut params = Vec::new();
+        if self.peek(0).is_op(")") {
+            self.next();
+            return Ok(params);
+        }
+        loop {
+            let mut change = false;
+            if self.peek(0).is_id("change") {
+                self.next();
+                change = true;
+            }
+            let nt = self.next();
+            let pname = match &nt.t {
+                Tok::Id(w) => w.clone(),
+                _ => {
+                    return Err(self.err_here("expected parameter name", &nt));
+                }
+            };
+            if crate::check::is_reserved(&pname) {
+                return Err(self.reserved_err(&nt));
+            }
+            self.expect_op(":")?;
+            let ty = self.parse_type()?;
+            params.push(Param {
+                name: pname,
+                ty,
+                change,
+                line: nt.line,
+                col: nt.col,
+                len: match &nt.t { Tok::Id(w) => w.chars().count(), _ => 1 },
+            });
+            if self.peek(0).is_op(",") {
+                self.next();
+                continue;
+            }
+            break;
+        }
+        self.expect_op(")")?;
+        Ok(params)
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Node>, StaticError> {
+        let mut stmts: Vec<Node> = Vec::new();
+        loop {
+            self.skip_nls();
+            if matches!(self.peek(0).t, Tok::Dedent | Tok::Eof) {
+                break;
+            }
+            let st = self.parse_stmt()?;
+            // fin de sentencia: nl propio, dedent de cierre, o — si la
+            // sentencia era multiliena — el nl que ya consumio su
+            // estructura anidada
+            let nt = self.peek(0).clone();
+            if matches!(nt.t, Tok::Nl) {
+                self.next();
+            } else if matches!(nt.t, Tok::Dedent | Tok::Eof) {
+                // el bloque termina
+            } else if nt.line > st.line {
+                // la nl la consumio una estructura anidada
+            } else {
+                return Err(StaticError {
+                    msg: format!(
+                        "expected end of line, found {}", show_tok(&nt)),
+                    line: nt.line,
+                    col: nt.col,
+                    length: tok_len(&nt),
+                    note: None,
+                    help: None,
+                });
+            }
+            stmts.push(st);
+        }
+        if matches!(self.peek(0).t, Tok::Dedent) {
+            self.next();
+        }
+        if stmts.is_empty() {
+            let t = self.peek(0).clone();
+            return Err(self.err_here(
+                "expected at least one statement in the block", &t));
+        }
+        Ok(stmts)
+    }
+
+    fn expect_body(&mut self, header: &str) -> Result<Vec<Node>, StaticError> {
+        let t = self.next();
+        if !matches!(t.t, Tok::Nl) {
+            return Err(self.err_here(
+                &format!("expected end of line after '{header}'"), &t));
+        }
+        let ind = self.next();
+        if !matches!(ind.t, Tok::Indent) {
+            return Err(self.err_here(
+                &format!("expected an indented block after '{header}'"),
+                &ind));
+        }
+        self.parse_block()
+    }
+
+    fn parse_stmt(&mut self) -> Result<Node, StaticError> {
+        let t = self.peek(0).clone();
+        if let Tok::Id(w) = &t.t {
+            let w = w.clone();
+            match w.as_str() {
+                "if" => return self.parse_if(false),
+                "each" => return self.parse_each(),
+                "while" => return self.parse_while(),
+                "loop" => {
+                    self.next();
+                    let body = self.expect_body("loop")?;
+                    return Ok(Node::new(Kind::Loop { body }, t.line, t.col));
+                }
+                "stop" => {
+                    self.next();
+                    return Ok(Node::new(Kind::Stop, t.line, t.col));
+                }
+                "skip" => {
+                    self.next();
+                    return Ok(Node::new(Kind::Skip, t.line, t.col));
+                }
+                "return" => {
+                    self.next();
+                    let e = if matches!(self.peek(0).t, Tok::Nl | Tok::Dedent
+                                                       | Tok::Eof)
+                    {
+                        Node::new(Kind::Lit(Lit::None_), t.line, t.col)
+                    } else {
+                        self.parse_expr()?
+                    };
+                    return Ok(Node::new(Kind::Return { e: Box::new(e) },
+                                        t.line, t.col));
+                }
+                "cases" => return self.parse_cases(),
+                _ => {}
+            }
+            // declaracion anotada: nombre : tipo = expr
+            if self.peek(1).is_op(":") {
+                let name_tok = self.next();
+                self.next(); // ':'
+                let name = match &name_tok.t {
+                    Tok::Id(w) => w.clone(),
+                    _ => String::new(),
+                };
+                if crate::check::is_reserved(&name) {
+                    return Err(self.reserved_err(&name_tok));
+                }
+                let ty = self.parse_type()?;
+                self.expect_op("=")?;
+                let init = self.parse_expr()?;
+                return Ok(Node::new(
+                    Kind::VarDecl {
+                        name,
+                        ty,
+                        init: Box::new(init),
+                        len: match &name_tok.t {
+                            Tok::Id(w) => w.chars().count(),
+                            _ => 1,
+                        },
+                    },
+                    name_tok.line,
+                    name_tok.col,
+                ));
+            }
+            // declaracion inferida o asignacion: nombre = expr
+            if self.peek(1).is_op("=") {
+                let name_tok = self.next();
+                self.next(); // '='
+                let name = match &name_tok.t {
+                    Tok::Id(w) => w.clone(),
+                    _ => String::new(),
+                };
+                if crate::check::is_reserved(&name) {
+                    return Err(self.reserved_err(&name_tok));
+                }
+                let init = self.parse_expr()?;
+                return Ok(Node::new(
+                    Kind::Assign { name, init: Box::new(init) },
+                    name_tok.line,
+                    name_tok.col,
+                ));
+            }
+            // funcion anidada: error estatico
+            if self.peek(1).is_op("(") && self.fundef_ahead() {
+                return Err(StaticError {
+                    msg: "nested function declarations are not allowed"
+                        .to_string(),
+                    line: t.line,
+                    col: t.col,
+                    length: w.chars().count(),
+                    note: None,
+                    help: Some("move the function to the top level".to_string()),
+                });
+            }
+        }
+        let e = self.parse_expr()?;
+        Ok(Node::new(
+            Kind::ExprStmt { e: Box::new(e) }, t.line, t.col))
+    }
+
+    fn parse_if(&mut self, is_expr: bool) -> Result<Node, StaticError> {
+        let if_tok = self.next(); // 'if'
+        let cond = self.parse_expr()?;
+        let t = self.next();
+        if !matches!(t.t, Tok::Nl) {
+            return Err(self.err_here("expected end of line after 'if'", &t));
+        }
+        let ind = self.next();
+        if !matches!(ind.t, Tok::Indent) {
+            return Err(self.err_here(
+                "expected an indented block under 'if'", &ind));
+        }
+        let then = self.parse_block()?;
+        let mut els = None;
+        if self.peek(0).is_id("else") {
+            self.next();
+            let t2 = self.next();
+            if !matches!(t2.t, Tok::Nl) {
+                return Err(self.err_here(
+                    "expected end of line after 'else'", &t2));
+            }
+            let ind2 = self.next();
+            if !matches!(ind2.t, Tok::Indent) {
+                return Err(self.err_here(
+                    "expected an indented block under 'else'", &ind2));
+            }
+            els = Some(self.parse_block()?);
+        } else if is_expr {
+            return Err(StaticError {
+                msg: "an 'if' used as a value needs an 'else' branch"
+                    .to_string(),
+                line: if_tok.line,
+                col: if_tok.col,
+                length: 2,
+                note: None,
+                help: Some(
+                    "add an 'else' branch with the other value".to_string(),
+                ),
+            });
+        }
+        Ok(Node::new(
+            Kind::If {
+                cond: Box::new(cond),
+                then,
+                els,
+                is_expr,
+            },
+            if_tok.line,
+            if_tok.col,
+        ))
+    }
+
+    fn parse_each(&mut self) -> Result<Node, StaticError> {
+        let t = self.next(); // 'each'
+        let v = self.next();
+        let var = match &v.t {
+            Tok::Id(w) => w.clone(),
+            _ => {
+                return Err(self.err_here(
+                    "expected a loop variable after 'each'", &v));
+            }
+        };
+        if crate::check::is_reserved(&var) {
+            return Err(self.reserved_err(&v));
+        }
+        let it = self.next();
+        if !matches!(&it.t, Tok::Id(w) if w == "in") {
+            return Err(self.err_here(
+                "expected 'in' after the loop variable", &it));
+        }
+        let seq = self.parse_expr()?;
+        let body = self.expect_body("each")?;
+        Ok(Node::new(
+            Kind::Each { var, seq: Box::new(seq), body },
+            t.line,
+            t.col,
+        ))
+    }
+
+    fn parse_while(&mut self) -> Result<Node, StaticError> {
+        let t = self.next(); // 'while'
+        let cond = self.parse_expr()?;
+        let body = self.expect_body("while")?;
+        Ok(Node::new(
+            Kind::While { cond: Box::new(cond), body },
+            t.line,
+            t.col,
+        ))
+    }
+
+    fn parse_cases(&mut self) -> Result<Node, StaticError> {
+        let t = self.next(); // 'cases'
+        let scrut = self.parse_expr()?;
+        let body_t = self.next();
+        if !matches!(body_t.t, Tok::Nl) {
+            return Err(self.err_here(
+                "expected end of line after 'cases'", &body_t));
+        }
+        let ind = self.next();
+        if !matches!(ind.t, Tok::Indent) {
+            return Err(self.err_here(
+                "expected an indented block under 'cases'", &ind));
+        }
+        let mut arms: Vec<CaseArm> = Vec::new();
+        let mut other: Option<Vec<Node>> = None;
+        loop {
+            self.skip_nls();
+            if matches!(self.peek(0).t, Tok::Dedent | Tok::Eof) {
+                break;
+            }
+            if self.peek(0).is_id("other") {
+                self.next();
+                let t_o = self.next();
+                if !matches!(t_o.t, Tok::Nl) {
+                    return Err(self.err_here(
+                        "expected end of line after 'other'", &t_o));
+                }
+                let ind_o = self.next();
+                if !matches!(ind_o.t, Tok::Indent) {
+                    return Err(self.err_here(
+                        "expected an indented block under 'other'", &ind_o));
+                }
+                other = Some(self.parse_block()?);
+                self.skip_nls();
+                break;
+            }
+            let pat = self.parse_expr()?;
+            self.expect_end()?;
+            let pind = self.next();
+            if !matches!(pind.t, Tok::Indent) {
+                return Err(self.err_here(
+                    "expected an indented block under the case", &pind));
+            }
+            let ablock = self.parse_block()?;
+            arms.push(CaseArm { pat, body: ablock });
+        }
+        if matches!(self.peek(0).t, Tok::Dedent) {
+            self.next();
+        }
+        if arms.is_empty() && other.is_none() {
+            return Err(self.err_here("expected at least one case", &t));
+        }
+        Ok(Node::new(
+            Kind::Cases {
+                scrut: Box::new(scrut),
+                arms,
+                other,
+            },
+            t.line,
+            t.col,
+        ))
     }
 
     // ------------------------------------------------------------ tipos
@@ -522,6 +1087,51 @@ impl<'a> Parser<'a> {
                     t.line,
                     t.col,
                 );
+            } else if self.peek(0).is_op("(") {
+                let t = self.next();
+                let mut args: Vec<Node> = Vec::new();
+                if !(self.peek(0).is_op(")")) {
+                    loop {
+                        // change en el lugar de la llamada (seccion 4)
+                        if self.peek(0).is_id("change") {
+                            let chg = self.next();
+                            let nxt = self.peek(0).clone();
+                            let ok_var = matches!(&nxt.t, Tok::Id(w)
+                                if !crate::check::is_reserved(w))
+                                && !(self.peek(1).is_op(".")
+                                     || self.peek(1).is_op("(")
+                                     || self.peek(1).is_op("["));
+                            if !ok_var {
+                                let _ = chg;
+                                return Err(self.err_here(
+                                    "'change' argument must be a variable",
+                                    &nxt));
+                            }
+                            let vt = self.next();
+                            let w = match &vt.t {
+                                Tok::Id(w) => w.clone(),
+                                _ => String::new(),
+                            };
+                            let mut vnode = Node::new(
+                                Kind::Var(w), vt.line, vt.col);
+                            vnode.change_arg.set(true);
+                            args.push(vnode);
+                        } else {
+                            args.push(self.parse_expr()?);
+                        }
+                        if self.peek(0).is_op(",") {
+                            self.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect_op(")")?;
+                e = Node::new(
+                    Kind::Call { f: Box::new(e), args },
+                    t.line,
+                    t.col,
+                );
             } else {
                 break;
             }
@@ -530,6 +1140,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Node, StaticError> {
+        if self.peek(0).is_id("if") {
+            return self.parse_if(true);
+        }
         let t = self.next();
         match &t.t {
             Tok::Int(v) => Ok(Node::new(Kind::Lit(Lit::Int(*v)), t.line, t.col)),
@@ -547,7 +1160,11 @@ impl<'a> Parser<'a> {
                 if name == "none" {
                     return Ok(Node::new(Kind::Lit(Lit::None_), t.line, t.col));
                 }
-                if self.peek(0).is_op("(") {
+                // constructor solo si sigue ( nombre :
+                if self.peek(0).is_op("(")
+                    && matches!(&self.peek(1).t, Tok::Id(_))
+                    && self.peek(2).is_op(":")
+                {
                     self.next();
                     let mut args = Vec::new();
                     loop {
@@ -594,6 +1211,22 @@ impl<'a> Parser<'a> {
                 Ok(Node::new(Kind::Var(name.clone()), t.line, t.col))
             }
             Tok::Op(s) if s == "(" => {
+                // literal de funcion: (p: T, ...): R  nl  INDENT  bloque
+                let is_fnlit = (matches!(&self.peek(0).t, Tok::Id(_))
+                    && self.peek(1).is_op(":"))
+                    || (self.peek(0).is_op(")")
+                        && self.peek(1).is_op(":"));
+                if is_fnlit {
+                    let params = self.parse_params()?;
+                    self.expect_op(":")?;
+                    let ret = Some(self.parse_type()?);
+                    let body = self.expect_body("function literal")?;
+                    return Ok(Node::new(
+                        Kind::Fnlit { params, ret, body },
+                        t.line,
+                        t.col,
+                    ));
+                }
                 let e = self.parse_expr()?;
                 self.expect_op(")")?;
                 Ok(e)

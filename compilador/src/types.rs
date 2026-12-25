@@ -24,6 +24,32 @@ pub enum Ty {
     Func(Vec<Ty>, Box<Ty>),
 }
 
+impl PartialEq for Ty {
+    fn eq(&self, other: &Ty) -> bool {
+        use Ty::*;
+        match (self, other) {
+            (Base(a), Base(b)) => a == b,
+            (Never, Never) | (Any, Any) | (None_, None_) => true,
+            (Range { lo: a, hi: b, closed: c }, Range { lo: d, hi: e, closed: f }) => {
+                a == d && b == e && c == f
+            }
+            (Name(a, _, _), Name(b, _, _)) => a == b,
+            (Union(a1, a2), Union(b1, b2)) | (Inter(a1, a2), Inter(b1, b2)) => {
+                a1 == b1 && a2 == b2
+            }
+            (
+                Where { var: va, base: ba, pred: pa },
+                Where { var: vb, base: bb, pred: pb },
+            ) => va == vb && ba == bb && std::rc::Rc::ptr_eq(pa, pb),
+            (List(a), List(b)) => a == b,
+            (Map(a1, a2), Map(b1, b2)) => a1 == b1 && a2 == b2,
+            (Struct(fa), Struct(fb)) => fa == fb,
+            (Func(pa, ra), Func(pb, rb)) => pa == pb && ra == rb,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trit {
     Yes,
@@ -204,6 +230,15 @@ pub fn subset3(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
     }
     if matches!(a, Ty::Any) {
         return Trit::No;
+    }
+    if matches!(a, Ty::None_) {
+        return if matches!(b, Ty::None_) {
+            Trit::Yes
+        } else if matches!(b, Ty::Union(..)) {
+            Trit::Unknown
+        } else {
+            Trit::No
+        };
     }
     if includes(&a, &b, aliases) == Trit::Yes {
         return Trit::Yes;

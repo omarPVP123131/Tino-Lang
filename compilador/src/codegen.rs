@@ -10,6 +10,12 @@ use std::collections::HashMap;
 
 const BASE: u64 = 0x400000;
 const PAGE: usize = 0x1000;
+/// Segmento RW propio (0003): contador de profundidad + heap de cierres.
+const RW_BASE: u64 = BASE + 0x200000;
+const DEPTH_ADDR: u64 = RW_BASE;
+const HEAP_PTR_ADDR: u64 = RW_BASE + 8;
+const HEAP_START: u64 = RW_BASE + 0x1000;
+const HEAP_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -309,137 +315,84 @@ impl Asm {
 struct Ctx {
     upto: usize,
     in_pred: bool,
+    /// bucles activos: (etiqueta de salida, etiqueta de continuacion)
+    loops: Vec<(String, String)>,
+    /// epilogo de la funcion actual (para 'return')
+    epilogue: Option<String>,
+    /// el usuario definio su propio 'print'
+    user_print: bool,
 }
 
-pub struct Slots {
-    expr: Vec<i32>,
+/// Marco de una funcion (o del fragmento): temporales + tamanio.
+#[derive(Clone)]
+pub struct Frame {
     pred: i32,
     buf_end: i32,
-    ctors: HashMap<usize, (i32, usize)>,
+    clos: i32,
+    lp1: i32,
+    lp2: i32,
     frame: i32,
 }
 
-pub fn compile(
-    exprs: &[Node],
-    aliases: &Aliases,
-    atom_ids: &HashMap<String, i64>,
-    path: &str,
-    src: &str,
-) -> Result<Vec<u8>, StaticError> {
-    let mut a = Asm::new();
-    a.path = path.to_string();
-    a.src = src.to_string();
-    for (k, v) in atom_ids {
-        a.atom_map.insert(k.clone(), *v as i32);
-    }
-    let slots = assign_slots(exprs);
-    let mut ctx = Ctx { upto: 0, in_pred: false };
-    let mut printers: Vec<Ty> = Vec::new();
-
-    // ---- entrada
-    a.b.push(0x55); // push rbp
-    a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
-    a.b.push(0x48);
-    a.b.push(0x81);
-    a.b.push(0xEC);
-    a.b.extend(&(-slots.frame).to_le_bytes()); // sub rsp, FRAME
-
-    // ---- expresiones: calculan y guardan en su slot
-    for (i, e) in exprs.iter().enumerate() {
-        ctx.upto = i;
-        a.emit(e, &slots, &mut ctx, aliases)?;
-        a.pop_rax();
-        a.store_rbp(slots.expr[i], Reg::Rax);
-        let t = e.ty();
-        check_printable(&t, aliases, e)?;
-        printers.push(t);
-    }
-
-    // ---- imprimir todo y salir con 0
-    for (i, t) in printers.iter().enumerate() {
-        a.load_rbp(slots.expr[i], Reg::Rdi);
-        a.call(&printer_for(t, aliases));
-    }
-    a.mov_edi(0);
-    a.mov_eax(60);
-    a.syscall();
-
-    // ---- bloques de fallo (seccion 6)
-    let fails = std::mem::take(&mut a.fails);
-    for f in fails {
-        a.mark(&f.label);
-        a.mov_rsi_label(&f.str_label);
-        a.mov_edx(f.msg_len as i32);
-        a.mov_edi(2);
-        a.mov_eax(1);
-        a.syscall();
-        // el mensaje ya termina en \n (como spec)
-        for i in 0..f.upto {
-            a.load_rbp(slots.expr[i], Reg::Rdi);
-            a.call(&printer_for(&printers[i], aliases));
-        }
-        a.mov_edi(1);
-        a.mov_eax(60);
-        a.syscall();
-    }
-
-    // ---- ayudantes
-    emit_helpers(&mut a, &slots);
-
-    // ---- impresoras de structs imprimibles (recursivos)
-    let mut st_seen: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut st_list: Vec<(String, Vec<Ty>)> = Vec::new();
-    for t in &printers {
-        collect_structs(t, aliases, &mut st_seen, &mut st_list);
-    }
-    for (name, fts) in &st_list {
-        emit_struct_printer(&mut a, name, fts, aliases);
-    }
-
-    // ---- rodata: cadenas de texto, booleanos, tabla de atomos
-    a.rodata.push((".Strue".into(), b"true".to_vec()));
-    a.rodata.push((".Sfalse".into(), b"false".to_vec()));
-    for (name, bytes) in std::mem::take(&mut a.rodata) {
-        a.mark(&name);
-        a.b.extend(&bytes);
-    }
-    // la tabla de atomos siempre existe (p_atom la referencia),
-    // indexada por el id global de declaracion
-    let slots = a.atom_slots.clone();
-    a.mark(".ATOMS");
-    for slot in slots {
-        match slot {
-            Some(lbl) => {
-                a.abs.push((a.here(), lbl));
-                a.b.extend(&0u64.to_le_bytes());
-            }
-            None => a.b.extend(&0u64.to_le_bytes()),
-        }
-    }
-
-    // ---- parches
-    for (pos, lbl) in std::mem::take(&mut a.rel) {
-        let target = *a
-            .labels
-            .get(&lbl)
-            .ok_or_else(|| internal(&format!("label sin marcar: {lbl}")))?;
-        let rel = target as i64 - (pos as i64 + 4);
-        a.b[pos..pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
-    }
-    for (pos, lbl) in std::mem::take(&mut a.abs) {
-        let target = *a
-            .labels
-            .get(&lbl)
-            .ok_or_else(|| internal(&format!("label sin marcar: {lbl}")))?;
-        let vaddr = BASE + PAGE as u64 + target as u64;
-        a.b[pos..pos + 8].copy_from_slice(&vaddr.to_le_bytes());
-    }
-
-    Ok(elf(&a.b))
+/// Enlace de un nombre durante el pre-paso.
+#[derive(Clone, Copy)]
+enum Binding {
+    Slot(i32),
+    Cap(usize),
 }
 
-/// Error de ejecucion: una sola linea (asi lo imprime spec).
+/// Pre-paso: asigna slots por alcance y anota en cada nodo su slot o su
+/// indice de captura; para los literales, el origen de cada captura.
+struct Binder {
+    scopes: Vec<HashMap<String, Binding>>,
+    n: i32,
+    clos: i32,
+}
+
+impl Binder {
+    fn new() -> Binder {
+        // n deja fijos: clos=-8, pred=-16, buf_end=-80 (iguales en todo marco)
+        Binder {
+            scopes: vec![HashMap::new()],
+            n: 112,
+            clos: -1,
+        }
+    }
+    fn alloc(&mut self, name: &str) -> Binding {
+        self.n += 8;
+        let b = Binding::Slot(-self.n);
+        self.scopes.last_mut().unwrap().insert(name.to_string(), b);
+        b
+    }
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        for sc in self.scopes.iter().rev() {
+            if let Some(b) = sc.get(name) {
+                return Some(*b);
+            }
+        }
+        None
+    }
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+    fn finish(&mut self, _buf: i32) -> Frame {
+        let frame = (self.n + 15) & !15;
+        // layout desde rbp: buf[-8..-72] clos -80 pred -88 lp1 -96 lp2 -104
+        // locales desde -120
+        Frame {
+            pred: -88,
+            buf_end: -8,
+            clos: -80,
+            lp1: -96,
+            lp2: -104,
+            frame,
+        }
+    }
+}
+
 fn error_block(msg: &str, _path: &str, _src: &str) -> String {
     format!("error: {msg}\n")
 }
@@ -455,7 +408,29 @@ fn internal(msg: &str) -> StaticError {
     }
 }
 
+/// Variante de printer_for SIN salto de linea (para print builtin).
+fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
+    let p = printer_for(t, aliases);
+    match p.as_str() {
+        "p_int" => "q_int".into(),
+        "p_bool" => "q_bool".into(),
+        "p_text" => "q_text".into(),
+        "p_atom" => "q_atom".into(),
+        // p_st_* ya termina sin salto de linea
+        other => other.to_string(),
+    }
+}
+
 fn printer_for(t: &Ty, aliases: &Aliases) -> String {
+    if let Ty::Struct(_) = t {
+        // el checker deja el struct ya resuelto: recuperar el nombre
+        for (k, v) in aliases {
+            if v == t {
+                return format!("p_st_{k}");
+            }
+        }
+        return "p_int".into();
+    }
     if let Ty::Name(n, _, _) = t {
         if !aliases.contains_key(n) {
             return "p_atom".into(); // atomo de variante
@@ -520,7 +495,7 @@ fn collect_structs(
     t: &Ty,
     aliases: &Aliases,
     seen: &mut std::collections::HashSet<String>,
-    out: &mut Vec<(String, Vec<Ty>)>,
+    out: &mut Vec<(String, Vec<(String, Ty)>)>,
 ) {
     if let Ty::Name(n, _, _) = t {
         if !aliases.contains_key(n) || !seen.insert(n.clone()) {
@@ -528,11 +503,10 @@ fn collect_structs(
         }
         let r = resolve(t, aliases);
         if let Ty::Struct(fields) = r {
-            let fts: Vec<Ty> = fields.iter().map(|(_, ft)| ft.clone()).collect();
-            for ft in &fts {
+            for (_, ft) in &fields {
                 collect_structs(ft, aliases, seen, out);
             }
-            out.push((n.clone(), fts));
+            out.push((n.clone(), fields.clone()));
         }
     }
 }
@@ -541,7 +515,7 @@ fn collect_structs(
 fn emit_struct_printer(
     a: &mut Asm,
     name: &str,
-    fts: &[Ty],
+    fts: &[(String, Ty)],
     aliases: &Aliases,
 ) {
     a.mark(&format!("p_st_{name}"));
@@ -556,7 +530,7 @@ fn emit_struct_printer(
     a.mov_edi(1);
     a.mov_eax(1);
     a.syscall();
-    for (i, ft) in fts.iter().enumerate() {
+    for (i, (fname, ft)) in fts.iter().enumerate() {
         if i > 0 {
             let sep = a.str_blob(b", ".to_vec());
             a.movabs_rax_label(&sep);
@@ -566,8 +540,16 @@ fn emit_struct_printer(
             a.mov_eax(1);
             a.syscall();
         }
+        let lab = format!("{fname}: ");
+        let lb = a.str_blob(lab.clone().into_bytes());
+        a.movabs_rax_label(&lb);
+        a.b.extend(&[0x48, 0x89, 0xC6]);
+        a.mov_edx(lab.len() as i32);
+        a.mov_edi(1);
+        a.mov_eax(1);
+        a.syscall();
         a.b.extend(&[0x49, 0x8B, 0x7C, 0x24, (8 * i) as u8]); // mov rdi,[r12+8i]
-        a.call(&printer_for(ft, aliases));
+        a.call(&q_printer_for(ft, aliases));
     }
     let cb = a.str_blob(b")".to_vec());
     a.movabs_rax_label(&cb);
@@ -579,32 +561,6 @@ fn emit_struct_printer(
     a.b.push(0x41);
     a.b.push(0x5C); // pop r12
     a.b.push(0xC3); // ret
-}
-
-fn assign_slots(exprs: &[Node]) -> Slots {
-    let mut expr = Vec::new();
-    let mut n = 0i32;
-    for _ in exprs {
-        n += 8;
-        expr.push(-n);
-    }
-    n += 8;
-    let pred = -n;
-    let mut order: Vec<(usize, usize)> = Vec::new();
-    for e in exprs {
-        walk_ctor(e, &mut |node, nfields| {
-            order.push((node as *const Node as usize, nfields));
-        });
-    }
-    let mut ctors = HashMap::new();
-    for (ptr, nfields) in order {
-        n += 8 * nfields as i32;
-        ctors.insert(ptr, (-n, nfields));
-    }
-    let buf_end = -n;
-    n += 32;
-    let frame = (n + 15) & !15;
-    Slots { expr, pred, buf_end, ctors, frame }
 }
 
 fn walk_ctor(e: &Node, f: &mut impl FnMut(&Node, usize)) {
@@ -642,12 +598,547 @@ fn walk_ctor(e: &Node, f: &mut impl FnMut(&Node, usize)) {
 
 // ------------------------------------------------------------------ emit
 
+pub fn compile(
+    checked: &crate::check::Checked,
+    path: &str,
+    src: &str,
+) -> Result<Vec<u8>, StaticError> {
+    let aliases = &checked.aliases;
+    let atom_ids = &checked.atom_ids;
+    let mut a = Asm::new();
+    a.path = path.to_string();
+    a.src = src.to_string();
+    for (k, v) in atom_ids {
+        a.atom_map.insert(k.clone(), *v as i32);
+    }
+    // ---- pre-paso: enlace de slots/capturas ----
+    let mut fn_frames: HashMap<String, Frame> = HashMap::new();
+    let mut top_exprs: Vec<&Node> = Vec::new();
+    for item in &checked.items {
+        match item {
+            crate::parser::Item::Fundef { name, params, body, .. } => {
+                let fr = bind_body(params, body);
+                fn_frames.insert(name.clone(), fr);
+            }
+            crate::parser::Item::Expr(e) => top_exprs.push(e),
+            _ => {}
+        }
+    }
+    let mut top_binder = Binder::new();
+    for e in &top_exprs {
+        bind_expr(e, &mut top_binder);
+    }
+    let top_frame = top_binder.finish(0);
+
+    // ---- literales fnlit a emitir (cuerpos propios) ----
+    let mut fnlit_nodes: Vec<*const Node> = Vec::new();
+    for item in &checked.items {
+        match item {
+            crate::parser::Item::Fundef { body, .. } => {
+                for st in body {
+                    collect_fnlits(st, &mut fnlit_nodes);
+                }
+            }
+            crate::parser::Item::Expr(e) => collect_fnlits(e, &mut fnlit_nodes),
+            _ => {}
+        }
+    }
+
+    // ---- punto de entrada ----
+    let mut ctx = Ctx {
+        upto: 0,
+        in_pred: false,
+        loops: Vec::new(),
+        epilogue: None,
+        user_print: checked.user_print,
+    };
+    a.b.push(0x55); // push rbp
+    a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+    init_heap(&mut a);
+    if checked.has_main {
+        init_depth(&mut a);
+        a.call("f_main");
+    } else {
+        for e in &top_exprs {
+            a.emit(e, &top_frame, &mut ctx, aliases)?;
+            a.pop_rax();
+            let t = e.ty();
+            check_printable(&t, aliases, e)?;
+            a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            let pr = printer_for(&t, aliases);
+            a.call(&pr);
+            if pr.starts_with("p_st_") {
+                a.call("nl");
+            }
+        }
+    }
+    a.mov_eax(60);
+    a.mov_edi(0);
+    a.syscall();
+
+    // ---- funciones definidas ----
+    for item in &checked.items {
+        if let crate::parser::Item::Fundef {
+            name, body, ..
+        } = item
+        {
+            let frame = fn_frames
+                .get(name)
+                .cloned()
+                .ok_or_else(|| internal("marco de funcion sin asignar"))?;
+            a.mark(&format!("f_{name}"));
+            prologue(&mut a, frame.frame);
+            if let crate::parser::Item::Fundef { params, .. } = item {
+                copy_args(&mut a, params.len());
+            }
+            let ret_l = a.label();
+            let save_ep = ctx.epilogue.replace(ret_l.clone());
+            let save_loops = std::mem::take(&mut ctx.loops);
+            for st in body.iter() {
+                a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
+            }
+            a.mark(&ret_l);
+            a.b.push(0xC9); // leave
+            a.b.push(0xC3); // ret
+            ctx.epilogue = save_ep;
+            ctx.loops = save_loops;
+        }
+    }
+
+    // ---- cuerpos de literales fnlit ----
+    for ptr in &fnlit_nodes {
+        let frame = FRAMES
+            .with(|f| f.borrow().get(&(*ptr as usize)).cloned())
+            .ok_or_else(|| internal("marco de fnlit sin asignar"))?;
+        a.mark(&format!("fn_{:x}", *ptr as usize));
+        prologue(&mut a, frame.frame);
+        let node: &Node = unsafe { &**ptr };
+        if let Kind::Fnlit { params, .. } = &node.kind {
+            copy_args(&mut a, params.len());
+        }
+        let ret_l = a.label();
+        let save_ep = ctx.epilogue.replace(ret_l.clone());
+        if let Kind::Fnlit { body, .. } = &node.kind {
+            for st in body.iter() {
+                a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
+            }
+        }
+        a.mark(&ret_l);
+        a.b.push(0xC9); // leave
+        a.b.push(0xC3); // ret
+        ctx.epilogue = save_ep;
+    }
+
+    // ---- bloques de fallo: mensaje + exit 1 (sin reimpresion) ----
+    let fails = std::mem::take(&mut a.fails);
+    for f in fails {
+        a.mark(&f.label);
+        a.mov_rsi_label(&f.str_label);
+        a.mov_edx(f.msg_len as i32);
+        a.mov_edi(2);
+        a.mov_eax(1);
+        a.syscall();
+        a.mov_edi(1);
+        a.mov_eax(60);
+        a.syscall();
+    }
+
+    // ---- ayudantes
+    emit_helpers(&mut a, &top_frame);
+
+    // ---- impresoras de structs imprimibles (recursivos)
+    let mut st_seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut st_list: Vec<(String, Vec<(String, Ty)>)> = Vec::new();
+    for k in aliases.keys() {
+        collect_structs(
+            &Ty::Name(k.clone(), 0, 0),
+            aliases,
+            &mut st_seen,
+            &mut st_list,
+        );
+    }
+    for (name, fts) in &st_list {
+        emit_struct_printer(&mut a, name, fts, aliases);
+    }
+
+    // ---- rodata: booleanos
+    a.rodata.push((".Strue".into(), b"true".to_vec()));
+    a.rodata.push((".Sfalse".into(), b"false".to_vec()));
+    for (name, bytes) in std::mem::take(&mut a.rodata) {
+        a.mark(&name);
+        a.b.extend(&bytes);
+    }
+
+    // la tabla de atomos siempre existe (p_atom la referencia)
+    let aslots = a.atom_slots.clone();
+    a.mark(".ATOMS");
+    for slot in aslots {
+        match slot {
+            Some(lbl) => {
+                a.abs.push((a.here(), lbl));
+                a.b.extend(&0u64.to_le_bytes());
+            }
+            None => a.b.extend(&0u64.to_le_bytes()),
+        }
+    }
+
+    // ---- parches
+    for (pos, lbl) in std::mem::take(&mut a.rel) {
+        let target = *a
+            .labels
+            .get(&lbl)
+            .ok_or_else(|| internal(&format!("label sin marcar: {lbl}")))?;
+        let rel = target as i64 - (pos as i64 + 4);
+        a.b[pos..pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+    for (pos, lbl) in std::mem::take(&mut a.abs) {
+        let target = *a
+            .labels
+            .get(&lbl)
+            .ok_or_else(|| internal(&format!("label sin marcar: {lbl}")))?;
+        let vaddr = BASE + PAGE as u64 + target as u64;
+        a.b[pos..pos + 8].copy_from_slice(&vaddr.to_le_bytes());
+    }
+
+    Ok(elf(&a.b))
+}
+
+/// Copia los argumentos entrantes ([rbp+16+8*(n-1-i)]) a sus slots
+/// locales (-120-8i: los params se asignan primero en el binder).
+fn copy_args(a: &mut Asm, nparams: usize) {
+    for i in 0..nparams {
+        let src = 16 + 8 * ((nparams - 1 - i) as i32);
+        if (-128..=127).contains(&src) {
+            a.b.extend(&[0x48, 0x8B, 0x45, src as u8]); // mov rax,[rbp+d8]
+        } else {
+            a.b.extend(&[0x48, 0x8B, 0x85]);
+            a.b.extend(&src.to_le_bytes());
+        }
+        a.store_rbp(-120 - 8 * i as i32, Reg::Rax);
+    }
+}
+
+fn prologue(a: &mut Asm, frame: i32) {
+    a.b.push(0x55); // push rbp
+    a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+    a.b.extend(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
+    a.b.extend(&frame.to_le_bytes());
+}
+
+/// Inicializa el heap en el segmento RW propio (rbx = puntero vivo).
+fn init_heap(a: &mut Asm) {
+    a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
+    a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
+    a.b.extend(&[0x48, 0xBA]); // movabs rdx, HEAP_START
+    a.b.extend(&HEAP_START.to_le_bytes());
+    a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    a.b.extend(&[0x48, 0xBB]); // movabs rbx, HEAP_START
+    a.b.extend(&HEAP_START.to_le_bytes());
+}
+
+fn init_depth(a: &mut Asm) {
+    a.b.extend(&[0x48, 0xB9]); // movabs rcx, DEPTH
+    a.b.extend(&DEPTH_ADDR.to_le_bytes());
+    a.b.extend(&[0x48, 0x31, 0xD2]); // xor edx, edx
+    a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+}
+
+/// Reserva n bytes (alineados a 8) en el heap; deja el puntero en rax.
+/// Usa rcx/rdx/r8; preserva rbx y r10.
+fn heap_alloc(a: &mut Asm, n: i64) {
+    a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
+    a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
+    a.b.extend(&[0x48, 0x8B, 0x11]); // mov rdx, [rcx]
+    a.b.extend(&[0x49, 0x89, 0xD0]); // mov r8, rdx
+    a.b.extend(&[0x48, 0x81, 0xC2]); // add rdx, imm32
+    a.b.extend(&(n as i32).to_le_bytes());
+    a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+}
+
+fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
+    match &e.kind {
+        Kind::Fnlit { .. } => {
+            out.push(e as *const Node);
+        }
+        Kind::Bin { a, b, .. } => {
+            collect_fnlits(a, out);
+            collect_fnlits(b, out);
+        }
+        Kind::Un { a } | Kind::Neg { a } | Kind::In { a, .. }
+        | Kind::Field { a, .. } | Kind::Return { e: a } => {
+            collect_fnlits(a, out)
+        }
+        Kind::Index { a, idx } => {
+            collect_fnlits(a, out);
+            collect_fnlits(idx, out);
+        }
+        Kind::Ctor { args, .. } => {
+            for x in args {
+                collect_fnlits(&x.v, out);
+            }
+        }
+        Kind::List { elems } => {
+            for x in elems {
+                collect_fnlits(x, out);
+            }
+        }
+        Kind::Map { pairs } => {
+            for (k, v) in pairs {
+                collect_fnlits(k, out);
+                collect_fnlits(v, out);
+            }
+        }
+        Kind::Call { f, args } => {
+            collect_fnlits(f, out);
+            for x in args {
+                collect_fnlits(x, out);
+            }
+        }
+        Kind::If { cond, then, els, .. } => {
+            collect_fnlits(cond, out);
+            for st in then {
+                collect_fnlits(st, out);
+            }
+            if let Some(eb) = els {
+                for st in eb {
+                    collect_fnlits(st, out);
+                }
+            }
+        }
+        Kind::Each { seq, body, .. } => {
+            collect_fnlits(seq, out);
+            for st in body {
+                collect_fnlits(st, out);
+            }
+        }
+        Kind::While { cond, body } => {
+            collect_fnlits(cond, out);
+            for st in body {
+                collect_fnlits(st, out);
+            }
+        }
+        Kind::Loop { body } => {
+            for st in body {
+                collect_fnlits(st, out);
+            }
+        }
+        Kind::ExprStmt { e: inner } => collect_fnlits(inner, out),
+        Kind::Cases { scrut, arms, other } => {
+            collect_fnlits(scrut, out);
+            for arm in arms {
+                collect_fnlits(&arm.pat, out);
+                for st in &arm.body {
+                    collect_fnlits(st, out);
+                }
+            }
+            if let Some(ob) = other {
+                for st in ob {
+                    collect_fnlits(st, out);
+                }
+            }
+        }
+        Kind::VarDecl { init, .. } | Kind::Assign { init, .. } => {
+            collect_fnlits(init, out)
+        }
+        _ => {}
+    }
+}
+
+/// Anota slots/capturas en todos los nodos de un cuerpo de funcion.
+fn bind_body(params: &[crate::parser::Param], body: &[Node]) -> Frame {
+    let mut b = Binder::new();
+    for pr in params {
+        b.alloc(&pr.name);
+    }
+    bind_block(body, &mut b);
+    b.finish(0)
+}
+
+fn bind_block(stmts: &[Node], b: &mut Binder) {
+    b.push();
+    for st in stmts {
+        bind_stmt(st, b);
+    }
+    b.pop();
+}
+
+fn bind_stmt(st: &Node, b: &mut Binder) {
+    match &st.kind {
+        Kind::VarDecl { name, init, .. } => {
+            bind_expr(init, b);
+            b.alloc(name);
+            st.slot.set(match b.lookup(name) {
+                Some(Binding::Slot(off)) => off,
+                _ => -1,
+            });
+        }
+        Kind::Assign { name, init } => {
+            bind_expr(init, b);
+            if b.lookup(name).is_none() {
+                b.alloc(name);
+            }
+            st.slot.set(match b.lookup(name) {
+                Some(Binding::Slot(off)) => off,
+                _ => -1,
+            });
+        }
+        Kind::ExprStmt { e } => bind_expr(e, b),
+        Kind::If { cond, then, els, .. } => {
+            bind_expr(cond, b);
+            bind_block(then, b);
+            if let Some(eb) = els {
+                bind_block(eb, b);
+            }
+        }
+        Kind::Each { var, seq, body } => {
+            bind_expr(seq, b);
+            let vb = b.alloc(var); // la variable del bucle siempre es fresca
+            if let Binding::Slot(off) = vb {
+                st.slot.set(off);
+            }
+            bind_block(body, b);
+        }
+        Kind::While { cond, body } => {
+            bind_expr(cond, b);
+            bind_block(body, b);
+        }
+        Kind::Loop { body } => bind_block(body, b),
+        Kind::Cases { scrut, arms, other } => {
+            bind_expr(scrut, b);
+            for arm in arms {
+                bind_expr(&arm.pat, b);
+                bind_block(&arm.body, b);
+            }
+            if let Some(ob) = other {
+                bind_block(ob, b);
+            }
+        }
+        Kind::Return { e } => bind_expr(e, b),
+        Kind::Stop | Kind::Skip => {}
+        _ => bind_expr(st, b),
+    }
+}
+
+fn bind_expr(e: &Node, b: &mut Binder) {
+    match &e.kind {
+        Kind::Var(name) => {
+            if let Some(binding) = b.lookup(name) {
+                match binding {
+                    Binding::Slot(off) => e.slot.set(off),
+                    Binding::Cap(i) => e.cap_idx.set(i as i32),
+                }
+            }
+        }
+        Kind::Bin { a, b: rhs, .. } => {
+            bind_expr(a, b);
+            bind_expr(rhs, b);
+        }
+        Kind::Un { a } | Kind::Neg { a } | Kind::In { a, .. } => {
+            bind_expr(a, b)
+        }
+        Kind::Index { a, idx } => {
+            bind_expr(a, b);
+            bind_expr(idx, b);
+        }
+        Kind::Field { a, .. } => bind_expr(a, b),
+        Kind::Ctor { args, .. } => {
+            for a in args {
+                bind_expr(&a.v, b);
+            }
+            b.n += 8 * args.len() as i32;
+            e.slot.set(-b.n);
+        }
+        Kind::List { elems } => {
+            for x in elems {
+                bind_expr(x, b);
+            }
+        }
+        Kind::Map { pairs } => {
+            for (k, v) in pairs {
+                bind_expr(k, b);
+                bind_expr(v, b);
+            }
+        }
+        Kind::Call { f, args } => {
+            bind_expr(f, b);
+            for a in args {
+                bind_expr(a, b);
+            }
+        }
+        Kind::Fnlit { params, body, .. } => {
+            // origen de cada captura desde el alcance exterior
+            let caps = e.captures.borrow().clone().unwrap_or_default();
+            let mut srcs: Vec<(i8, i32)> = Vec::new();
+            for c in &caps {
+                match b.lookup(c) {
+                    Some(Binding::Slot(off)) => srcs.push((0, off)),
+                    Some(Binding::Cap(i)) => srcs.push((1, i as i32)),
+                    None => srcs.push((0, 0)),
+                }
+            }
+            e.cap_src.replace(Some(srcs));
+            // cuerpo del literal: marco propio, capturas primero
+            let mut fb = Binder::new();
+            for (i, c) in caps.iter().enumerate() {
+                fb.scopes[0].insert(c.clone(), Binding::Cap(i));
+            }
+            for pr in params {
+                fb.alloc(&pr.name);
+            }
+            bind_block(body, &mut fb);
+            let fr = fb.finish(0);
+            FRAMES.with(|f| f.borrow_mut()
+                .insert(e as *const Node as usize, fr));
+        }
+        Kind::If { cond, then, els, .. } => {
+            bind_expr(cond, b);
+            bind_block(then, b);
+            if let Some(eb) = els {
+                bind_block(eb, b);
+            }
+        }
+        Kind::Each { var, seq, body } => {
+            bind_expr(seq, b);
+            b.alloc(var);
+            bind_block(body, b);
+        }
+        Kind::While { cond, body } => {
+            bind_expr(cond, b);
+            bind_block(body, b);
+        }
+        Kind::Loop { body } => bind_block(body, b),
+        Kind::Cases { scrut, arms, other } => {
+            bind_expr(scrut, b);
+            for arm in arms {
+                bind_expr(&arm.pat, b);
+                bind_block(&arm.body, b);
+            }
+            if let Some(ob) = other {
+                bind_block(ob, b);
+            }
+        }
+        Kind::Return { e } => bind_expr(e, b),
+        Kind::Stop | Kind::Skip | Kind::ExprStmt { .. }
+        | Kind::VarDecl { .. } | Kind::Assign { .. } => {}
+        _ => {}
+    }
+}
+
+thread_local! {
+    static FRAMES: std::cell::RefCell<HashMap<usize, Frame>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+// ------------------------------------------------------------------ emit
+
 impl Asm {
     /// emit deja el valor en la pila (guardas de la seccion 6 incluidas).
     fn emit(
         &mut self,
         e: &Node,
-        slots: &Slots,
+        frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
@@ -676,10 +1167,28 @@ impl Asm {
             },
             Kind::Var(name) => {
                 if ctx.in_pred {
-                    self.load_rbp(slots.pred, Reg::Rax);
-                } else {
+                    self.load_rbp(frame.pred, Reg::Rax);
+                } else if e.slot.get() != -1 {
+                    self.load_rbp(e.slot.get(), Reg::Rax);
+                } else if e.cap_idx.get() >= 0 {
+                    // valor copiado en el cierre: [clos + 8 + 8*idx]
+                    self.load_rbp(frame.clos, Reg::Rax);
+                    let off = 8 + 8 * e.cap_idx.get();
+                    self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                } else if self.atom_map.contains_key(name) {
                     let id = self.atom_id(name);
                     self.mov_rax_imm32(id);
+                } else {
+                    // funcion global como valor: cierre {codigo, 0 capturas}
+                    heap_alloc(self, 16);
+                    self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = obj
+                    self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
+                    self.abs.push((self.b.len(), format!("f_{name}")));
+                    self.b.extend(&[0u8; 8]);
+                    self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+                    self.b.extend(&[0x48, 0x31, 0xD2]); // xor edx, edx
+                    self.b.extend(&[0x48, 0x89, 0x51, 0x08]); // mov [rcx+8], rdx
+                    self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
                 }
             }
             Kind::Bin { op, a, b } => {
@@ -689,21 +1198,21 @@ impl Asm {
                         "or with a none fallback (maps) is not compiled yet",
                     ));
                 }
-                self.emit(a, slots, ctx, aliases)?;
-                self.emit(b, slots, ctx, aliases)?;
+                self.emit(a, frame, ctx, aliases)?;
+                self.emit(b, frame, ctx, aliases)?;
                 self.pop_rcx(); // b
                 self.pop_rax(); // a
                 self.binop(e, op, a, b, ctx, aliases)?;
             }
             Kind::Un { a } => {
-                self.emit(a, slots, ctx, aliases)?;
+                self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.test_rax();
                 self.setcc_al(4); // sete: not
                 self.movzx_rax_al();
             }
             Kind::Neg { a } => {
-                self.emit(a, slots, ctx, aliases)?;
+                self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
             }
@@ -711,9 +1220,9 @@ impl Asm {
                 Some(true) => self.mov_rax_imm32(1),
                 Some(false) => self.mov_rax_imm32(0),
                 None => {
-                    self.emit(a, slots, ctx, aliases)?;
+                    self.emit(a, frame, ctx, aliases)?;
                     self.pop_rax();
-                    self.emit_fits(Reg::Rax, ty, slots, ctx, aliases)?;
+                    self.emit_fits(Reg::Rax, ty, frame, ctx, aliases)?;
                 }
             },
             Kind::Index { a, idx } => {
@@ -726,8 +1235,8 @@ impl Asm {
                         ))
                     }
                 };
-                self.emit(a, slots, ctx, aliases)?;
-                self.emit(idx, slots, ctx, aliases)?;
+                self.emit(a, frame, ctx, aliases)?;
+                self.emit(idx, frame, ctx, aliases)?;
                 self.pop_rcx(); // indice
                 self.pop_rax(); // puntero [len][elems]
                 let fail = self.new_fail(
@@ -760,7 +1269,7 @@ impl Asm {
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
             }
             Kind::Field { a, name } => {
-                self.emit(a, slots, ctx, aliases)?;
+                self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
                 if name == "len" {
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
@@ -777,12 +1286,14 @@ impl Asm {
             }
             Kind::Ctor { args, .. } => {
                 let ptr = e as *const Node as usize;
-                let (base, nfields) = *slots
-                    .ctors
-                    .get(&ptr)
-                    .ok_or_else(|| internal("slot de ctor sin asignar"))?;
+                let _ = ptr;
+                let base = e.slot.get();
+                if base == -1 {
+                    return Err(internal("slot de ctor sin asignar"));
+                }
+                let nfields = args.len();
                 for (i, arg) in args.iter().enumerate() {
-                    self.emit(&arg.v, slots, ctx, aliases)?;
+                    self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
                     let off = base + 8 * i as i32;
                     self.store_rbp(off, Reg::Rax);
@@ -806,16 +1317,360 @@ impl Asm {
             Kind::Map { .. } => {
                 return Err(unsupported(e, "map literals are not compiled yet"));
             }
+            Kind::Call { f, args } => {
+                let is_print = matches!(&f.kind, Kind::Var(nm) if nm == "print");
+                if is_print && !ctx.user_print {
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.call("sp");
+                        }
+                        self.emit(arg, frame, ctx, aliases)?;
+                        self.pop_rax();
+                        self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                        let pr = q_printer_for(&arg.ty(), aliases);
+                        self.call(&pr);
+                    }
+                    self.call("nl");
+                    self.mov_rax_imm32(0); // print devuelve none
+                } else {
+                    // valores de los argumentos (izq. a der.)
+                    for arg in args.iter() {
+                        self.emit(arg, frame, ctx, aliases)?;
+                    }
+                    // punteros de change al final de la pila
+                    let mut nchg = 0;
+                    for arg in args.iter() {
+                        if arg.change_arg.get() {
+                            nchg += 1;
+                            if arg.slot.get() != -1 {
+                                self.b.extend(&[0x48, 0x8D, 0x45]); // lea rax,[rbp+d8]
+                                self.b.push(arg.slot.get() as u8);
+                            } else if arg.cap_idx.get() >= 0 {
+                                self.load_rbp(frame.clos, Reg::Rax);
+                                let off = (8 + 8 * arg.cap_idx.get()) as u8;
+                                self.b.extend(&[0x48, 0x8D, 0x40, off]); // lea rax,[rax+off]
+                            } else {
+                                return Err(internal("change sin slot"));
+                            }
+                            self.push_rax();
+                        }
+                    }
+                    // el cierre (o el codigo) en r10; el codigo en rax
+                    self.emit(f, frame, ctx, aliases)?;
+                    self.pop_rax(); // emit deja el valor en la pila
+                    self.b.extend(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                    self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                    // profundidad de llamadas
+                    self.b.extend(&[0x48, 0xB9]); // movabs rcx, DEPTH
+                    self.b.extend(&DEPTH_ADDR.to_le_bytes());
+                    self.b.extend(&[0x48, 0x8B, 0x11]); // mov rdx, [rcx]
+                    self.b.extend(&[0x48, 0x83, 0xC2, 0x01]); // add rdx, 1
+                    self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+                    self.b.extend(&[0x48, 0x81, 0xFA]); // cmp rdx, 1000
+                    self.b.extend(&1000i32.to_le_bytes());
+                    let of = self.new_fail(
+                        &format!("call stack overflow (line {})", e.line),
+                        ctx.upto,
+                    );
+                    self.jcc(13, &of); // jae
+                    self.b.extend(&[0xFF, 0xD0]); // call rax
+                    // profundidad --
+                    self.b.extend(&[0x48, 0xB9]);
+                    self.b.extend(&DEPTH_ADDR.to_le_bytes());
+                    self.b.extend(&[0x48, 0x83, 0x29, 0x01]); // sub qword [rcx],1
+                    // limpieza de la pila
+                    let n = (args.len() + nchg) as i32;
+                    if n > 0 {
+                        self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, imm32
+                        self.b.extend(&(8 * n).to_le_bytes());
+                    }
+                }
+            }
+            Kind::Fnlit { .. } => {
+                let caps = e.captures.borrow().clone().unwrap_or_default();
+                let n = caps.len() as i64;
+                heap_alloc(self, 8 + 8 * n);
+                self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = objeto
+                self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
+                self.abs.push((self.b.len(), format!("fn_{:x}", e as *const Node as usize)));
+                self.b.extend(&[0u8; 8]);
+                self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+                let srcs = e.cap_src.borrow().clone().unwrap_or_default();
+                for (i, (kind, v)) in srcs.iter().enumerate() {
+                    if *kind == 0 {
+                        self.load_rbp(*v, Reg::Rax);
+                    } else {
+                        self.load_rbp(frame.clos, Reg::Rax);
+                        let off = (8 + 8 * *v) as u8;
+                        self.b.extend(&[0x48, 0x8B, 0x40, off]); // mov rax,[rax+off]
+                    }
+                    let dst = 8 + 8 * i as i32;
+                    if (-128..=127).contains(&dst) {
+                        self.b.extend(&[0x48, 0x89, 0x41, dst as u8]); // mov [rcx+d8], rax
+                    } else {
+                        self.b.extend(&[0x48, 0x89, 0x81]);
+                        self.b.extend(&dst.to_le_bytes());
+                    }
+                }
+                self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+            }
+            Kind::If { cond, then, els, .. } => {
+                self.emit(cond, frame, ctx, aliases)?;
+                self.pop_rax();
+                self.test_rax();
+                let l_else = self.label();
+                let l_end = self.label();
+                self.jcc(4, &l_else); // je
+                for st in then.iter() {
+                    self.emit_stmt(st, frame, true, ctx, aliases)?;
+                }
+                self.jmp(&l_end);
+                self.mark(&l_else);
+                if let Some(eb) = els {
+                    for st in eb.iter() {
+                        self.emit_stmt(st, frame, true, ctx, aliases)?;
+                    }
+                } else {
+                    self.mov_rax_imm32(0);
+                    self.push_rax();
+                }
+                self.mark(&l_end);
+            }
+            Kind::VarDecl { .. } | Kind::Assign { .. } | Kind::ExprStmt { .. }
+            | Kind::Each { .. } | Kind::While { .. } | Kind::Loop { .. }
+            | Kind::Cases { .. } | Kind::Return { .. } | Kind::Skip => {
+                return Err(internal("sentencia en posicion de expresion"));
+            }
+            Kind::Stop => {
+                return Err(internal("'stop' fuera de bucle en emit"));
+            }
         }
         // guarda del contexto Check (seccion 6): valor en rax
         if let Some(g) = e.guard.borrow().clone() {
-            self.emit_fits(Reg::Rax, &g, slots, ctx, aliases)?;
+            self.emit_fits(Reg::Rax, &g, frame, ctx, aliases)?;
             self.test_rax();
             let fail = self.new_fail(&guard_msg(e, &g, aliases)?, ctx.upto);
             self.jcc(4, &fail); // je: no pertenece
             self.mov_rax_r9(); // valor original (emit_fits lo preserva)
         }
         self.push_rax();
+        Ok(())
+    }
+
+    /// Emite una sentencia. Con `want_value` deja el valor en la pila.
+    fn emit_stmt(
+        &mut self,
+        st: &Node,
+        frame: &Frame,
+        want_value: bool,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        match &st.kind {
+            Kind::VarDecl { init, .. } | Kind::Assign { init, .. } => {
+                self.emit(init, frame, ctx, aliases)?;
+                self.pop_rax();
+                let off = st.slot.get();
+                if off == -1 {
+                    return Err(internal("slot de declaracion sin asignar"));
+                }
+                self.store_rbp(off, Reg::Rax);
+                if want_value {
+                    self.push_rax();
+                }
+            }
+            Kind::ExprStmt { e } => {
+                self.emit(e, frame, ctx, aliases)?;
+                if !want_value {
+                    self.pop_rax();
+                }
+            }
+            Kind::If { cond, then, els, .. } => {
+                self.emit(cond, frame, ctx, aliases)?;
+                self.pop_rax();
+                self.test_rax();
+                let l_else = self.label();
+                let l_end = self.label();
+                self.jcc(4, &l_else); // je
+                self.emit_block(then, frame, want_value, ctx, aliases)?;
+                if want_value {
+                    self.jmp(&l_end);
+                    self.mark(&l_else);
+                    if let Some(eb) = els {
+                        self.emit_block(eb, frame, true, ctx, aliases)?;
+                    } else {
+                        self.mov_rax_imm32(0);
+                        self.push_rax();
+                    }
+                    self.mark(&l_end);
+                } else {
+                    self.jmp(&l_end);
+                    self.mark(&l_else);
+                    if let Some(eb) = els {
+                        self.emit_block(eb, frame, false, ctx, aliases)?;
+                    }
+                    self.mark(&l_end);
+                }
+            }
+            Kind::Each { var: _, seq, body } => {
+                let _ = st.slot.get();
+                let var_slot = st.slot.get();
+                if var_slot == -1 {
+                    return Err(internal("slot de variable de bucle sin asignar"));
+                }
+                self.emit(seq, frame, ctx, aliases)?;
+                self.pop_rax(); // rax = puntero [len][e0]...
+                // fin = ptr + 8 + 8*len
+                self.b.extend(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]
+                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax
+                self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8
+                self.store_rbp(frame.lp2, Reg::Rdx);
+                // cursor = primer elemento (ptr + 8)
+                self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8
+                self.store_rbp(frame.lp1, Reg::Rax);
+                let l_top = self.label();
+                let l_done = self.label();
+                self.mark(&l_top);
+                self.load_rbp(frame.lp1, Reg::Rax);
+                self.b.extend(&[0x48, 0x3B, 0x45]); // cmp rax, [rbp+d8] (lp2)
+                self.b.push(frame.lp2 as u8);
+                self.jcc(4, &l_done); // je
+                self.b.extend(&[0x48, 0x8B, 0x08]); // mov rcx, [rax] = elem
+                self.store_rbp(var_slot, Reg::Rcx);
+                self.b.extend(&[0x48, 0x83, 0x45]); // add qword [rbp+d8], 8
+                self.b.push(frame.lp1 as u8);
+                self.b.push(0x08);
+                let save = std::mem::take(&mut ctx.loops);
+                ctx.loops.push((l_done.clone(), l_top.clone()));
+                self.emit_block(body, frame, false, ctx, aliases)?;
+                ctx.loops = save;
+                self.jmp(&l_top);
+                self.mark(&l_done);
+            }
+            Kind::While { cond, body } => {
+                let l_top = self.label();
+                let l_done = self.label();
+                self.mark(&l_top);
+                self.emit(cond, frame, ctx, aliases)?;
+                self.pop_rax();
+                self.test_rax();
+                self.jcc(4, &l_done); // je
+                let save = std::mem::take(&mut ctx.loops);
+                ctx.loops.push((l_done.clone(), l_top.clone()));
+                self.emit_block(body, frame, false, ctx, aliases)?;
+                ctx.loops = save;
+                self.jmp(&l_top);
+                self.mark(&l_done);
+            }
+            Kind::Loop { body } => {
+                let l_top = self.label();
+                let l_done = self.label();
+                self.mark(&l_top);
+                let save = std::mem::take(&mut ctx.loops);
+                ctx.loops.push((l_done.clone(), l_top.clone()));
+                self.emit_block(body, frame, false, ctx, aliases)?;
+                ctx.loops = save;
+                self.jmp(&l_top);
+                self.mark(&l_done);
+            }
+            Kind::Cases { scrut, arms, other } => {
+                self.emit(scrut, frame, ctx, aliases)?;
+                self.pop_rax();
+                self.store_rbp(frame.lp1, Reg::Rax);
+                let l_end = self.label();
+                let mut arm_labels: Vec<(String, &crate::parser::CaseArm)> =
+                    Vec::new();
+                for arm in arms.iter() {
+                    arm_labels.push((self.label(), arm));
+                }
+                let l_other = self.label();
+                for (lbl, arm) in arm_labels.iter() {
+                    self.load_rbp(frame.lp1, Reg::Rax);
+                    match &arm.pat.kind {
+                        Kind::Lit(Lit::Int(v)) => {
+                            self.movabs_rcx_imm(*v);
+                        }
+                        Kind::Lit(Lit::Bool(b)) => {
+                            self.movabs_rcx_imm(*b as i64);
+                        }
+                        Kind::Var(nm) => {
+                            let id = self.atom_id(nm);
+                            self.b.extend(&[0xB9]); // mov ecx, imm32
+                            self.b.extend(&(id as i32).to_le_bytes());
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                &arm.pat,
+                                "case pattern must be an atom, integer, boolean, or text literal",
+                            ))
+                        }
+                    }
+                    self.cmp_rax_rcx();
+                    self.jcc(4, lbl); // je
+                }
+                if let Some(ob) = other {
+                    self.emit_block(ob, frame, want_value, ctx, aliases)?;
+                    if want_value {
+                        self.jmp(&l_end);
+                    }
+                } else {
+                    // inalcanzable: el chequeo garantiza cobertura
+                    self.mov_rax_imm32(0);
+                    if want_value {
+                        self.push_rax();
+                        self.jmp(&l_end);
+                    }
+                }
+                for (lbl, arm) in arm_labels.iter() {
+                    self.mark(lbl);
+                    self.emit_block(&arm.body, frame, want_value, ctx, aliases)?;
+                    if want_value {
+                        self.jmp(&l_end);
+                    }
+                }
+                self.mark(&l_end);
+            }
+            Kind::Return { e } => {
+                self.emit(e, frame, ctx, aliases)?;
+                self.pop_rax();
+                let ep = ctx
+                    .epilogue
+                    .clone()
+                    .ok_or_else(|| internal("'return' fuera de funcion"))?;
+                self.jmp(&ep);
+            }
+            Kind::Stop | Kind::Skip => {
+                let want_break = matches!(st.kind, Kind::Stop);
+                let lbl = ctx
+                    .loops
+                    .last()
+                    .map(|(b, c)| if want_break { b.clone() } else { c.clone() })
+                    .ok_or_else(|| internal("bucle activa sin etiquetas"))?;
+                self.jmp(&lbl);
+            }
+            _ => return Err(internal("sentencia desconocida en emit_stmt")),
+        }
+        Ok(())
+    }
+
+    fn emit_block(
+        &mut self,
+        stmts: &[Node],
+        frame: &Frame,
+        want_value: bool,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let n = stmts.len();
+        for (i, st) in stmts.iter().enumerate() {
+            let last = i + 1 == n;
+            self.emit_stmt(st, frame, want_value && last, ctx, aliases)?;
+        }
+        if want_value && n == 0 {
+            self.mov_rax_imm32(0);
+            self.push_rax();
+        }
         Ok(())
     }
 
@@ -1015,7 +1870,7 @@ impl Asm {
         &mut self,
         src: Reg,
         t: &Ty,
-        slots: &Slots,
+        frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
@@ -1051,12 +1906,12 @@ impl Asm {
             }
             Ty::Union(x, y) => {
                 let try_b = self.label();
-                self.emit_fits(Reg::R9, x, slots, ctx, aliases)?;
+                self.emit_fits(Reg::R9, x, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &try_b); // je: probar la otra rama
                 self.jmp(&end_l);
                 self.mark(&try_b);
-                self.emit_fits(Reg::R9, y, slots, ctx, aliases)?;
+                self.emit_fits(Reg::R9, y, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.jmp(&end_l);
@@ -1065,10 +1920,10 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Inter(x, y) => {
-                self.emit_fits(Reg::R9, x, slots, ctx, aliases)?;
+                self.emit_fits(Reg::R9, x, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
-                self.emit_fits(Reg::R9, y, slots, ctx, aliases)?;
+                self.emit_fits(Reg::R9, y, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.mov_rax_imm32(1);
@@ -1078,13 +1933,13 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Where { base, pred, .. } => {
-                self.emit_fits(Reg::R9, base, slots, ctx, aliases)?;
+                self.emit_fits(Reg::R9, base, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
-                self.store_rbp(slots.pred, Reg::R9);
+                self.store_rbp(frame.pred, Reg::R9);
                 let saved = ctx.in_pred;
                 ctx.in_pred = true;
-                let r = self.emit(pred, slots, ctx, aliases);
+                let r = self.emit(pred, frame, ctx, aliases);
                 ctx.in_pred = saved;
                 r?;
                 self.pop_rax();
@@ -1238,7 +2093,7 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
 
 // ------------------------------------------------------------- ayudantes
 
-fn emit_helpers(a: &mut Asm, slots: &Slots) {
+fn emit_helpers(a: &mut Asm, frame: &Frame) {
     // p_int: rdi = entero; escribe decimal + "\n"
     a.mark("p_int");
     a.mov_rax_rdi();
@@ -1249,7 +2104,7 @@ fn emit_helpers(a: &mut Asm, slots: &Slots) {
     a.mov_r8_imm(0);
     a.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
     a.mark(&pos);
-    a.lea_rbp(slots.buf_end, Reg::Rsi);
+    a.lea_rbp(frame.buf_end, Reg::Rsi);
     a.movabs_rcx_imm(10);
     let loop_l = a.label();
     a.mark(&loop_l);
@@ -1266,7 +2121,7 @@ fn emit_helpers(a: &mut Asm, slots: &Slots) {
     a.b.extend(&[0x48, 0xFF, 0xCE]); // dec rsi
     a.b.extend(&[0xC6, 0x06, 0x2D]); // mov byte [rsi], '-'
     a.mark(&no_sign);
-    a.lea_rbp(slots.buf_end, Reg::Rdx);
+    a.lea_rbp(frame.buf_end, Reg::Rdx);
     a.b.extend(&[0x48, 0x29, 0xF2]); // sub rdx, rsi
     a.mov_eax(1);
     a.mov_edi(1);
@@ -1331,6 +2186,92 @@ fn emit_helpers(a: &mut Asm, slots: &Slots) {
     a.syscall();
     a.jmp("nl");
 
+    // q_int: igual que p_int pero sin salto de linea
+    a.mark("q_int");
+    a.mov_rax_rdi();
+    a.mov_r8_imm(1);
+    a.test_rax();
+    let pos2 = a.label();
+    a.jcc(9, &pos2);
+    a.mov_r8_imm(0);
+    a.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+    a.mark(&pos2);
+    a.lea_rbp(frame.buf_end, Reg::Rsi);
+    a.movabs_rcx_imm(10);
+    let loop2 = a.label();
+    a.mark(&loop2);
+    a.b.extend(&[0x48, 0x31, 0xD2]); // xor rdx, rdx
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x30]); // add rdx, '0'
+    a.b.extend(&[0x48, 0xFF, 0xCE]); // dec rsi
+    a.b.extend(&[0x88, 0x16]); // mov [rsi], dl
+    a.test_rax();
+    a.jcc(5, &loop2);
+    let no_sign2 = a.label();
+    a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+    a.jcc(5, &no_sign2);
+    a.b.extend(&[0x48, 0xFF, 0xCE]);
+    a.b.extend(&[0xC6, 0x06, 0x2D]); // mov byte [rsi], '-'
+    a.mark(&no_sign2);
+    a.lea_rbp(frame.buf_end, Reg::Rdx);
+    a.b.extend(&[0x48, 0x29, 0xF2]); // sub rdx, rsi
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.b.push(0xC3); // ret
+
+    // q_bool
+    a.mark("q_bool");
+    a.b.extend(&[0x48, 0x85, 0xFF]); // test rdi, rdi
+    let tru2 = a.label();
+    a.jcc(5, &tru2);
+    a.mov_rsi_label(".Sfalse");
+    a.mov_edx(5);
+    let w2 = a.label();
+    a.jmp(&w2);
+    a.mark(&tru2);
+    a.mov_rsi_label(".Strue");
+    a.mov_edx(4);
+    a.mark(&w2);
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.b.push(0xC3); // ret
+
+    // q_text: sin comillas ni salto
+    a.mark("q_text");
+    a.b.extend(&[0x48, 0x8B, 0x17]); // mov rdx, [rdi]
+    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.b.push(0xC3); // ret
+
+    // q_atom
+    a.mark("q_atom");
+    a.movabs_rax_label(".ATOMS");
+    a.b.extend(&[0x48, 0xC1, 0xE7, 0x03]); // shl rdi, 3
+    a.b.extend(&[0x48, 0x01, 0xF8]); // add rax, rdi
+    a.b.extend(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+    a.b.extend(&[0x48, 0x8B, 0x16]); // mov rdx, [rsi]
+    a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.b.push(0xC3); // ret
+
+    // sp: " " en stdout
+    a.mark("sp");
+    a.b.push(0x6A);
+    a.b.push(0x20);
+    a.b.extend(&[0x48, 0x89, 0xE6]);
+    a.mov_edx(1);
+    a.mov_edi(1);
+    a.mov_eax(1);
+    a.syscall();
+    a.pop_rax();
+    a.b.push(0xC3); // ret
+
     // nl: "\n" en stdout
     a.mark("nl");
     a.b.push(0x6A);
@@ -1359,7 +2300,7 @@ fn elf(code: &[u8]) -> Vec<u8> {
     b.extend(&0u32.to_le_bytes());
     b.extend(&64u16.to_le_bytes());
     b.extend(&56u16.to_le_bytes());
-    b.extend(&2u16.to_le_bytes());
+    b.extend(&3u16.to_le_bytes()); // e_phnum: RX + RW + STACK
     b.extend(&0u16.to_le_bytes());
     b.extend(&0u16.to_le_bytes());
     b.extend(&0u16.to_le_bytes());
@@ -1372,6 +2313,15 @@ fn elf(code: &[u8]) -> Vec<u8> {
     b.extend(&(code.len() as u64).to_le_bytes());
     b.extend(&(code.len() as u64).to_le_bytes());
     b.extend(&(PAGE as u64).to_le_bytes());
+    // PT_LOAD RW: segmento propio (profundidad + heap)
+    b.extend(&1u32.to_le_bytes());
+    b.extend(&6u32.to_le_bytes()); // RW
+    b.extend(&(PAGE as u64).to_le_bytes()); // offset
+    b.extend(&RW_BASE.to_le_bytes()); // vaddr
+    b.extend(&RW_BASE.to_le_bytes()); // paddr
+    b.extend(&0u64.to_le_bytes()); // filesz
+    b.extend(&HEAP_SIZE.to_le_bytes()); // memsz
+    b.extend(&(PAGE as u64).to_le_bytes()); // align
     // PT_GNU_STACK RW
     b.extend(&0x6474e551u32.to_le_bytes());
     b.extend(&6u32.to_le_bytes());

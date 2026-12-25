@@ -65,6 +65,211 @@ struct Checker<'a> {
 
 type Env = HashMap<String, Ty>;
 
+/// Permisos de una variable (RFC 0003, seccion 4).
+#[derive(Clone, Default)]
+pub struct Mut {
+    pub change: bool,
+    pub loop_: bool,
+    pub param: bool,
+}
+
+/// Firma de una funcion para llamadas y valores funcion.
+#[derive(Clone)]
+pub struct FnInfo {
+    pub params: Vec<crate::parser::Param>,
+    pub ret: Ty,
+    pub builtin_print: bool,
+}
+
+/// Alcance del chequeo de funciones (secciones 2-5): tipos + permisos +
+/// bloques + profundidad de bucles + retorno + referencias para capturas.
+#[derive(Default)]
+pub struct Scope {
+    pub types: Env,
+    pub muts: HashMap<String, Mut>,
+    pub blocks: Vec<HashSet<String>>,
+    pub locals: HashSet<String>,
+    pub loop_depth: usize,
+    pub ret: Option<Ty>,
+    pub in_fn: bool,
+    pub refs: HashSet<String>,
+    pub funcs: HashMap<String, FnInfo>,
+    /// firmas de variables locales que valen funciones (literales)
+    pub local_sigs: HashMap<String, Vec<crate::parser::Param>>,
+}
+
+impl Scope {
+    pub fn empty() -> Scope {
+        Scope::default()
+    }
+    fn push_block(&mut self) {
+        self.blocks.push(HashSet::new());
+    }
+    fn pop_block(&mut self) {
+        self.blocks.pop();
+    }
+    fn in_current_block(&self, name: &str) -> bool {
+        self.blocks.last().map(|b| b.contains(name)).unwrap_or(false)
+    }
+    fn declare(&mut self, name: &str, t: Ty, m: Mut) {
+        self.types.insert(name.to_string(), t);
+        self.muts.insert(name.to_string(), m);
+        if let Some(b) = self.blocks.last_mut() {
+            b.insert(name.to_string());
+        }
+        self.locals.insert(name.to_string());
+    }
+}
+
+/// RFC 0003 seccion 3: los tipos cuyo conjunto son enteros se ensanchan
+/// a Int (recursivo dentro de estructuras); el resto tal cual.
+fn widen(t: &Ty, aliases: &Aliases) -> Ty {
+    if is_intish(t, aliases) {
+        return Ty::Base("Int".into());
+    }
+    let r = resolve(t, aliases);
+    match &r {
+        Ty::List(e) => Ty::List(Box::new(widen(e, aliases))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(widen(k, aliases)),
+            Box::new(widen(v, aliases)),
+        ),
+        Ty::Struct(fields) => Ty::Struct(
+            fields
+                .iter()
+                .map(|(f, ft)| (f.clone(), widen(ft, aliases)))
+                .collect(),
+        ),
+        Ty::Union(a, b) => {
+            Ty::union(widen(a, aliases), widen(b, aliases))
+        }
+        _ => t.clone(),
+    }
+}
+
+/// Clave de un patron de 'cases' (espacio unico con finite_members).
+fn pattern_key(pat: &Node) -> String {
+    match &pat.kind {
+        Kind::Var(n) => n.clone(),
+        Kind::Lit(l) => match l {
+            Lit::Int(v) => v.to_string(),
+            Lit::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Lit::Text(t) => t.clone(),
+            Lit::None_ => "none".to_string(),
+            _ => "?".to_string(),
+        },
+        Kind::Neg { a } => match &a.kind {
+            Kind::Lit(Lit::Int(v)) => format!("-{v}"),
+            _ => "?".to_string(),
+        },
+        _ => "?".to_string(),
+    }
+}
+
+fn pattern_render(pat: &Node) -> String {
+    match &pat.kind {
+        Kind::Var(n) => n.clone(),
+        Kind::Lit(l) => match l {
+            Lit::Int(v) => v.to_string(),
+            Lit::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Lit::Text(t) => format!("\"{t}\""),
+            Lit::None_ => "none".to_string(),
+            _ => "?".to_string(),
+        },
+        Kind::Neg { a } => match &a.kind {
+            Kind::Lit(Lit::Int(v)) => format!("-{v}"),
+            _ => "?".to_string(),
+        },
+        _ => "?".to_string(),
+    }
+}
+
+fn is_pattern_ok(pat: &Node) -> bool {
+    match &pat.kind {
+        Kind::Var(_) => true,
+        Kind::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Text(_)) => true,
+        Kind::Neg { a } => matches!(&a.kind, Kind::Lit(Lit::Int(_))),
+        _ => false,
+    }
+}
+
+/// ¿El bloque termina siempre con 'return' o un 'loop' infinito?
+fn returns_always(stmts: &[Node]) -> bool {
+    let last = match stmts.last() {
+        Some(s) => s,
+        None => return false,
+    };
+    match &last.kind {
+        Kind::Return { .. } => true,
+        Kind::If { els: Some(e), then, .. } => {
+            returns_always(then) && returns_always(e)
+        }
+        Kind::Loop { body } => returns_always(body),
+        Kind::Cases { arms, other: Some(o), .. } => {
+            returns_always(o) && arms.iter().all(|a| returns_always(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn block_value_node(stmts: &[Node]) -> Option<&Node> {
+    stmts.last()
+}
+
+fn kind_name(k: &Kind) -> &'static str {
+    match k {
+        Kind::VarDecl { .. } => "vardecl",
+        Kind::Assign { .. } => "assign",
+        Kind::ExprStmt { .. } => "exprstmt",
+        Kind::If { .. } => "if",
+        Kind::Each { .. } => "each",
+        Kind::While { .. } => "while",
+        Kind::Loop { .. } => "loop",
+        Kind::Cases { .. } => "cases",
+        Kind::Return { .. } => "return",
+        Kind::Stop => "stop",
+        Kind::Skip => "skip",
+        _ => "expr",
+    }
+}
+
+/// Valor de tipo finito (variantes, Bool, atomos); None si es infinito.
+fn finite_members(t: &Ty, aliases: &Aliases, seen: &mut HashSet<String>)
+    -> Option<HashSet<String>>
+{
+    let key = format!("{:?}", t);
+    if !seen.insert(key) {
+        return None;
+    }
+    let r = resolve(t, aliases);
+    match &r {
+        Ty::Name(n, _, _) => {
+            let mut s = HashSet::new();
+            s.insert(n.clone());
+            Some(s)
+        }
+        Ty::Union(a, b) => {
+            let sa = finite_members(a, aliases, seen)?;
+            let sb = finite_members(b, aliases, seen)?;
+            Some(sa.union(&sb).cloned().collect())
+        }
+        Ty::Base(b) if b == "Bool" => {
+            let mut s = HashSet::new();
+            s.insert("true".to_string());
+            s.insert("false".to_string());
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+fn func_type_of(info: &FnInfo) -> Ty {
+    Ty::Func(
+        info.params.iter().map(|p| p.ty.clone()).collect(),
+        Box::new(info.ret.clone()),
+    )
+}
+
 impl<'a> Checker<'a> {
     fn check_type(
         &self,
@@ -92,9 +297,10 @@ impl<'a> Checker<'a> {
             }
             Ty::Where { var, base, pred } => {
                 self.check_type(base, statics)?;
-                let mut env = Env::new();
-                env.insert(var.clone(), (**base).clone());
-                let pt = self.check_expr(pred, &env, statics)?;
+                let mut env = Scope::empty();
+                env.push_block();
+                env.types.insert(var.clone(), (**base).clone());
+                let pt = self.check_expr(pred, &mut env, statics)?;
                 if !matches!(&pt, Ty::Base(b) if b == "Bool") {
                     return Err(StaticError::new(
                         "where predicate must be Bool".to_string(),
@@ -146,7 +352,7 @@ impl<'a> Checker<'a> {
     fn check_expr(
         &self,
         e: &Node,
-        env: &Env,
+        env: &mut Scope,
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
         if let Some(t) = e.ty.borrow().clone() {
@@ -160,7 +366,7 @@ impl<'a> Checker<'a> {
     fn _check_expr(
         &self,
         e: &Node,
-        env: &Env,
+        env: &mut Scope,
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
         match &e.kind {
@@ -173,7 +379,8 @@ impl<'a> Checker<'a> {
                 Lit::None_ => Ty::None_,
             }),
             Kind::Var(name) => {
-                if let Some(t) = env.get(name) {
+                if let Some(t) = env.types.get(name) {
+                    env.refs.insert(name.clone());
                     return Ok(t.clone());
                 }
                 if self.aliases.contains_key(name) {
@@ -186,6 +393,9 @@ impl<'a> Checker<'a> {
                     err.note =
                         Some("types cannot be used as values".to_string());
                     return Err(err);
+                }
+                if let Some(info) = env.funcs.get(name) {
+                    return Ok(func_type_of(info));
                 }
                 if self.atoms.contains(name) {
                     return Ok(Ty::Name(name.clone(), e.line, e.col));
@@ -240,6 +450,26 @@ impl<'a> Checker<'a> {
                     &Ty::Base("Int".into()),
                     self.aliases,
                     Some("unary '-' needs a number".to_string()),
+                ))
+            }
+            Kind::Call { f, args } => {
+                self.check_call(e, f, args, env, statics)
+            }
+            Kind::Fnlit { params, ret, body } => self.check_fnlit(
+                e, params, ret.as_ref(), body, env, statics),
+            Kind::If { .. } => self.check_if_node(e, env, statics),
+            Kind::VarDecl { .. } | Kind::Assign { .. }
+            | Kind::ExprStmt { .. } | Kind::Each { .. }
+            | Kind::While { .. } | Kind::Loop { .. }
+            | Kind::Cases { .. } | Kind::Return { .. }
+            | Kind::Stop | Kind::Skip => {
+                // una sentencia en posicion de expresion no existe
+                Err(StaticError::new(
+                    format!("cannot evaluate '{}' as an expression",
+                            kind_name(&e.kind)),
+                    e.line,
+                    e.col,
+                    1,
                 ))
             }
             Kind::Bin { .. } => self.check_bin(e, env, statics),
@@ -504,10 +734,814 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // =========================================== funciones (RFC 0003)
+
+    fn check_cond(
+        &self,
+        node: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+        note: &str,
+    ) -> Result<(), StaticError> {
+        let tc = self.check_expr(node, env, statics)?;
+        let boolt = Ty::Base("Bool".into());
+        match subset3(&tc, &boolt, self.aliases) {
+            Trit::No => Err(type_mismatch(
+                node, &tc, &boolt, self.aliases,
+                Some(note.to_string()))),
+            Trit::Unknown => {
+                node.guard.replace(Some(boolt));
+                Ok(())
+            }
+            Trit::Yes => Ok(()),
+        }
+    }
+
+    fn check_if_node(
+        &self,
+        e: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        if let Kind::If { cond, then, els, .. } = &e.kind {
+            self.check_cond(cond, env, statics,
+                            "'if' needs a Bool condition")?;
+            let then_ty = self.check_block(then, env, statics)?;
+            match els {
+                None => Ok(Ty::None_),
+                Some(b) => {
+                    let else_ty = self.check_block(b, env, statics)?;
+                    Ok(Ty::union(then_ty, else_ty))
+                }
+            }
+        } else {
+            Err(StaticError::new("internal: not an if".to_string(),
+                                 e.line, e.col, 1))
+        }
+    }
+
+    fn check_call(
+        &self,
+        e: &Node,
+        f: &Node,
+        args: &[Node],
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        let tf = self.check_expr(f, env, statics)?;
+        // print builtin: variadic, cada argumento debe ser imprimible
+        if let Kind::Var(n) = &f.kind {
+            let is_builtin = env.funcs.get(n)
+                .map(|i| i.builtin_print).unwrap_or(false)
+                && !env.types.contains_key(n);
+            if is_builtin {
+                for a in args {
+                    let ta = self.check_expr(a, env, statics)?;
+                    if matches!(resolve(&ta, self.aliases), Ty::Func(..)) {
+                        return Err(StaticError::new(
+                            "cannot print a function".to_string(),
+                            a.line, a.col, 1,
+                        ));
+                    }
+                }
+                return Ok(Ty::None_);
+            }
+        }
+        let rf = resolve(&tf, self.aliases);
+        let (argtys, ret) = match &rf {
+            Ty::Func(at, rt) => (at.clone(), (**rt).clone()),
+            _ => {
+                let mut err = StaticError::new(
+                    format!("cannot call a value of type {}",
+                            render_ty(&tf, self.aliases, false)),
+                    e.line, e.col, 1,
+                );
+                err.help = Some("only functions can be called".to_string());
+                return Err(err);
+            }
+        };
+        let fname = match &f.kind {
+            Kind::Var(n) => n.clone(),
+            _ => "function".to_string(),
+        };
+        if args.len() != argtys.len() {
+            let mut err = StaticError::new(
+                format!("wrong number of arguments for '{fname}': expected {}, found {}", argtys.len(), args.len()),
+                e.line, e.col, 1,
+            );
+            err.note = Some("wrong call signature".to_string());
+            err.help = Some("check the number of arguments".to_string());
+            return Err(err);
+        }
+        // firmas para el emparejamiento de 'change'
+        let sig: Option<Vec<crate::parser::Param>> =
+            if let Kind::Var(n) = &f.kind {
+                env.local_sigs.get(n).cloned()
+                    .or_else(|| env.funcs.get(n)
+                        .map(|i| i.params.clone()))
+            } else if let Kind::Fnlit { params, .. } = &f.kind {
+                Some(params.clone())
+            } else {
+                None
+            };
+        let mut seen_change: HashSet<String> = HashSet::new();
+        for (i, (a, want)) in args.iter().zip(argtys.iter()).enumerate() {
+            let ta = self.check_expr(a, env, statics)?;
+            if a.change_arg.get() {
+                let nm = match &a.kind {
+                    Kind::Var(n) => n.clone(),
+                    _ => {
+                        return Err(StaticError::new(
+                            "'change' argument must be a variable".to_string(),
+                            a.line, a.col, 1,
+                        ));
+                    }
+                };
+                if !seen_change.insert(nm.clone()) {
+                    let mut err = StaticError::new(
+                        format!("variable '{nm}' passed with 'change' twice"),
+                        a.line, a.col, nm.len(),
+                    );
+                    err.help = Some("pass it once".to_string());
+                    return Err(err);
+                }
+                let mi = env.muts.get(&nm);
+                let ok = match mi {
+                    Some(m) => !(m.param && !m.change) && !m.loop_,
+                    None => false,
+                };
+                if !ok {
+                    let help = if mi.map(|m| m.loop_).unwrap_or(false) {
+                        "use a variable declared before the loop".to_string()
+                    } else {
+                        format!("declare it as 'change {nm}: T' to allow assignment")
+                    };
+                    let mut err = StaticError::new(
+                        format!("variable '{nm}' cannot be passed with 'change'"),
+                        a.line, a.col, nm.len(),
+                    );
+                    err.help = Some(help);
+                    return Err(err);
+                }
+                // el permiso se concede en la firma Y en la llamada
+                if let Some(sp) = &sig {
+                    if i < sp.len() && !sp[i].change {
+                        let mut err = StaticError::new(
+                            format!("cannot pass 'change' to parameter '{}': it is not declared with 'change'",
+                                    sp[i].name),
+                            a.line, a.col, 1,
+                        );
+                        err.help = Some(format!(
+                            "declare it as 'change {}: {}'",
+                            sp[i].name, render_ty(want, self.aliases, false)));
+                        return Err(err);
+                    }
+                }
+            }
+            match subset3(&ta, want, self.aliases) {
+                Trit::No => {
+                    return Err(type_mismatch(
+                        a, &ta, want, self.aliases,
+                        Some(format!(
+                            "argument {} does not fit the parameter type",
+                            i + 1)),
+                    ));
+                }
+                Trit::Unknown => {
+                    a.guard.replace(Some(want.clone()));
+                }
+                Trit::Yes => {}
+            }
+        }
+        Ok(ret)
+    }
+
+    fn check_fnlit(
+        &self,
+        e: &Node,
+        params: &[crate::parser::Param],
+        ret: Option<&Ty>,
+        body: &[Node],
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        let outer_t = std::mem::take(&mut env.types);
+        let outer_m = std::mem::take(&mut env.muts);
+        let outer_sigs = std::mem::take(&mut env.local_sigs);
+        let outer_blocks = std::mem::take(&mut env.blocks);
+        let outer_locals = std::mem::take(&mut env.locals);
+        let outer_refs = std::mem::take(&mut env.refs);
+        let outer_loop = env.loop_depth;
+        let outer_ret = env.ret.take();
+        let outer_infn = env.in_fn;
+        env.types = outer_t.clone();
+        env.muts = outer_m.clone();
+        env.local_sigs = outer_sigs.clone();
+        env.blocks = Vec::new();
+        env.push_block();
+        env.locals = HashSet::new();
+        env.refs = HashSet::new();
+        env.loop_depth = 0;
+        env.in_fn = true;
+        env.ret = Some(ret.cloned().unwrap_or(Ty::None_));
+        let mut result = Ok(Ty::None_);
+        let mut seen: HashSet<String> = HashSet::new();
+        for pr in params {
+            if let Err(err) = self.check_type(&pr.ty, statics) {
+                result = Err(err);
+                break;
+            }
+            if !seen.insert(pr.name.clone()) {
+                result = Err(StaticError::new(
+                    format!("duplicate parameter '{}'", pr.name),
+                    pr.line, pr.col, pr.len,
+                ));
+                break;
+            }
+            env.types.insert(pr.name.clone(), pr.ty.clone());
+            env.muts.insert(pr.name.clone(), Mut {
+                change: pr.change, loop_: false, param: true,
+            });
+            env.blocks.last_mut().unwrap().insert(pr.name.clone());
+            env.locals.insert(pr.name.clone());
+        }
+        if result.is_ok() {
+            result = (|| {
+                let ret_ty = self.check_block(body, env, statics)?;
+                if !returns_always(body) {
+                    let want = env.ret.clone().unwrap_or(Ty::None_);
+                    match subset3(&ret_ty, &want, self.aliases) {
+                        Trit::No => {
+                            let node = block_value_node(body)
+                                .unwrap_or(e);
+                            return Err(type_mismatch(
+                                node, &ret_ty, &want, self.aliases,
+                                Some("the function must end with a value of its return type".to_string()),
+                            ));
+                        }
+                        Trit::Unknown => {
+                            if let Some(node) = block_value_node(body) {
+                                node.guard.replace(Some(want));
+                            }
+                        }
+                        Trit::Yes => {}
+                    }
+                }
+                Ok(Ty::None_)
+            })();
+        }
+        // capturas: variables libres del entorno exterior (por copia)
+        let body_refs = std::mem::take(&mut env.refs);
+        if result.is_ok() {
+            let mut caps: Vec<String> = body_refs.iter()
+                .filter(|n| outer_t.contains_key(*n)
+                    && !env.locals.contains(*n))
+                .cloned().collect();
+            caps.sort();
+            e.captures.replace(Some(caps));
+        }
+        let body_refs = std::mem::take(&mut env.refs);
+        env.types = outer_t;
+        env.muts = outer_m;
+        env.local_sigs = outer_sigs;
+        env.blocks = outer_blocks;
+        env.locals = outer_locals;
+        env.refs = outer_refs.union(&body_refs).cloned().collect();
+        env.loop_depth = outer_loop;
+        env.ret = outer_ret;
+        env.in_fn = outer_infn;
+        result.map(|_| {
+            let mut info = FnInfo {
+                params: params.to_vec(),
+                ret: ret.cloned().unwrap_or(Ty::None_),
+                builtin_print: false,
+            };
+            info.params = params.to_vec();
+            func_type_of(&info)
+        })
+    }
+
+    /// Firmas de todas las funciones antes de chequear cuerpos (permite
+    /// la recursion mutua) y forma de 'main' (RFC 0003, seccion 2).
+    fn pass_signatures(
+        &self,
+        items: &[Item],
+        statics: &mut Vec<StaticError>,
+    ) -> Result<HashMap<String, FnInfo>, StaticError> {
+        let mut funcs: HashMap<String, FnInfo> = HashMap::new();
+        for it in items {
+            if let Item::Fundef { name, params, ret, line, col, len, .. } = it
+            {
+                if funcs.contains_key(name) {
+                    let mut err = StaticError::new(
+                        format!("function '{name}' is already defined"),
+                        *line, *col, *len,
+                    );
+                    err.help = Some("remove one of the definitions"
+                                    .to_string());
+                    return Err(err);
+                }
+                if self.aliases.contains_key(name) {
+                    let mut err = StaticError::new(
+                        format!("'{name}' is a type, not a function"),
+                        *line, *col, *len,
+                    );
+                    err.note = Some(
+                        "types and functions share one namespace"
+                            .to_string());
+                    return Err(err);
+                }
+                for pr in params {
+                    self.check_type(&pr.ty, statics)?;
+                }
+                if let Some(r) = ret {
+                    self.check_type(r, statics)?;
+                }
+                funcs.insert(name.clone(), FnInfo {
+                    params: params.clone(),
+                    ret: ret.clone().unwrap_or(Ty::None_),
+                    builtin_print: false,
+                });
+            }
+        }
+        if !funcs.contains_key("print") {
+            funcs.insert("print".to_string(), FnInfo {
+                params: vec![],
+                ret: Ty::None_,
+                builtin_print: true,
+            });
+        }
+        // forma de main
+        for it in items {
+            if let Item::Fundef { name, params, ret, line, col, .. } = it {
+                if name == "main" {
+                    if !params.is_empty() {
+                        let mut err = StaticError::new(
+                            "main must take no arguments".to_string(),
+                            *line, *col, 4,
+                        );
+                        err.help = Some("remove the parameters".to_string());
+                        return Err(err);
+                    }
+                    if let Some(r) = ret {
+                        if !matches!(resolve(r, self.aliases),
+                                     Ty::Base(b) if b == "none")
+                            && !matches!(r, Ty::None_)
+                        {
+                            let mut err = StaticError::new(
+                                "main must return none".to_string(),
+                                *line, *col, 4,
+                            );
+                            err.help = Some(
+                                "remove the return type or use none"
+                                    .to_string());
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(funcs)
+    }
+
+    fn check_fundef(
+        &self,
+        name: &str,
+        params: &[crate::parser::Param],
+        ret: Option<&Ty>,
+        body: &[Node],
+        funcs: &HashMap<String, FnInfo>,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<(), StaticError> {
+        let _ = name;
+        let mut env = Scope::empty();
+        env.funcs = funcs.clone();
+        env.push_block();
+        env.in_fn = true;
+        env.ret = Some(ret.cloned().unwrap_or(Ty::None_));
+        let mut seen: HashSet<String> = HashSet::new();
+        for pr in params {
+            self.check_type(&pr.ty, statics)?;
+            if !seen.insert(pr.name.clone()) {
+                let mut err = StaticError::new(
+                    format!("duplicate parameter '{}'", pr.name),
+                    pr.line, pr.col, pr.len,
+                );
+                err.help = Some(
+                    "give each parameter a distinct name".to_string());
+                return Err(err);
+            }
+            env.types.insert(pr.name.clone(), pr.ty.clone());
+            env.muts.insert(pr.name.clone(), Mut {
+                change: pr.change, loop_: false, param: true,
+            });
+            env.blocks.last_mut().unwrap().insert(pr.name.clone());
+            env.locals.insert(pr.name.clone());
+        }
+        let ret_ty = self.check_block(body, &mut env, statics)?;
+        if !returns_always(body) {
+            let want = env.ret.clone().unwrap_or(Ty::None_);
+            match subset3(&ret_ty, &want, self.aliases) {
+                Trit::No => {
+                    let fallback;
+                    let node = match block_value_node(body) {
+                        Some(n) => n,
+                        None => {
+                            fallback = Node::new(Kind::Lit(Lit::None_), 1, 1);
+                            &fallback
+                        }
+                    };
+                    return Err(type_mismatch(
+                        node, &ret_ty, &want, self.aliases,
+                        Some("the function must end with a value of its                              return type".to_string()),
+                    ));
+                }
+                Trit::Unknown => {
+                    if let Some(node) = block_value_node(body) {
+                        node.guard.replace(Some(want));
+                    }
+                }
+                Trit::Yes => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_block(
+        &self,
+        stmts: &[Node],
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        let snap_t = env.types.clone();
+        let snap_m = env.muts.clone();
+        let snap_s = env.local_sigs.clone();
+        env.push_block();
+        let mut last_ty = Ty::None_;
+        let mut res = Ok(());
+        for st in stmts {
+            match self.check_stmt(st, env, statics) {
+                Ok(t) => last_ty = t,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            }
+        }
+        env.pop_block();
+        env.types = snap_t;
+        env.muts = snap_m;
+        env.local_sigs = snap_s;
+        res?;
+        Ok(last_ty)
+    }
+
+    fn check_stmt(
+        &self,
+        st: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        match &st.kind {
+            Kind::VarDecl { name, ty, init, len } => {
+                self.check_type(ty, statics)?;
+                let ti = self.check_expr(init, env, statics)?;
+                match subset3(&ti, ty, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            init, &ti, ty, self.aliases,
+                            Some("value does not fit the declared type"
+                                 .to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        init.guard.replace(Some(ty.clone()));
+                    }
+                    Trit::Yes => {}
+                }
+                if env.in_current_block(name) {
+                    let mut err = StaticError::new(
+                        format!("variable '{name}' is already declared"),
+                        st.line, st.col, *len,
+                    );
+                    err.note = Some(
+                        "each name is declared once per block".to_string());
+                    err.help = Some(
+                        "use another name or remove the first declaration"
+                            .to_string());
+                    return Err(err);
+                }
+                env.declare(name, widen(ty, self.aliases), Mut::default());
+                Ok(Ty::None_)
+            }
+            Kind::Assign { name, init } => {
+                // un literal de funcion se declara antes de chequear su
+                // cuerpo (recursion directa; el tipo solo depende de la firma)
+                if !env.types.contains_key(name) {
+                    if let Kind::Fnlit { params, ret, .. } = &init.kind {
+                        let info = FnInfo {
+                            params: params.clone(),
+                            ret: ret.clone().unwrap_or(Ty::None_),
+                            builtin_print: false,
+                        };
+                        env.declare(name, func_type_of(&info),
+                                    Mut::default());
+                        env.local_sigs.insert(name.clone(),
+                                              params.clone());
+                    }
+                }
+                let ti = self.check_expr(init, env, statics)?;
+                if env.types.contains_key(name) {
+                    let mi = env.muts.get(name).cloned()
+                        .unwrap_or_default();
+                    if mi.param && !mi.change {
+                        let mut err = StaticError::new(
+                            format!("cannot assign to immutable parameter '{name}'"),
+                            st.line, st.col, name.len(),
+                        );
+                        err.help = Some(format!(
+                            "declare it as 'change {name}: T' to allow assignment"));
+                        return Err(err);
+                    }
+                    if mi.loop_ {
+                        let mut err = StaticError::new(
+                            format!("cannot assign to loop variable '{name}'"),
+                            st.line, st.col, name.len(),
+                        );
+                        err.help = Some(
+                            "use a variable declared before the loop"
+                                .to_string());
+                        return Err(err);
+                    }
+                    let want = env.types[name].clone();
+                    match subset3(&ti, &want, self.aliases) {
+                        Trit::No => {
+                            return Err(type_mismatch(
+                                init, &ti, &want, self.aliases,
+                                Some("value does not fit the variable's type".to_string()),
+                            ));
+                        }
+                        Trit::Unknown => {
+                            init.guard.replace(Some(want.clone()));
+                        }
+                        Trit::Yes => {}
+                    }
+                    return Ok(Ty::None_);
+                }
+                // declaracion implicita con inferencia
+                env.declare(name, widen(&ti, self.aliases), Mut::default());
+                // la variable vale una funcion: conservar su firma
+                if let Kind::Fnlit { params, .. } = &init.kind {
+                    env.local_sigs.insert(name.clone(), params.clone());
+                } else if let Kind::Var(src) = &init.kind {
+                    if let Some(p) = env.local_sigs.get(src).cloned() {
+                        env.local_sigs.insert(name.clone(), p);
+                    } else if let Some(info) = env.funcs.get(src) {
+                        env.local_sigs.insert(name.clone(),
+                                              info.params.clone());
+                    }
+                }
+                Ok(Ty::None_)
+            }
+            Kind::ExprStmt { e } => self.check_expr(e, env, statics),
+            Kind::If { .. } => self.check_if_node(st, env, statics),
+            Kind::Each { var, seq, body } => {
+                let ts = self.check_expr(seq, env, statics)?;
+                let rs = resolve(&ts, self.aliases);
+                let elem = match &rs {
+                    Ty::List(e) => (**e).clone(),
+                    Ty::Map(k, _) => (**k).clone(),
+                    _ => {
+                        let mut err = StaticError::new(
+                            format!("'each' needs a list or a map, found {}",
+                                    render_ty(&ts, self.aliases, false)),
+                            st.line, st.col, 4,
+                        );
+                        err.help = Some(
+                            "iterate over a list or over the keys of a map"
+                                .to_string());
+                        return Err(err);
+                    }
+                };
+                let snap_t = std::mem::take(&mut env.types);
+                let snap_m = std::mem::take(&mut env.muts);
+                env.types = snap_t.clone();
+                env.muts = snap_m.clone();
+                env.types.insert(var.clone(), widen(&elem, self.aliases));
+                env.muts.insert(var.clone(), Mut {
+                    change: false, loop_: true, param: false,
+                });
+                env.loop_depth += 1;
+                let r = self.check_block(body, env, statics);
+                env.loop_depth -= 1;
+                env.types = snap_t;
+                env.muts = snap_m;
+                r?;
+                Ok(Ty::None_)
+            }
+            Kind::While { cond, body } => {
+                self.check_cond(cond, env, statics,
+                                "'while' needs a Bool condition")?;
+                env.loop_depth += 1;
+                let r = self.check_block(body, env, statics);
+                env.loop_depth -= 1;
+                r?;
+                Ok(Ty::None_)
+            }
+            Kind::Loop { body } => {
+                env.loop_depth += 1;
+                let r = self.check_block(body, env, statics);
+                env.loop_depth -= 1;
+                r?;
+                Ok(Ty::None_)
+            }
+            Kind::Cases { .. } => self.check_cases(st, env, statics),
+            Kind::Stop | Kind::Skip => {
+                let w = match &st.kind {
+                    Kind::Stop => "stop",
+                    _ => "skip",
+                };
+                if env.loop_depth == 0 {
+                    return Err(StaticError::new(
+                        format!("'{w}' outside of a loop"),
+                        st.line, st.col, w.len(),
+                    ));
+                }
+                Ok(Ty::None_)
+            }
+            Kind::Return { e } => {
+                if !env.in_fn {
+                    return Err(StaticError::new(
+                        "'return' outside of a function".to_string(),
+                        st.line, st.col, 6,
+                    ));
+                }
+                let te = self.check_expr(e, env, statics)?;
+                let want = env.ret.clone().unwrap_or(Ty::None_);
+                match subset3(&te, &want, self.aliases) {
+                    Trit::No => Err(type_mismatch(
+                        e, &te, &want, self.aliases,
+                        Some("the returned value does not fit the declared return type".to_string()),
+                    )),
+                    Trit::Unknown => {
+                        e.guard.replace(Some(want));
+                        Ok(Ty::None_)
+                    }
+                    Trit::Yes => Ok(Ty::None_),
+                }
+            }
+            _ => Err(StaticError::new(
+                format!("unsupported statement"),
+                st.line, st.col, 1,
+            )),
+        }
+    }
+
+    fn check_cases(
+        &self,
+        st: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        let (scrut, arms, other) = match &st.kind {
+            Kind::Cases { scrut, arms, other } => (scrut, arms, other),
+            _ => return Err(StaticError::new("internal".into(),
+                                             st.line, st.col, 1)),
+        };
+        let tsc = self.check_expr(scrut, env, statics)?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for arm in arms {
+            let pat = &arm.pat;
+            if !is_pattern_ok(pat) {
+                return Err(StaticError::new(
+                    "case pattern must be an atom, integer, boolean, or text literal".to_string(),
+                    pat.line, pat.col, 1,
+                ));
+            }
+            let tp = match &pat.kind {
+                Kind::Var(n) => {
+                    if env.types.contains_key(n) {
+                        return Err(StaticError::new(
+                            "case pattern must be an atom, integer, boolean, or text literal".to_string(),
+                            pat.line, pat.col, n.len(),
+                        ));
+                    }
+                    if !self.atoms.contains(n) {
+                        let mut err = StaticError::new(
+                            format!("unknown name '{n}'"),
+                            pat.line, pat.col, n.len(),
+                        );
+                        err.help = Some(
+                            "declare it or check the spelling".to_string());
+                        return Err(err);
+                    }
+                    Ty::Name(n.clone(), pat.line, pat.col)
+                }
+                _ => self.check_expr(pat, env, statics)?,
+            };
+            match subset3(&tp, &tsc, self.aliases) {
+                Trit::No => {
+                    let mut err = StaticError::new(
+                        format!("case {} cannot be a value of {}",
+                                render_ty(&tp, self.aliases, false),
+                                render_ty(&tsc, self.aliases, false)),
+                        pat.line, pat.col, 1,
+                    );
+                    err.note = Some(format!(
+                        "no value is shared with {}",
+                        render_ty(&tsc, self.aliases, false)));
+                    return Err(err);
+                }
+                Trit::Unknown => {
+                    pat.guard.replace(Some(tsc.clone()));
+                }
+                Trit::Yes => {}
+            }
+            let key = pattern_key(pat);
+            if !seen.insert(key.clone()) {
+                let mut err = StaticError::new(
+                    format!("duplicate case '{}'", pattern_render(pat)),
+                    pat.line, pat.col, 1,
+                );
+                err.note = Some(
+                    "each value is matched only once".to_string());
+                return Err(err);
+            }
+        }
+        // exhaustividad
+        let mut fin_seen: HashSet<String> = HashSet::new();
+        let finite = finite_members(&tsc, self.aliases, &mut fin_seen);
+        if let Some(finite) = finite {
+            if other.is_none() {
+                let mut missing: Vec<String> = finite.iter()
+                    .filter(|m| !seen.contains(*m))
+                    .cloned().collect();
+                missing.sort();
+                if !missing.is_empty() {
+                    let mut err = StaticError::new(
+                        format!("cases does not cover '{}'",
+                                render_ty(&tsc, self.aliases, false)),
+                        st.line, st.col, 5,
+                    );
+                    err.note = Some(format!("missing: {}",
+                                            missing.join(", ")));
+                    err.help = Some(
+                        "add the missing cases or an 'other' branch"
+                            .to_string());
+                    return Err(err);
+                }
+            }
+        } else if other.is_none() {
+            let mut err = StaticError::new(
+                format!("cases on {} needs 'other'",
+                        render_ty(&tsc, self.aliases, false)),
+                st.line, st.col, 5,
+            );
+            err.note = Some(
+                "no finite set of patterns covers every value".to_string());
+            err.help = Some(
+                "add an 'other' branch".to_string());
+            return Err(err);
+        }
+        env.loop_depth += 1;
+        let mut value: Option<Ty> = None;
+        let mut res = Ok(());
+        for arm in arms {
+            match self.check_block(&arm.body, env, statics) {
+                Ok(v) => {
+                    value = Some(match value {
+                        None => v,
+                        Some(prev) => Ty::union(prev, v),
+                    });
+                }
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            }
+        }
+        if res.is_ok() {
+            if let Some(o) = other {
+                match self.check_block(o, env, statics) {
+                    Ok(v) => {
+                        value = Some(match value {
+                            None => v,
+                            Some(prev) => Ty::union(prev, v),
+                        });
+                    }
+                    Err(err) => res = Err(err),
+                }
+            }
+        }
+        env.loop_depth -= 1;
+        res?;
+        Ok(value.unwrap_or(Ty::None_))
+    }
+
     fn check_bin(
         &self,
         e: &Node,
-        env: &Env,
+        env: &mut Scope,
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
         let (op, a, b) = match &e.kind {
@@ -554,6 +1588,18 @@ impl<'a> Checker<'a> {
             return Ok(boolt);
         }
         if op == "==" || op == "<>" {
+            // las funciones no se comparan (RFC 0003, seccion 5)
+            if matches!(resolve(&ta, self.aliases), Ty::Func(..))
+                || matches!(resolve(&tb, self.aliases), Ty::Func(..))
+            {
+                let mut err = StaticError::new(
+                    "functions cannot be compared".to_string(),
+                    e.line, e.col, 1,
+                );
+                err.help = Some(
+                    "compare their results instead".to_string());
+                return Err(err);
+            }
             return Ok(boolt); // igualdad siempre permitida
         }
         if matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
@@ -735,14 +1781,20 @@ fn strip_none(t: &Ty, aliases: &Aliases) -> Ty {
 }
 
 fn int_op_bounds(op: &str, ia: (i64, i64), ib: (i64, i64)) -> Option<(i64, i64)> {
-    let (a0, a1) = ia;
-    let (b0, b1) = ib;
+    // aritmetica en i128 (como Python en el spec) y luego clamp a i64
+    let a0 = ia.0 as i128;
+    let a1 = ia.1 as i128;
+    let b0 = ib.0 as i128;
+    let b1 = ib.1 as i128;
+    let cl = |v: i128| -> i64 {
+        v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    };
     match op {
-        "+" => Some((a0 + b0, a1 + b1)),
-        "-" => Some((a0 - b1, a1 - b0)),
+        "+" => Some((cl(a0 + b0), cl(a1 + b1))),
+        "-" => Some((cl(a0 - b1), cl(a1 - b0))),
         "*" => {
             let vals = [a0 * b0, a0 * b1, a1 * b0, a1 * b1];
-            Some((vals.iter().min().copied()?, vals.iter().max().copied()?))
+            Some((cl(*vals.iter().min()?), cl(*vals.iter().max()?)))
         }
         "/" => {
             if b0 <= 0 && 0 <= b1 {
@@ -751,25 +1803,22 @@ fn int_op_bounds(op: &str, ia: (i64, i64), ib: (i64, i64)) -> Option<(i64, i64)>
             let mut vals = Vec::new();
             for a in [a0, a1] {
                 for b in [b0, b1] {
-                    let q = a.abs().wrapping_div(b.abs());
+                    let q = a.abs() / b.abs();
                     vals.push(if (a < 0) == (b < 0) { q } else { -q });
                 }
             }
-            Some((vals.iter().min().copied()?, vals.iter().max().copied()?))
+            Some((cl(*vals.iter().min()?), cl(*vals.iter().max()?)))
         }
         "%" => {
             if b0 <= 0 && 0 <= b1 {
                 return None;
             }
             let m = b0.abs().max(b1.abs()) - 1;
-            Some((-m, m))
+            Some((cl(-m), cl(m)))
         }
         _ => None,
     }
 }
-
-/// Limites [lo,hi] de un valor, como los construye spec (siempre enteros).
-/// Los atomos usan su id global en orden de declaracion.
 fn bounds_ty(t: &Ty, atom_ids: &HashMap<String, i64>, aliases: &Aliases) -> Ty {
     let r = resolve(t, aliases);
     match &r {
@@ -928,9 +1977,18 @@ fn collect_atoms(aliases: &Aliases) -> HashSet<String> {
 }
 
 /// El camino completo de spec/tino_spec.py::run_source en cuatro pasadas.
-pub fn run(
-    src: &str,
-) -> (Vec<Node>, Vec<StaticError>, Aliases, HashMap<String, i64>) {
+/// Resultado del chequeo: items completos (tipos, exprs, fundefs).
+pub struct Checked {
+    pub items: Vec<Item>,
+    pub has_main: bool,
+    pub statics: Vec<StaticError>,
+    pub aliases: Aliases,
+    pub atom_ids: HashMap<String, i64>,
+    /// el usuario definio su propio 'print' (no usar el builtin)
+    pub user_print: bool,
+}
+
+pub fn run(src: &str) -> Checked {
     let mut statics: Vec<StaticError> = Vec::new();
     let items = match crate::parser::parse(src) {
         Ok(items) => items,
@@ -986,17 +2044,75 @@ pub fn run(
         }
     }
 
-    // pase 4: chequear las expresiones
-    let mut exprs = Vec::new();
-    let env = Env::new();
-    for it in items {
-        if let Item::Expr(e) = it {
-            match checker.check_expr(&e, &env, &mut statics) {
-                Ok(_t) => exprs.push(e),
-                Err(err) => statics.push(err),
+    // pase 4 (RFC 0003): firmas de funciones y forma del programa
+    let funcs = match checker.pass_signatures(&items, &mut statics) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            statics.push(e);
+            None
+        }
+    };
+    let has_main = funcs.as_ref()
+        .map(|f| f.contains_key("main"))
+        .unwrap_or(false);
+    let top_exprs: Vec<&Node> = items.iter().filter_map(|it| match it {
+        Item::Expr(e) => Some(e),
+        _ => None,
+    }).collect();
+    if has_main && !top_exprs.is_empty() {
+        let first = top_exprs[0];
+        let mut err = StaticError::new(
+            "program has top-level expressions and 'main'".to_string(),
+            first.line, first.col, 1,
+        );
+        err.help = Some(
+            "move the expressions into 'main'".to_string());
+        statics.push(err);
+    }
+
+    // pase 5: cuerpos de las funciones
+    if statics.is_empty() {
+        if let Some(funcs) = &funcs {
+            for it in &items {
+                if let Item::Fundef { name, params, ret, body, .. } = it {
+                    if let Err(e) = checker.check_fundef(
+                        name, params, ret.as_ref(), body, funcs,
+                        &mut statics,
+                    ) {
+                        statics.push(e);
+                    }
+                }
             }
         }
     }
 
-    (exprs, statics, aliases, atom_ids)
+    // pase 6: expresiones del fragmento (solo sin 'main')
+    let mut exprs: Vec<Node> = Vec::new();
+    if statics.is_empty() && !has_main {
+        let mut env = Scope::empty();
+        env.push_block();
+        if let Some(f) = &funcs {
+            env.funcs = f.clone();
+        }
+        for it in &items {
+            if let Item::Expr(e) = it {
+                match checker.check_expr(e, &mut env, &mut statics) {
+                    Ok(_t) => exprs.push(e.clone()),
+                    Err(err) => statics.push(err),
+                }
+            }
+        }
+    }
+
+    let user_print = items
+        .iter()
+        .any(|it| matches!(it, Item::Fundef { name, .. } if name == "print"));
+    Checked {
+        items,
+        has_main,
+        statics,
+        aliases,
+        atom_ids,
+        user_print,
+    }
 }
