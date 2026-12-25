@@ -564,25 +564,65 @@ class Parser:
                 init = self.parse_expr()
                 return _node("vardecl", name_tok[2], name=name_tok[1], type=ty,
                              init=init, col=name_tok[3])
-            if self.peek(1)[0] == "op" and self.peek(1)[1] == "=":
+            # asignacion con camino (RFC 0004, seccion 2):
+            #   NAME ('.' NAME | '[' expr ']')* '=' expr
+            # si no hay '=' tras el camino, se retrocede y se parsea
+            # la linea como expresion (los caminos de solo lectura).
+            if (self.peek(1)[0] == "op"
+                    and self.peek(1)[1] in ("=", ".", "[")):
+                save = self.pos
                 name_tok = self.next()
-                self.next()  # '='
-                if name_tok[1] in RESERVED:
-                    raise StaticError(f"'{name_tok[1]}' is a reserved name",
-                                      name_tok[2], name_tok[3],
-                                      len(name_tok[1]),
-                                      note="prelude names cannot be redefined "
-                                           "(RFC 0002, section 1)",
-                                      help="choose another name")
-                init = self.parse_expr()
-                return _node("assign", name_tok[2], name=name_tok[1], init=init,
-                             col=name_tok[3])
+                target = _node("var", name_tok[2], name=name_tok[1],
+                               col=name_tok[3])
+                walked = True
+                while True:
+                    t = self.peek()
+                    if t[0] == "op" and t[1] == ".":
+                        self.next()
+                        ft = self.next()
+                        if ft[0] != "id":
+                            walked = False
+                            break
+                        target = _node("field", target["line"], obj=target,
+                                       name=ft[1], col=ft[3])
+                    elif t[0] == "op" and t[1] == "[":
+                        self.next()
+                        idx = self.parse_expr()
+                        self.expect_op("]")
+                        target = _node("index", target["line"], obj=target,
+                                       index=idx, col=t[3])
+                    else:
+                        break
+                if (walked and self.peek()[0] == "op"
+                        and self.peek()[1] == "="):
+                    self.next()  # '='
+                    if (target["k"] == "var"
+                            and target["name"] in RESERVED):
+                        raise StaticError(
+                            f"'{target['name']}' is a reserved name",
+                            target["line"], target["col"],
+                            len(target["name"]),
+                            note="prelude names cannot be redefined "
+                                 "(RFC 0002, section 1)",
+                            help="choose another name")
+                    init = self.parse_expr()
+                    return _node("assign", target["line"], target=target,
+                                 init=init, col=target["col"])
+                self.pos = save  # no es asignacion: se reanuda como expr
             if (self.peek(1)[0] == "op" and self.peek(1)[1] == "("
                     and self._fundef_ahead()):
                 raise StaticError(
                     "nested function declarations are not allowed", t[2], t[3],
                     len(t[1]), help="move the function to the top level")
         e = self.parse_expr()
+        if self.peek()[0] == "op" and self.peek()[1] == "=":
+            eq = self.peek()
+            ecol = e.get("col", 1)
+            width = max(1, (eq[3] - ecol + 1) if eq[2] == e.get("line") else 1)
+            raise StaticError(
+                "invalid assignment target", e.get("line", t[2]), ecol, width,
+                help="assign to a variable, a field like 'p.x', or an index "
+                     "like 'xs[i]'")
         return _node("exprstmt", t[2], e=e)
 
     def parse_if(self, is_expr):
@@ -1013,6 +1053,15 @@ def resolve(t, aliases):
 
 
 def union_node(a, b):
+    # T | T = T: sin esto, el elemento de [xs, xs] o de dos structs
+    # iguales queda como union y el segundo paso del camino falla
+    if a is b:
+        return a
+    try:
+        if a == b:
+            return a
+    except RecursionError:
+        pass
     if a["k"] == "range" and b["k"] == "range":
         if a["lo"] > a["hi"]:
             return b
@@ -1642,6 +1691,70 @@ def check_block(stmts, aliases, statics):
     return last_ty
 
 
+def path_target_type(tgt, root_ty, aliases):
+    """Tipo del valor que queda al final del camino de escritura.
+    Reglas identicas a la lectura del RFC 0002: campo de struct,
+    indice de lista (Int) y llave de mapa. Devuelve el tipo; si el
+    camino no es valido, levanta el mismo error que la lectura."""
+    steps = []
+    cur = tgt
+    while cur["k"] in ("field", "index"):
+        steps.append(cur)
+        cur = cur["obj"]
+    steps.reverse()
+    ty = root_ty
+    for stp in steps:
+        rs = resolve(ty, aliases)
+        if stp["k"] == "field":
+            nm = stp["name"]
+            if nm == "len":
+                raise StaticError(
+                    "invalid assignment target", stp["line"], stp["col"],
+                    len(nm),
+                    help="assign to a variable, a field like 'p.x', or an "
+                         "index like 'xs[i]'")
+            if rs["k"] != "struct":
+                raise type_mismatch(stp["obj"], ty,
+                                    {"k": "struct", "fields": []}, aliases,
+                                    "field access needs a struct")
+            for f, ft in rs["fields"]:
+                if f == nm:
+                    ty = ft
+                    break
+            else:
+                raise StaticError(
+                    f"struct has no field '{nm}'", stp["line"], stp["col"],
+                    len(nm),
+                    note="fields: " + ", ".join(
+                        f for f, _ in rs["fields"]))
+            continue
+        # index
+        idx_ty = check_expr(stp["index"], aliases, CHECK["types"], [])
+        if rs["k"] == "list":
+            intt = t_base("Int")
+            r = subset3(idx_ty, intt, aliases)
+            if r == "no":
+                raise type_mismatch(stp["index"], idx_ty, intt, aliases,
+                                    "list index must be Int")
+            if r == "unknown":
+                stp["index"]["guard"] = intt
+            ty = rs["elem"]
+            continue
+        if rs["k"] == "map":
+            r = subset3(idx_ty, rs["key"], aliases)
+            if r == "no":
+                raise type_mismatch(stp["index"], idx_ty, rs["key"], aliases,
+                                    "map key does not fit the key type")
+            if r == "unknown":
+                stp["index"]["guard"] = rs["key"]
+            ty = rs["val"]
+            continue
+        raise type_mismatch(stp["obj"], ty,
+                            {"k": "list", "elem": t_any()}, aliases,
+                            "only lists and maps can be indexed")
+    return ty
+
+
 def check_stmt(st, aliases, statics):
     k = st["k"]
     if k == "vardecl":
@@ -1666,10 +1779,17 @@ def check_stmt(st, aliases, statics):
         CHECK["locals"].add(name)
         return t_none()
     if k == "assign":
-        name = st["name"]
+        tgt = st["target"]
+        # la raiz del camino es la variable (RFC 0004, seccion 4)
+        root = tgt
+        while root["k"] in ("field", "index"):
+            root = root["obj"]
+        name = root["name"]
+        plain = tgt["k"] == "var"
         # un literal de funcion se declara antes de chequear su cuerpo
         # (permite la recursion directa; el tipo solo depende de la firma)
-        if name not in CHECK["types"] and st["init"]["k"] == "fnlit":
+        if (plain and name not in CHECK["types"]
+                and st["init"]["k"] == "fnlit"):
             CHECK["types"][name] = func_type_of(
                 {"params": st["init"]["params"], "ret": st["init"]["ret"]})
             CHECK["mut"][name] = {"change": False, "loop": False,
@@ -1693,6 +1813,8 @@ def check_stmt(st, aliases, statics):
                     st["col"], len(name),
                     help="use a variable declared before the loop")
             want = CHECK["types"][name]
+            if not plain:
+                want = path_target_type(tgt, want, aliases)
             r = subset3(ti, want, aliases)
             if r == "no":
                 raise type_mismatch(st["init"], ti, want, aliases,
@@ -1700,6 +1822,13 @@ def check_stmt(st, aliases, statics):
             if r == "unknown":
                 st["init"]["guard"] = want
             return t_none()
+        if not plain:
+            # un camino exige una variable ya declarada (sin declaracion
+            # implicita: no se declara un campo ni un indice)
+            raise StaticError(
+                f"assignment to undeclared variable '{name}'",
+                root["line"], root["col"], len(name),
+                help="declare the variable first")
         # declaracion implicita con inferencia
         CHECK["types"][name] = widen(ti, aliases)
         CHECK["mut"][name] = {"change": False, "loop": False, "param": False}
@@ -2432,8 +2561,15 @@ def call_function(fd, args, caller_env, line, aliases, arg_nodes=None,
         raise RuntimeFail(
             f"function takes {len(params)} arguments but {len(args)} were "
             f"given (line {line})")
-    for pr, av in zip(params, args):
-        scope[pr["name"]] = av
+    for i, pr in enumerate(params):
+        av = args[i]
+        an = arg_nodes[i] if arg_nodes is not None else None
+        if pr["change"] and not (an is not None and an.get("change_arg")):
+            # firma 'change' pero sin 'change' en la llamada: el callee
+            # trabaja sobre una copia; sus escrituras no salen (0003, 4)
+            scope[pr["name"]] = cpy(av)
+        else:
+            scope[pr["name"]] = av
     if count:
         DEPTH += 1
         if DEPTH > 1000:
@@ -2481,15 +2617,114 @@ def eval_block(stmts, env, aliases):
     return v
 
 
+def _list_real(coll, idx, line):
+    """Indice real de una lista (lectura y escritura): valida el tipo y
+    el rango con el mismo mensaje del RFC 0002, seccion de indice."""
+    if not isinstance(idx, int) or isinstance(idx, bool):
+        raise RuntimeFail(
+            f"list index must be Int, got {fmt(idx)} "
+            f"(line {line})")
+    n = len(coll)
+    real = idx if idx >= 0 else n + idx
+    if real < 0 or real >= n:
+        raise RuntimeFail(
+            f"index {idx} out of range for list of length {n} "
+            f"(line {line})")
+    return real
+
+
+def cpy(v):
+    """Copia de valor (RFC 0004, seccion 3): los agregados son arboles;
+    la asignacion guarda un valor independiente. Escalares, texto, bytes,
+    atomos y cierres son inmutables: se reutilizan."""
+    if isinstance(v, list):
+        return [cpy(x) for x in v]
+    if isinstance(v, StructVal):
+        return StructVal(v.typename, {k: cpy(x)
+                                      for k, x in v.fields.items()})
+    if isinstance(v, dict):          # mapa
+        return {k: cpy(x) for k, x in v.items()}
+    return v
+
+
+def _fill_caps(v, env):
+    """Completa las capturas de un cierre recien guardado con los valores
+    actuales del entorno (copia; RFC 0003, 5 y RFC 0004, 3). Corre despues
+    de guardar para permitir la autocaptura de un literal recursivo."""
+    if isinstance(v, Closure):
+        for n in v.names:
+            if n not in v.caps and n in env:
+                v.caps[n] = cpy(env[n])
+
+
+def _path_value(t, env, aliases):
+    """Valor de un camino de asignacion visto como lectura."""
+    if t["k"] == "var":
+        if t["name"] in env:
+            return env[t["name"]]
+        raise RuntimeFail(
+            f"unknown name '{t['name']}' (line {t.get('line', 1)})")
+    base = _path_value(t["obj"], env, aliases)
+    if t["k"] == "field":
+        if not isinstance(base, StructVal):
+            raise RuntimeFail(
+                f"field access needs a struct (line {t.get('line', 1)})")
+        if t["name"] not in base.fields:
+            raise RuntimeFail(
+                f"struct has no field '{t['name']}' "
+                f"(line {t.get('line', 1)})")
+        return base.fields[t["name"]]
+    idx, _ = eval_node(t["index"], env, aliases)
+    if isinstance(base, list):
+        real = _list_real(base, idx, t.get("line", 1))
+        return base[real]
+    if isinstance(base, dict):
+        if idx in base:
+            return base[idx]
+        return NONE_VALUE
+    raise RuntimeFail(
+        f"only lists and maps can be indexed (line {t.get('line', 1)})")
+
+
+def _target_place(t, env, aliases):
+    """(contenedor, clave) del nodo hoja del camino de escritura.
+    El camino intermedio se resuelve con las mismas reglas de lectura."""
+    if t["k"] == "var":
+        return env, t["name"]
+    base = _path_value(t["obj"], env, aliases)
+    if t["k"] == "field":
+        if not isinstance(base, StructVal):
+            raise RuntimeFail(
+                f"field access needs a struct (line {t.get('line', 1)})")
+        if t["name"] not in base.fields:
+            raise RuntimeFail(
+                f"struct has no field '{t['name']}' "
+                f"(line {t.get('line', 1)})")
+        return base.fields, t["name"]
+    idx, _ = eval_node(t["index"], env, aliases)
+    if isinstance(base, list):
+        real = _list_real(base, idx, t.get("line", 1))
+        return base, real
+    if isinstance(base, dict):
+        return base, idx          # mapa: inserta o actualiza
+    raise RuntimeFail(
+        f"only lists and maps can be indexed (line {t.get('line', 1)})")
+
+
 def eval_stmt(st, env, aliases):
     k = st["k"]
-    if k in ("vardecl", "assign"):
+    if k == "vardecl":
         v, _ = eval_node(st["init"], env, aliases)
-        env[st["name"]] = v
-        if isinstance(v, Closure):
-            for n in v.names:
-                if n not in v.caps and n in env:
-                    v.caps[n] = env[n]
+        env[st["name"]] = cpy(v)
+        _fill_caps(v, env)
+        return NONE_VALUE
+    if k == "assign":
+        v, _ = eval_node(st["init"], env, aliases)
+        cont, key = _target_place(st["target"], env, aliases)
+        cont[key] = cpy(v)
+        # el gancho de capturas corre DESPUES de guardar: permite la
+        # autocaptura del literal recursivo (fact se ve a si mismo)
+        _fill_caps(v, env)
         return NONE_VALUE
     if k == "exprstmt":
         v, _ = eval_node(st["e"], env, aliases)
@@ -2599,7 +2834,8 @@ def _eval_inner(e, env, aliases):
         return eval_call(e, env, aliases), None
     if k == "fnlit":
         names = e.get("captures", [])
-        caps = {name: env[name] for name in names if name in env}
+        # captura por copia (RFC 0003 seccion 5; RFC 0004 seccion 3)
+        caps = {name: cpy(env[name]) for name in names if name in env}
         return Closure(e["params"], e["ret"], e["body"], caps, names), None
     if k == "if":
         return _eval_if(e, env, aliases), None
@@ -2618,16 +2854,7 @@ def _eval_inner(e, env, aliases):
         coll, _ = eval_node(e["a"], env, aliases)
         idx, _ = eval_node(e["idx"], env, aliases)
         if isinstance(coll, list):
-            if not isinstance(idx, int) or isinstance(idx, bool):
-                raise RuntimeFail(
-                    f"list index must be Int, got {fmt(idx)} "
-                    f"(line {e.get('line', 1)})")
-            n = len(coll)
-            real = idx if idx >= 0 else n + idx
-            if real < 0 or real >= n:
-                raise RuntimeFail(
-                    f"index {idx} out of range for list of length {n} "
-                    f"(line {e.get('line', 1)})")
+            real = _list_real(coll, idx, e.get("line", 1))
             return coll[real], None
         if idx in coll:
             return coll[idx], None
