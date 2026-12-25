@@ -1,0 +1,20 @@
+# RFC 0004: el retorno de un agregado es una copia
+main(): none
+    xs = [1, 2]
+    ys = echo(xs)
+    ys[0] = 9
+    print(xs[0])
+    print(ys[0])
+    p = mk()
+    q = p
+    q.x = 7
+    print(p.x)
+    print(q.x)
+
+echo(v: [Int]): [Int]
+    v
+
+mk(): Punto
+    Punto(x: 5, y: 6)
+
+Punto = (x: Int, y: Int)

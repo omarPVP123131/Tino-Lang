@@ -1,0 +1,13 @@
+# RFC 0004: escritura en sitio sobre caminos anidados y indices
+main(): none
+    xs = [Punto(x: 1, y: 2), Punto(x: 3, y: 4)]
+    xs[1].y = 30
+    print(xs[1].y)
+    print(xs[0].y)
+    c = Caja(p: Punto(x: 5, y: 6))
+    c.p.x = 50
+    print(c.p.x)
+    print(c.p.y)
+
+Punto = (x: Int, y: Int)
+Caja = (p: Punto)

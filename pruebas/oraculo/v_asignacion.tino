@@ -1,0 +1,15 @@
+# RFC 0004: la asignacion copia; escribir en la copia no toca el original
+main(): none
+    xs = [1, 2, 3]
+    ys = xs
+    ys[0] = 99
+    print(xs[0])
+    print(ys[0])
+    p = Punto(x: 1, y: 2)
+    q = p
+    q.x = 9
+    print(p.x)
+    print(q.x)
+    print(q.y)
+
+Punto = (x: Int, y: Int)

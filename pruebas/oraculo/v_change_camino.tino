@@ -1,0 +1,18 @@
+# RFC 0004: change concede escritura en sitio; el cambio se ve en el llamador
+main(): none
+    xs = [1, 2]
+    fill(change xs)
+    print(xs[0])
+    print(xs[1])
+    p = Punto(x: 1, y: 2)
+    bump(change p)
+    print(p.x)
+
+fill(change v: [Int])
+    v[0] = 7
+    v[1] = 8
+
+bump(change q: Punto)
+    q.x = 42
+
+Punto = (x: Int, y: Int)

@@ -1,0 +1,16 @@
+# RFC 0004: firma change sin change en la llamada -> la vista se copia (cpy)
+main(): none
+    xs = [1, 2]
+    touch(xs)
+    print(xs[0])
+    p = Punto(x: 1, y: 2)
+    touchp(p)
+    print(p.x)
+
+touch(change v: [Int])
+    v[0] = 9
+
+touchp(change q: Punto)
+    q.x = 9
+
+Punto = (x: Int, y: Int)
