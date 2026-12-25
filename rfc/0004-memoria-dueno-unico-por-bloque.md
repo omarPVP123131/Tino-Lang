@@ -1,6 +1,6 @@
 # RFC 0004 — Memoria: dueño único por bloque
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** la semántica de los valores agregados (listas, structs, mapas): cuándo se copian, cuándo se comparten, quién es dueño de qué y cuándo se libera; la escritura en sitio (`xs[i] = e`, `p.x = e`, `m[k] = e`) y sus permisos. Cierra la frontera abierta por el 0003 §"Fronteras" y el pendiente 7 del 0001 §11.
 
