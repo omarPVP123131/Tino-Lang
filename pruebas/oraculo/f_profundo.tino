@@ -1,0 +1,7 @@
+main(): none
+    print(cont(0))
+
+cont(n: Int): Int
+    if n == 1000
+        return -1
+    return cont(n + 1)

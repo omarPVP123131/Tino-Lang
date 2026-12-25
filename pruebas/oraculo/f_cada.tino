@@ -1,0 +1,7 @@
+main(): none
+    each x in [10, 20, 30]
+        print(x)
+    total = 0
+    each y in [1, 2, 3, 4]
+        total = total + y
+    print(total)

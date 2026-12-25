@@ -1,0 +1,6 @@
+main(): none
+    n = 5
+    f = fn(change m: Int)
+        m = m + 1
+    f(n)
+    print(n)

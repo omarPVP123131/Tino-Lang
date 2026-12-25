@@ -1,0 +1,5 @@
+main(): none
+    print(f + 1)
+
+f(): Int
+    return 1

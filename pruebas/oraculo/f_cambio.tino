@@ -1,0 +1,7 @@
+main(): none
+    x = 1
+    duplica(x)
+    print(x)
+
+duplica(change n: Int)
+    n = n * 2

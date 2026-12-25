@@ -1,0 +1,9 @@
+main(): none
+    print(clasifica(7))
+    print(clasifica(-3))
+
+clasifica(n: Int): Text
+    cases n
+        0: "cero"
+        7: "siete"
+        other: "otro"

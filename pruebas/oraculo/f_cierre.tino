@@ -1,0 +1,7 @@
+main(): none
+    f = fn(n: Int): Int
+        return n * 2
+    print(f(21))
+    g = fn(): Int
+        return 40
+    print(g() + 2)

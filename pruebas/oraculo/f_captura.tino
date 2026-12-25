@@ -1,0 +1,7 @@
+main(): none
+    base = 100
+    add = fn(n: Int): Int
+        return base + n
+    print(add(5))
+    base = 200
+    print(add(5))

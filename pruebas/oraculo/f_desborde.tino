@@ -1,0 +1,7 @@
+main(): none
+    print(d(0))
+
+d(n: Int): Int
+    if n == 2000
+        return 0
+    return d(n + 1)

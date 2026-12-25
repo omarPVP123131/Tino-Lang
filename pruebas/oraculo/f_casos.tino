@@ -1,0 +1,15 @@
+main(): none
+    print(color_id(Red))
+    print(color_id(Green))
+    print(color_id(Blue))
+
+color_id(c: Color): Int
+    cases c
+        Red: 10
+        Green: 20
+        Blue: 30
+
+Red = atom
+Green = atom
+Blue = atom
+color = Red | Green | Blue

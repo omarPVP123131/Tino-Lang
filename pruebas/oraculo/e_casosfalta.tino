@@ -1,0 +1,10 @@
+main(): none
+    print(c(Red))
+
+c(col: Color): Int
+    cases col
+        Red: 1
+
+Red = atom
+Green = atom
+color = Red | Green

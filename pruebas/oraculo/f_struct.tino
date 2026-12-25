@@ -1,0 +1,7 @@
+main(): none
+    p = Punto(x: 3, y: 4)
+    print(p.x)
+    print(p.y)
+    print(p)
+
+Punto = (x: Int, y: Int)

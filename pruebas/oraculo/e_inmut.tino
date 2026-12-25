@@ -1,0 +1,5 @@
+main(): none
+    f(1)
+
+f(x: Int): none
+    x = 2

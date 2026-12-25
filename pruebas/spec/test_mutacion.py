@@ -20,6 +20,18 @@ SUITE = os.path.join(HERE, "test_spec.py")
 
 # (nombre, [(texto_viejo, texto_nuevo), ...]) — cada ancla debe ser unica
 MUTACIONES = [
+    # ---- RFC 0003: reglas nuevas del interprete ----
+    ("pila_sin_limite", [
+        ("if DEPTH > 1000:", "if False:"),
+    ]),
+    ("change_sin_escritura", [
+        ('caller_env[an["name"]] = scope[pr["name"]]', "pass  # mut"),
+    ]),
+    ("captura_compartida", [
+        ("caps = {name: env[name] for name in names if name in env}",
+         "caps = {}"),
+        ("if n not in v.caps and n in env:", "if False:"),
+    ]),
     ("guarda_desactivada", [
         ('if "guard" in e and not fit_in(v, e["guard"], aliases):', "if False:"),
     ]),
@@ -72,13 +84,18 @@ def construir(src_text, raiz):
     with open(os.path.join(raiz, "spec", "tino_spec.py"), "w") as fh:
         fh.write(src_text)
     shutil.copy(SUITE, os.path.join(raiz, "pruebas", "spec", "test_spec.py"))
+    t3 = os.path.join(HERE, "test_0003.py")
+    if os.path.exists(t3):
+        shutil.copy(t3, os.path.join(raiz, "pruebas", "spec", "test_0003.py"))
     return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
 
 
 def correr_suite(src_text, raiz):
-    test_path = construir(src_text, raiz)
-    p = subprocess.run([sys.executable, test_path],
-                       capture_output=True, text=True, timeout=180)
+    construir(src_text, raiz)
+    spec_dir = os.path.join(raiz, "pruebas", "spec")
+    p = subprocess.run(
+        [sys.executable, "-m", "unittest", "test_spec", "test_0003"],
+        cwd=spec_dir, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stderr
 
 

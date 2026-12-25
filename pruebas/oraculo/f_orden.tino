@@ -1,0 +1,12 @@
+main(): none
+    print(aplica(3, cuadrado))
+    print(aplica(4, doble))
+
+aplica(n: Int, f: fn(Int): Int): Int
+    return f(n)
+
+cuadrado(n: Int): Int
+    return n * n
+
+doble(n: Int): Int
+    return n + n

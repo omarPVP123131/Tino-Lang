@@ -1,0 +1,8 @@
+main(): none
+    i = 0
+    loop
+        if i == 10
+            stop
+        if i % 2 == 0
+            print(i)
+        i = i + 1

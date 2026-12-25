@@ -1,0 +1,5 @@
+main(): none
+    xs = [5, 6, 7]
+    print(xs[0])
+    print(xs[2])
+    print(len(xs))

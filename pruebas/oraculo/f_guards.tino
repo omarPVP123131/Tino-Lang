@@ -1,0 +1,7 @@
+main(): none
+    print(10 where 10 % 2 == 0)
+    print(par(4))
+    print(par(5))
+
+par(n: Int): Int
+    return n where n % 2 == 0
