@@ -209,7 +209,9 @@ Tino's block memory and unique ownership have their natural formalization in
 permission is a \emph{linearity contract} in the signature. Compare with what Rust
 does with borrows and lifetimes --- the hypothesis is that Tino's set-theoretic
 formulation (sets with an owner, no storable references) allows simpler ownership
-rules than Rust's. \emph{Related work to review:} linear types, RustBelt,
+rules than Rust's. RFC 0004 materializes this scheme: copying is the rule for
+assignment, return, and capture, and \texttt{change} (signature + call) is the
+only permission for in-site writes. \emph{Related work to review:} linear types, RustBelt,
 Idris/QTT.
 
 \subsection{Cost semantics: complexity as contract}
@@ -297,6 +299,10 @@ RFC & Mathematical content & Expected result \\
 \end{tabular}
 \end{center}
 
+Status (December 21, 2026): RFCs 0000--0004 are implemented with their tests
+green (compiler–interpreter oracle, mutation testing, and probe battery);
+0005--0007 are planned.
+
 \section{Consolidated design decisions}
 
 User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
@@ -318,6 +324,10 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
         example; messages in English.
   \item \textbf{Documentation:} permanent Spanish/English parity --- every document
         exists in both languages, both up to date.
+  \item \textbf{Memory (0004):} value semantics --- assigning, returning, and
+        capturing copy; in-site writes are allowed only in the owning variable
+        or in a \texttt{change} parameter granted in both signature and call;
+        no storable references.
 \end{itemize}
 
 \section{Risks}

@@ -210,7 +210,10 @@ la \emph{lógica lineal} (Girard): un valor se usa exactamente una vez; el permi
 \texttt{change} es un \emph{contrato de linealidad} en la firma. Comparar con lo que
 Rust hace con préstamos y vidas — la hipótesis es que la formulación conjuntista de
 Tino (conjuntos con un dueño, sin referencias guardables) permite reglas de
-propiedad más simples que las de Rust. \emph{Estado del arte a revisar:} tipos
+propiedad más simples que las de Rust. El RFC 0004 materializa este esquema:
+la copia es la regla en asignación, retorno y captura, y \texttt{change}
+(firma + llamada) es el único permiso de escritura en sitio.
+\emph{Estado del arte a revisar:} tipos
 lineales, RustBelt, Idris/QTT.
 
 \subsection{Semántica de costes: complejidad como contrato}
@@ -298,6 +301,10 @@ RFC & Contenido matemático & Resultado esperado \\
 \end{tabular}
 \end{center}
 
+Estado (21 de diciembre de 2026): los RFC 0000--0004 están implementados y
+con sus pruebas en verde (oráculo compilador–intérprete, prueba de mutación
+y batería de sondas); 0005--0007 están planeados.
+
 \section{Decisiones de diseño consolidadas}
 
 Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en los RFC:
@@ -310,6 +317,10 @@ Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en
   \item \textbf{Números:} \texttt{Int} con tamaño probado (1/2/4/8 bytes según el conjunto que demuestre el compilador); \texttt{Real} = doble IEEE-754.
   \item \textbf{Errores:} estilo rustc — qué pasó, línea, regla, arreglo y ejemplo; mensajes en inglés.
   \item \textbf{Documentación:} paridad permanente español/inglés — cada documento existe en los dos idiomas, los dos al día.
+  \item \textbf{Memoria (0004):} semántica de valor — asignar, retornar y
+        capturar copian; la escritura en sitio solo se permite en la variable
+        dueña o en un parámetro \texttt{change} concedido en firma y
+        llamada; sin referencias guardables.
 \end{itemize}
 
 \section{Riesgos}
