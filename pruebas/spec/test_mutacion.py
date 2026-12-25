@@ -28,8 +28,8 @@ MUTACIONES = [
         ('caller_env[an["name"]] = scope[pr["name"]]', "pass  # mut"),
     ]),
     ("captura_compartida", [
-        ("caps = {name: env[name] for name in names if name in env}",
-         "caps = {}"),
+        ("caps = {name: cpy(env[name]) for name in names if name in env}",
+         "caps = {name: env[name] for name in names if name in env}"),
         ("if n not in v.caps and n in env:", "if False:"),
     ]),
     ("guarda_desactivada", [
@@ -37,6 +37,16 @@ MUTACIONES = [
     ]),
     ("desborde_desactivado", [
         ("if not (rsize[2] <= r <= rsize[3]):", "if False:"),
+    ]),
+    ("asignacion_sin_copia", [
+        # RFC 0004, seccion 3: la asignacion guarda una copia; si se
+        # comparte, ys = xs aliasa y las pruebas de independencia fallan
+        ("cont[key] = cpy(v)", "cont[key] = v"),
+    ]),
+    ("change_sin_copia", [
+        # RFC 0004, seccion 6: firma 'change' sin 'change' en la llamada
+        # trabaja sobre una copia; si se comparte, la escritura sale
+        ("scope[pr[\"name\"]] = cpy(av)", "scope[pr[\"name\"]] = av"),
     ]),
     ("tamano_siempre_64", [
         ("return best or SIZES[6]", "return SIZES[6]"),
@@ -87,6 +97,9 @@ def construir(src_text, raiz):
     t3 = os.path.join(HERE, "test_0003.py")
     if os.path.exists(t3):
         shutil.copy(t3, os.path.join(raiz, "pruebas", "spec", "test_0003.py"))
+    t4 = os.path.join(HERE, "test_0004.py")
+    if os.path.exists(t4):
+        shutil.copy(t4, os.path.join(raiz, "pruebas", "spec", "test_0004.py"))
     return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
 
 
@@ -94,7 +107,7 @@ def correr_suite(src_text, raiz):
     construir(src_text, raiz)
     spec_dir = os.path.join(raiz, "pruebas", "spec")
     p = subprocess.run(
-        [sys.executable, "-m", "unittest", "test_spec", "test_0003"],
+        [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004"],
         cwd=spec_dir, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stderr
 
