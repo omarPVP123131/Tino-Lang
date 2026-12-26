@@ -1965,6 +1965,8 @@ def verify(cert_text, source_bytes, target_bytes=None):
             if not _v_arith_ok(e):
                 return "weights do not derive a contradiction"
         if _v_clauses_value(clauses, cmap, by_goal, V, env_c) is not True:
+            if not ents:
+                return f"obligation of '{loc} is not covered"
             return f"obligation of '{loc}: clause is not proven"
     for e in entries:
         if e["kind"] != "finproof" and e["key"] not in sites:

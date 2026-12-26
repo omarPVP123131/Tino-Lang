@@ -445,6 +445,9 @@ pub fn verify(
         if clauses_value(clauses, &cmap, &mut cs_site, &v, &by_goal, &env_c)
             != Some(true)
         {
+            if ents.is_empty() {
+                return Err(format!("obligation of '{loc} is not covered"));
+            }
             return Err(format!("obligation of '{loc}: clause is not proven"));
         }
     }

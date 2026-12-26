@@ -292,6 +292,20 @@ class TestMutaciones(RustBase):
         self.assertIsNotNone(tino_verifier.verify(
             cert, open(src, "rb").read(), bytes(malo)))
 
+    def test_sitio_sin_cobertura(self):
+        # Sin ninguna entrada para un sitio, la razon es la de la
+        # seccion 5 del RFC para sitios sin bloque.
+        src, exe, cert = self._preparar()
+        roto = drop_entries(cert, lambda b: b.startswith("site call f"))
+        cert_p = self.escribir("sin-cobertura.cert", roto)
+        rc, _o, err = run([self.verify, cert_p, src, exe])
+        self.assertEqual(rc, 1)
+        self.assertIn("is not covered", err)
+        razon = tino_verifier.verify(
+            roto, open(src, "rb").read(), open(exe, "rb").read())
+        self.assertIsNotNone(razon)
+        self.assertIn("is not covered", razon)
+
     def test_finproof_pelado(self):
         src, exe, cert_r, rc, err = self.compilar_rust(FINPROOF)
         self.assertEqual(rc, 0, err)
