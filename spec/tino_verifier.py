@@ -239,6 +239,36 @@ def _typeof(node, env, V):
     if k == "call":
         f = node.get("f") or {}
         if f.get("k") == "var":
+            nm = f["name"]
+            if nm not in V.funcs and nm not in env \
+                    and nm in ts.CONC_BUILTINS:
+                cargs = node.get("args", [])
+                if nm == "channel":
+                    return {"k": "chan", "elem": ts.t_any()}
+                if nm in ("send", "set"):
+                    return ts.t_none()
+                if nm == "recv" and cargs:
+                    r = ts.resolve(_typeof(cargs[0], env, V), V.aliases)
+                    return r["elem"] if r.get("k") == "chan" else ts.t_any()
+                if nm == "shared" and cargs:
+                    return {"k": "shared",
+                            "elem": _typeof(cargs[0], env, V)}
+                if nm == "permit" and cargs:
+                    r = ts.resolve(_typeof(cargs[0], env, V), V.aliases)
+                    if r.get("k") == "shared":
+                        return {"k": "permit", "elem": r["elem"]}
+                    return ts.t_any()
+                if nm == "reclaim" and cargs:
+                    r = ts.resolve(_typeof(cargs[0], env, V), V.aliases)
+                    if r.get("k") == "permit":
+                        return {"k": "shared", "elem": r["elem"]}
+                    return ts.t_any()
+                if nm == "get" and cargs:
+                    r = ts.resolve(_typeof(cargs[0], env, V), V.aliases)
+                    if r.get("k") in ("shared", "permit"):
+                        return r["elem"]
+                    return ts.t_any()
+                return ts.t_any()
             fd = V.funcs.get(f["name"])
             if fd is not None:
                 return fd["ret"] if fd.get("ret") is not None else ts.t_none()

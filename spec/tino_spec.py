@@ -1044,6 +1044,11 @@ class Parser:
         if t[0] == "op" and t[1] == "(":
             if ((self.peek()[0] == "id" and self.peek(1)[0] == "op"
                  and self.peek(1)[1] == ":")
+                    or (self.peek()[0] == "id"
+                        and self.peek()[1] == "change"
+                        and self.peek(1)[0] == "id"
+                        and self.peek(2)[0] == "op"
+                        and self.peek(2)[1] == ":")
                     or (self.peek()[0] == "op" and self.peek()[1] == ")"
                         and self.peek(1)[0] == "op"
                         and self.peek(1)[1] == ":")):
