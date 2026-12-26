@@ -1,6 +1,6 @@
 # RFC 0005 — Contratos demostrables en las firmas
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** la sintaxis y la semántica de `requires`/`ensures` en las firmas de función, el fragmento demostrable de predicados, el demostrador que decide las obligaciones (llamada y retorno) y sus errores. Cierra la frontera abierta por el 0003 §"Fronteras" (`requires`/`ensures` en firmas → 0005) y diseña lo que el 0001 §7.1 dejó propuesto. Seguridad en la interfaz: **o se demuestra o no compila; los contratos nunca se revisan en ejecución** (0000 §1).
 
