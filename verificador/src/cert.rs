@@ -402,6 +402,9 @@ pub fn verify(
         if paths.len() > 1 {
             return Err(format!("obligation of '{loc}: invalid path"));
         }
+        if ents.iter().any(|e| e.ctx != site.ctx) {
+            return Err(format!("obligation of '{loc}: invalid path"));
+        }
         let cert_path: Option<Vec<String>> =
             paths.iter().next().cloned();
         let (mut cs_site, env_site) = replay(site, &items, &v, cert_path.as_ref())

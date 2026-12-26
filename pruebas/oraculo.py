@@ -19,6 +19,17 @@ SPEC = os.path.join(REPO, "spec", "tino_spec.py")
 CORPUS = os.path.join(HERE, "oraculo")
 BIN = os.path.join(REPO, "compilador", "target", "debug", "tino")
 
+def _find_verifier():
+    for prof in ("release", "debug"):
+        cand = os.path.join(REPO, "verificador", "target", prof,
+                            "tino-verify")
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+VERIFY_BIN = _find_verifier()
+
 
 def run(cmd, cwd=None):
     p = subprocess.run(cmd, capture_output=True, timeout=60, cwd=cwd)
@@ -71,11 +82,43 @@ def main():
                               f"-- stdout oraculo --\n{s_out}"
                               f"-- stderr binario --\n{r_err}"
                               f"-- stderr oraculo --\n{s_err}")
+                    # RFC 0006: nucleo del certificado identico entre
+                    # espec y compilador, y tino-verify lo acepta.
+                    cert_rust = exe + ".tinocert"
+                    cert_spec = os.path.join(tmp, "spec.cert")
+                    run([sys.executable, SPEC, rel, "--emit-cert",
+                         cert_spec], cwd=REPO)
+
+                    def nucleo(ruta):
+                        with open(ruta) as fh:
+                            return [ln for ln in fh.read().splitlines()
+                                    if not ln.startswith("target-sha256 ")]
+
+                    if not os.path.exists(cert_rust) \
+                            or not os.path.exists(cert_spec):
+                        ok = False
+                        detail += "\nfalta certificado (compilador o espec)"
+                    elif nucleo(cert_rust) != nucleo(cert_spec):
+                        ok = False
+                        detail += "\nnucleo del certificado difiere del espec"
+                    elif VERIFY_BIN is not None:
+                        for vargs in ([cert_rust, path, exe],
+                                      [cert_spec, path]):
+                            _vo, v_err, v_code = run(
+                                [VERIFY_BIN] + vargs, cwd=REPO)
+                            if v_code != 0:
+                                ok = False
+                                detail += (f"\ntino-verify exit={v_code}: "
+                                           f"{v_err}")
+                                break
             if ok:
                 print(f"  {name}: OK")
             else:
                 print(f"  {name}: FALLO\n{detail}")
                 fails.append(name)
+    if VERIFY_BIN is None:
+        print("  (tino-verify no encontrado: se omite su aceptación; "
+              "construyelo con cargo build --release en verificador/)")
     print(f"\nprogramas: {len(programs)} | correctos: "
           f"{len(programs) - len(fails)} | fallos: {len(fails)}")
     if fails:

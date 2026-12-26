@@ -1937,6 +1937,8 @@ def verify(cert_text, source_bytes, target_bytes=None):
         _paths = {tuple(e["path"]) for e in ents}
         if len(_paths) > 1:
             return f"obligation of '{loc}: invalid path"
+        if any(e["ctx"] != site["ctx"] for e in ents):
+            return f"obligation of '{loc}: invalid path"
         site = dict(site)
         site["path"] = list(next(iter(_paths))) if _paths else None
         try:
