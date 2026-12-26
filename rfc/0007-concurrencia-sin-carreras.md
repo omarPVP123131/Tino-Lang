@@ -1,6 +1,6 @@
 # RFC 0007 — Concurrencia sin carreras
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** el modelo de concurrencia del lenguaje — tareas lanzadas con `spawn`, canales tipados con transferencia por movimiento (`send`/`recv`), bloques compartidos con permiso de dueño lineal (`Shared`/`Permit`) —, su análisis estático de linealidad y movimiento, el scheduler cooperativo determinista de la primera versión y la evolución declarada a hilos del sistema, y cómo se relacionan con los contratos (0005) y el certificado (0006). Cierra la promesa del 0000 («concurrencia sin carreras desde el inicio») y la del 0001 §6 («compartir solo con permiso comprobable»), y responde en la parte de concurrencia a la hipótesis (b) de la tesis («seguridad de memoria y de concurrencia demostrable»). Seguridad en la interfaz: **ningún dato se comparte sin capacidad única comprobable, y el certificado sigue obligando en cada tarea**.
 
