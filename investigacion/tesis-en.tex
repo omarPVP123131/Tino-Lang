@@ -153,16 +153,40 @@ Hoare logic becomes a product, not just paper.
 
 \subsection{Compilation certificates (proof-carrying code)}
 
-The compiler produces, alongside the binary, a certificate $\pi$ that ties the
-binary to the rules of its RFCs; an independent verifier, written against the
-rules, validates $\pi$ before the binary can be executed.
+The compiler always emits, next to the binary, a certificate $\pi$ that binds
+the exact source and the exact ELF by SHA-256. Every contract obligation,
+when proved, leaves one entry: the goal of the clause leaf, the hypotheses
+used (clauses, path decisions, intervals and finite sets) and non-negative
+integer Farkas weights such that the combination cancels every atom and
+leaves a strictly negative right-hand side --- a contradiction over
+$\mathbb{Q}$ checkable with integer arithmetic alone (128-bit integers,
+capped at 48 rows and 12 atoms per entry).
+
+The verifier is independent of the compiler (its own lexer and parser, no
+prover) and believes nothing from the producer: it re-derives the hypotheses
+by replaying the control flow up to each entry's site, and requires every
+hypothesis to be grounded in the source, every obligation site to have its
+clause proved, and the weights to close the contradiction; SHA-256 binds
+source, certificate and target. Verified execution is mandatory:
+\texttt{tino run} compiles, verifies and only then execs, replacing the
+process image; \texttt{tino install} writes a single self-verifying file
+(verifier template, payload, certificate and source, closed by a 56-byte
+footer) whose launcher verifies before launching the payload from an
+anonymous descriptor.
+
+\textbf{Honest scope:} the certificate transfers trust in the contract
+obligations and in the identity of the artifacts out of the compiler; it
+does not prove that the ELF implements the source --- that correctness still
+rests on the compiler.
 
 \textbf{Why:} it resolves the circular trust ``the compiler says it does what it
 says''. \emph{Known prior work:} proof-carrying code (Necula) and certifying
 compilers (Leroy) already establish that verifying the \emph{receiver} suffices to
 not trust the producer (see section~\ref{estado}). Tino's twist: \emph{mandatory
 always-on} verification, per binary, on a system without kernel changes --- the
-engineering question of R3.
+engineering question of R3. Validated on the 89-program corpus: the compiler's
+certificate core is byte-identical to the reference interpreter's, and the
+verifier rejects mutations of the certificate, the source and the target.
 
 \section{Exploration lines with higher mathematics}
 \label{exploracion}
@@ -303,9 +327,9 @@ RFC & Mathematical content & Expected result \\
 \end{tabular}
 \end{center}
 
-Status (December 21, 2026): RFCs 0000--0005 are implemented with their tests
-green (compiler–interpreter oracle, mutation testing, and probe battery);
-0006--0007 are planned.
+Status (December 21, 2026): RFCs 0000--0006 are implemented with their tests
+green (compiler–interpreter oracle, certificate cross-checks, mutation testing, and probe battery);
+0007 is planned.
 
 \section{Consolidated design decisions}
 
@@ -314,7 +338,9 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
 \begin{itemize}
   \item \textbf{Certificate:} verifying launcher --- the file you execute validates
         the certificate with the independent verifier before launching;
-        \texttt{tino run} and \texttt{tino install} always verify.
+        \texttt{tino run} and \texttt{tino install} always verify. Witnesses are Farkas combinations checked
+        arithmetically, hypotheses are re-derived from the source, and the
+        binding is by SHA-256.
   \item \textbf{Concurrency:} hybrid from the first version --- ownership
         permissions for sharing memory and channels for messaging.
   \item \textbf{Modules:} \texttt{use "path.tino"}; no package manager and no

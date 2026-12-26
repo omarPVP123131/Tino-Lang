@@ -155,16 +155,42 @@ donde la lógica de Hoare se vuelve producto, no solo papel.
 
 \subsection{Certificados de compilación (proof-carrying code)}
 
-El compilador produce, junto al binario, un certificado $\pi$ que liga el binario a
-las reglas de sus RFC; un verificador independiente del compilador, escrito contra
-las reglas, valida $\pi$ antes de que el binario pueda ejecutarse.
+El compilador emite siempre, junto al binario, un certificado $\pi$ que liga
+por SHA-256 la fuente exacta y el ELF exacto. Cada obligación de contrato,
+al demostrarse, deja una entrada: la meta de la hoja de la cláusula, las
+hipótesis utilizadas (cláusulas, decisiones del camino, intervalos y
+conjuntos finitos) y unos pesos enteros no negativos de Farkas tales que la
+combinación cancela cada átomo y deja un lado derecho estrictamente
+negativo — una contradicción sobre $\mathbb{Q}$ comprobable solo con
+aritmética entera (enteros de 128 bits, con topes de 48 renglones y 12
+átomos por entrada).
+
+El verificador es independiente del compilador (lexer y parser propios, sin
+demostrador) y no cree nada del productor: re-deriva las hipótesis
+reproduciendo el flujo de control hasta el sitio de cada entrada y exige
+que toda hipótesis esté fundamentada en la fuente, que todo sitio de
+obligación tenga su cláusula demostrada y que los pesos cierren la
+contradicción; SHA-256 liga fuente, certificado y destino. La ejecución
+verificada es obligatoria: \texttt{tino run} compila, verifica y solo
+entonces ejecuta reemplazando la imagen del proceso, y \texttt{tino install}
+escribe un único archivo autoverificable (plantilla verificadora, payload,
+certificado y fuente, cerrados por un pie de 56 bytes) cuyo lanzador verifica
+antes de lanzar el payload desde un descriptor anónimo.
+
+\textbf{Alcance honesto:} el certificado transfiere fuera del compilador la
+confianza en las obligaciones de contrato y en la identidad de los
+artefactos; no demuestra que el ELF implemente a la fuente: esa corrección
+sigue descansando en el compilador.
 
 \textbf{Por qué:} resuelve la confianza circular ``el compilador dice que hace lo que
 dice''. \emph{Trabajo previo conocido:} proof-carrying code (Necula) y compiladores
 certificadores (Leroy) ya establecen que basta verificar el \emph{receptor} para no
 confiar en el productor (ver sección~\ref{estado}). La vuelta de tuerca de Tino:
 verificación \emph{obligatoria siempre}, por binario, en un sistema sin tocar el
-kernel — la pregunta de ingeniería de R3.
+kernel — la pregunta de ingeniería de R3. Validado en el corpus de 89 programas:
+el núcleo del certificado del compilador es byte-idéntico al del intérprete de
+referencia y el verificador rechaza mutaciones del certificado, la fuente y el
+destino.
 
 \section{Líneas de exploración con matemática superior}
 \label{exploracion}
@@ -306,16 +332,18 @@ RFC & Contenido matemático & Resultado esperado \\
 \end{tabular}
 \end{center}
 
-Estado (21 de diciembre de 2026): los RFC 0000--0005 están implementados y
-con sus pruebas en verde (oráculo compilador–intérprete, prueba de mutación
-y batería de sondas); 0006--0007 están planeados.
+Estado (21 de diciembre de 2026): los RFC 0000--0006 están implementados y
+con sus pruebas en verde (oráculo compilador–intérprete con chequeo cruzado de certificados, prueba de mutación
+y batería de sondas); el 0007 está planeado.
 
 \section{Decisiones de diseño consolidadas}
 
 Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en los RFC:
 
 \begin{itemize}
-  \item \textbf{Certificado:} lanzador verificador — el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; \texttt{tino run} e \texttt{tino install} siempre verifican.
+  \item \textbf{Certificado:} lanzador verificador — el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; \texttt{tino run} e \texttt{tino install} siempre verifican. Los testigos son combinaciones de Farkas
+        verificadas solo aritméticamente, las hipótesis se re-derivan desde la
+        fuente y la ligadura es por SHA-256.
   \item \textbf{Concurrencia:} híbrido desde la primera versión — permisos de dueño para compartir memoria y canales para mensajería.
   \item \textbf{Módulos:} \texttt{use "ruta.tino"}; sin gestor de paquetes y sin red.
   \item \textbf{Funciones anónimas:} literales sin nombre (misma forma que una definición, sin \texttt{fn} ni flechas) — decisión delegada al criterio de ``mejor lenguaje''.
