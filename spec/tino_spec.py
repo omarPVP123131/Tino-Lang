@@ -1700,6 +1700,7 @@ def check_fundef(fd, funcs, aliases, statics):
         CHECK["blocks"][0].add(pr["name"])
         CHECK["locals"].add(pr["name"])
     CHECK["cs"] = cp_init_fundef_cs(fd, aliases)
+    _cert_ctx_push(fd.get("name", "?"))
     CHECK["fn"] = {"fd": fd, "name": fd["name"],
                    "ensures": fd.get("ensures", [])}
     try:
@@ -1718,8 +1719,12 @@ def check_fundef(fd, funcs, aliases, statics):
                 CHECK["cs"] = CHECK["cs_end"]
             _rf, _rfin, _rlen = cp_implicit_result(
                 fd, ret_ty, CHECK["cs"], aliases)
-            _st = cp_prove_ensures(fd, CHECK["cs"], aliases,
-                                   _rf, _rfin, _rlen)
+            _cert_site_push("return", fd["name"], fd["line"], fd["col"])
+            try:
+                _st = cp_prove_ensures(fd, CHECK["cs"], aliases,
+                                       _rf, _rfin, _rlen)
+            finally:
+                _cert_site_pop()
             if _st is False:
                 raise StaticError(
                     f"'ensures' of '{fd['name']}' is provably false at "
@@ -1734,6 +1739,7 @@ def check_fundef(fd, funcs, aliases, statics):
                     help="return a value that provably satisfies it, "
                          "or strengthen 'requires'")
     finally:
+        _cert_ctx_pop()
         ck_restore(snap)
 
 
@@ -1921,19 +1927,22 @@ def check_stmt(st, aliases, statics):
             return union_node(then_ty, else_ty)
         pre_cs = cp_copy_cs(CHECK["cs"])
         cs_then = cp_copy_cs(pre_cs)
-        cp_apply_branch(cs_then, st["cond"], True, aliases)
+        cp_apply_branch(cs_then, st["cond"], True, aliases,
+                        f"if:{st['line']}:T")
         CHECK["cs"] = cs_then
         then_ty = check_block(st["then"], aliases, statics)
         end_then = CHECK.get("cs_end") or cs_then
         then_ret = returns_always(st["then"])
         if st["else_"] is None:
             fall_cs = cp_copy_cs(pre_cs)
-            cp_apply_branch(fall_cs, st["cond"], False, aliases)
+            cp_apply_branch(fall_cs, st["cond"], False, aliases,
+                            f"if:{st['line']}:F")
             _states = [fall_cs] if then_ret else [end_then, fall_cs]
             CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
             return t_none()
         cs_else = cp_copy_cs(pre_cs)
-        cp_apply_branch(cs_else, st["cond"], False, aliases)
+        cp_apply_branch(cs_else, st["cond"], False, aliases,
+                        f"if:{st['line']}:F")
         CHECK["cs"] = cs_else
         else_ty = check_block(st["else_"], aliases, statics)
         end_else = CHECK.get("cs_end") or cs_else
@@ -1962,6 +1971,8 @@ def check_stmt(st, aliases, statics):
             for _v in assigned:
                 cp_reset_var(entry_cs, _v)
             cp_set_loop_var(entry_cs, st["var"], elem, aliases)
+            if "path" in entry_cs:
+                entry_cs["path"].append(f"loop:{st['line']}:in")
             CHECK["cs"] = entry_cs
         snap_t = CHECK["types"]
         snap_m = CHECK["mut"]
@@ -1993,7 +2004,8 @@ def check_stmt(st, aliases, statics):
             entry_cs = cp_copy_cs(pre_cs)
             for _v in assigned:
                 cp_reset_var(entry_cs, _v)
-            cp_apply_branch(entry_cs, st["cond"], True, aliases)
+            cp_apply_branch(entry_cs, st["cond"], True, aliases,
+                            f"while:{st['line']}:in")
             CHECK["cs"] = entry_cs
         CHECK["loop"] += 1
         try:
@@ -2014,6 +2026,8 @@ def check_stmt(st, aliases, statics):
             entry_cs = cp_copy_cs(pre_cs)
             for _v in assigned:
                 cp_reset_var(entry_cs, _v)
+            if "path" in entry_cs:
+                entry_cs["path"].append(f"loop:{st['line']}:in")
             CHECK["cs"] = entry_cs
         CHECK["loop"] += 1
         try:
@@ -2054,8 +2068,12 @@ def check_stmt(st, aliases, statics):
                 _rf = cp_int_form(_e, CHECK["cs"], aliases)
                 _rfin = cp_finset_body(_e, CHECK["cs"], aliases)
                 _rlen = cp_len_interval(_e, CHECK["cs"], aliases)
-            _st = cp_prove_ensures(_fn["fd"], CHECK["cs"], aliases,
-                                   _rf, _rfin, _rlen)
+            _cert_site_push("return", _fn["name"], st["line"], st["col"])
+            try:
+                _st = cp_prove_ensures(_fn["fd"], CHECK["cs"], aliases,
+                                       _rf, _rfin, _rlen)
+            finally:
+                _cert_site_pop()
             if _st is False:
                 raise StaticError(
                     f"'ensures' of '{_fn['name']}' is provably false "
@@ -2164,9 +2182,12 @@ def check_cases(st, aliases, statics):
         if CHECK.get("cs") is not None else None
     end_states = []
     try:
-        for arm in st["arms"]:
+        for _ai, arm in enumerate(st["arms"]):
             if pre_cs is not None:
                 CHECK["cs"] = cp_copy_cs(pre_cs)
+                if "path" in CHECK["cs"]:
+                    CHECK["cs"]["path"].append(
+                        f"cases:{st['line']}:{_ai}")
             vt = check_block(arm["body"], aliases, statics)
             if pre_cs is not None:
                 end_states.append(
@@ -2176,6 +2197,9 @@ def check_cases(st, aliases, statics):
         if other is not None:
             if pre_cs is not None:
                 CHECK["cs"] = cp_copy_cs(pre_cs)
+                if "path" in CHECK["cs"]:
+                    CHECK["cs"]["path"].append(
+                        f"cases:{st['line']}:{len(st['arms'])}")
             vt = check_block(other, aliases, statics)
             if pre_cs is not None:
                 end_states.append(
@@ -2217,19 +2241,22 @@ def check_if_expr(e, aliases, statics):
         return union_node(then_ty, else_ty)
     pre_cs = cp_copy_cs(CHECK["cs"])
     cs_then = cp_copy_cs(pre_cs)
-    cp_apply_branch(cs_then, e["cond"], True, aliases)
+    cp_apply_branch(cs_then, e["cond"], True, aliases,
+                    f"if:{e['line']}:T")
     CHECK["cs"] = cs_then
     then_ty = check_block(e["then"], aliases, statics)
     end_then = CHECK.get("cs_end") or cs_then
     then_ret = returns_always(e["then"])
     if e["else_"] is None:
         fall_cs = cp_copy_cs(pre_cs)
-        cp_apply_branch(fall_cs, e["cond"], False, aliases)
+        cp_apply_branch(fall_cs, e["cond"], False, aliases,
+                        f"if:{e['line']}:F")
         _states = [fall_cs] if then_ret else [end_then, fall_cs]
         CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
         return t_none()
     cs_else = cp_copy_cs(pre_cs)
-    cp_apply_branch(cs_else, e["cond"], False, aliases)
+    cp_apply_branch(cs_else, e["cond"], False, aliases,
+                    f"if:{e['line']}:F")
     CHECK["cs"] = cs_else
     else_ty = check_block(e["else_"], aliases, statics)
     end_else = CHECK.get("cs_end") or cs_else
@@ -2326,8 +2353,12 @@ def check_call(e, aliases, statics):
         if r == "unknown":
             a["guard"] = want
     if contracted_fd is not None and CHECK.get("cs") is not None:
-        _st = cp_prove_call(contracted_fd, e["args"], CHECK["cs"],
-                            aliases)
+        _cert_site_push("call", fname, e["f"]["line"], e["f"]["col"])
+        try:
+            _st = cp_prove_call(contracted_fd, e["args"], CHECK["cs"],
+                                aliases)
+        finally:
+            _cert_site_pop()
         if _st is False:
             raise StaticError(
                 f"'requires' of '{fname}' is provably false here",
@@ -2807,26 +2838,35 @@ def _cp_chk(v):
 
 
 def cp_new_cs():
-    return {"atoms": {}, "counter": 0, "forms": {}, "viv": {},
-            "decl_iv": {}, "fin": {}, "decl_fin": {}, "cons": [],
-            "len_entry": {}, "entry_atoms": {}, "atom_param": {},
-            "entry_fin": {}, "len_atoms": {}, "lens": {}}
+    cs = {"atoms": {}, "counter": 0, "forms": {}, "viv": {},
+          "decl_iv": {}, "fin": {}, "decl_fin": {}, "cons": [],
+          "len_entry": {}, "entry_atoms": {}, "atom_param": {},
+          "entry_fin": {}, "len_atoms": {}, "lens": {},
+          "opaque_of": {}, "opaque_ver": {}}
+    if _CERT_ON:
+        cs["path"] = []
+    return cs
 
 
 def cp_copy_cs(cs):
     if cs is None:
         return None
-    return {"atoms": dict(cs["atoms"]), "counter": cs["counter"],
-            "forms": {k: {"c": dict(f["c"]), "k": f["k"], "e": f["e"]}
-                      for k, f in cs["forms"].items()},
-            "viv": dict(cs["viv"]), "decl_iv": dict(cs["decl_iv"]),
-            "fin": dict(cs["fin"]), "decl_fin": dict(cs["decl_fin"]),
-            "cons": list(cs["cons"]), "len_entry": dict(cs["len_entry"]),
-            "entry_atoms": dict(cs["entry_atoms"]),
-            "atom_param": dict(cs["atom_param"]),
-            "entry_fin": dict(cs["entry_fin"]),
-            "len_atoms": dict(cs["len_atoms"]),
-            "lens": dict(cs["lens"])}
+    res = {"atoms": dict(cs["atoms"]), "counter": cs["counter"],
+           "forms": {k: {"c": dict(f["c"]), "k": f["k"], "e": f["e"]}
+                     for k, f in cs["forms"].items()},
+           "viv": dict(cs["viv"]), "decl_iv": dict(cs["decl_iv"]),
+           "fin": dict(cs["fin"]), "decl_fin": dict(cs["decl_fin"]),
+           "cons": list(cs["cons"]), "len_entry": dict(cs["len_entry"]),
+           "entry_atoms": dict(cs["entry_atoms"]),
+           "atom_param": dict(cs["atom_param"]),
+           "entry_fin": dict(cs["entry_fin"]),
+           "len_atoms": dict(cs["len_atoms"]),
+           "lens": dict(cs["lens"]),
+           "opaque_of": dict(cs["opaque_of"]),
+           "opaque_ver": dict(cs["opaque_ver"])}
+    if "path" in cs:
+        res["path"] = list(cs["path"])
+    return res
 
 
 # ---------------- intervalos (extremos en Z o None = abierto)
@@ -3146,12 +3186,16 @@ def cp_fsub(a, b):
     return cp_fadd(a, cp_fscale(b, -1))
 
 
-def cp_opaque(cs, iv):
+def cp_opaque(cs, iv, varname=None):
     if cs is None:
         return {"c": {}, "k": 0, "e": (None, None)}
     at = f"o{cs['counter']}"
     cs["counter"] += 1
     cs["atoms"][at] = iv
+    if varname is not None:
+        ver = cs["opaque_ver"].get(varname, 0)
+        cs["opaque_ver"][varname] = ver + 1
+        cs["opaque_of"][at] = (varname, ver)
     return {"c": {at: 1}, "k": 0, "e": (0, 0)}
 
 
@@ -3265,7 +3309,7 @@ def _cp_int_form(node, cs, aliases):
             iv = cs["viv"][node["name"]]
         else:
             iv = cp_interval_type(node.get("ty"), aliases)
-        return cp_opaque(cs, iv)
+        return cp_opaque(cs, iv, node["name"])
     if k == "neg":
         return cp_fscale(_cp_int_form(node["a"], cs, aliases), -1)
     if k == "bin" and node["op"] in ("+", "-", "*"):
@@ -3391,13 +3435,522 @@ def _cp_form_plus(f, delta):
     return {"c": dict(f["c"]), "k": f["k"] + delta, "e": f["e"]}
 
 
+# ---------------- certificado (RFC 0006): registro de testigos ----------------
+_CERT_ON = False
+_CERT_SITES = []
+_CERT_ENTRIES = []
+_CERT_CTX = []
+_CERT_TEXT = None
+_CERT_I128 = (1 << 127) - 1
+
+
+def _gcd2(a, b):
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def _cert_begin():
+    global _CERT_TEXT
+    if _CERT_SITES:
+        del _CERT_SITES[:]
+    if _CERT_ENTRIES:
+        del _CERT_ENTRIES[:]
+    if _CERT_CTX:
+        del _CERT_CTX[:]
+    _CERT_TEXT = None
+
+
+def _cert_ctx_push(name):
+    if _CERT_ON:
+        _CERT_CTX.append(name)
+
+
+def _cert_ctx_pop():
+    if _CERT_ON and _CERT_CTX:
+        _CERT_CTX.pop()
+
+
+def _cert_site_push(kind, name, line, col):
+    if not _CERT_ON:
+        return
+    cs = CHECK.get("cs")
+    path = list(cs["path"]) if cs is not None and "path" in cs else []
+    ctx = _CERT_CTX[-1] if _CERT_CTX else "top"
+    _CERT_SITES.append({"kind": kind, "name": name, "line": line,
+                        "col": col, "ctx": ctx, "path": path})
+
+
+def _cert_site_pop():
+    if _CERT_ON and _CERT_SITES:
+        _CERT_SITES.pop()
+
+
+def _cert_canon(coeffs, rhs):
+    items = [(a, Fraction(v)) for a, v in coeffs.items() if v != 0]
+    r = Fraction(rhs)
+    lcm = 1
+    for _a, c in items:
+        lcm = lcm * c.denominator // _gcd2(lcm, c.denominator)
+    lcm = lcm * r.denominator // _gcd2(lcm, r.denominator)
+    ints = [(a, int(c * lcm)) for a, c in items]
+    ri = int(r * lcm)
+    g = 0
+    for _a, v in ints:
+        g = _gcd2(g, abs(v))
+    g = _gcd2(g, abs(ri))
+    if g > 1:
+        ints = [(a, v // g) for a, v in ints]
+        ri //= g
+    return (dict(ints), ri)
+
+
+def _cert_finset_of(at, cs, fin_extra):
+    if fin_extra and at in fin_extra and fin_extra[at] is not None:
+        return fin_extra[at]
+    if cs is None:
+        return None
+    if at.startswith("b:"):
+        nm = at[2:]
+        if nm.startswith("old:"):
+            return cs["entry_fin"].get(nm[4:])
+        return cs["fin"].get(nm)
+    if at.startswith("p:"):
+        return cs["entry_fin"].get(at[2:])
+    _ov = cs["opaque_of"].get(at)
+    if _ov is not None:
+        return cs["fin"].get(_ov[0])
+    return cs["fin"].get(at)
+
+
+def _cert_tracked_fm(rows, vars_set):
+    """Como _cp_fm pero siguiendo los pesos de cada fila. Devuelve los
+    pesos de una fila constante negativa, o None si es factible."""
+    n = len(rows)
+    cur = []
+    for idx, (c, r) in enumerate(rows):
+        w = [Fraction(0)] * n
+        w[idx] = Fraction(1)
+        cur.append((dict(c), r, w))
+    for v in sorted(vars_set):
+        pos, neg, zero = [], [], []
+        for item in cur:
+            cv = item[0].get(v, 0)
+            if cv > 0:
+                pos.append(item)
+            elif cv < 0:
+                neg.append(item)
+            else:
+                zero.append(item)
+        new = list(zero)
+        for pc, pr, pw in pos:
+            ap = pc[v]
+            for nc, nr, nw in neg:
+                an = nc[v]
+                mp = -an
+                mn = ap
+                c = {}
+                for key in set(pc) | set(nc):
+                    if key == v:
+                        continue
+                    val = mp * pc.get(key, 0) + mn * nc.get(key, 0)
+                    if val:
+                        if abs(val.numerator) > _CP_FMCAP \
+                                or val.denominator > _CP_FMCAP:
+                            raise _CpCap()
+                        c[key] = val
+                rhs = mp * pr + mn * nr
+                if abs(rhs.numerator) > _CP_FMCAP \
+                        or rhs.denominator > _CP_FMCAP:
+                    raise _CpCap()
+                new.append((c, rhs,
+                            [mp * a + mn * b for a, b in zip(pw, nw)]))
+                if len(new) > 2048:
+                    raise _CpCap()
+        cur = new
+    for c, r, w in cur:
+        if not c and r < 0:
+            return w
+    return None
+
+
+def _cert_entry(goal_form, cons, cs, fin_extra):
+    """Entrada Farkas canonica para (goal_form <= 0) contra cons, o None
+    si el sistema de emision no es infactible. Lanza StaticError si los
+    pesos no caben en la aritmetica del verificador (RFC 0006, sec. 2)."""
+    site = _CERT_SITES[-1]
+    err = []
+
+    def form_row(f):
+        coeffs = dict(f["c"])
+        elo, ehi = f["e"]
+        if (elo, ehi) != (0, 0):
+            eid = f"e{len(err)}"
+            err.append((eid, elo, ehi))
+            coeffs[eid] = coeffs.get(eid, 0) + 1
+        return (coeffs, -f["k"])
+
+    hyp_forms = [(origin, form_row(f)) for (f, origin) in (cons or [])]
+    grow = form_row(goal_form)
+    vars_set = set(grow[0])
+    for _o, (c, _r) in hyp_forms:
+        vars_set.update(c)
+    eps_ids = {eid for (eid, _lo, _hi) in err}
+    rows = [(origin, c, r) for origin, (c, r) in hyp_forms]
+    for at in sorted(vars_set):
+        if at in eps_ids:
+            continue
+        iv = cs["atoms"].get(at, (None, None)) if cs is not None \
+            else (None, None)
+        if iv[1] is not None:
+            rows.append((f"interval:{at}", {at: 1}, iv[1]))
+        if iv[0] is not None:
+            rows.append((f"interval:{at}", {at: -1}, -iv[0]))
+    for at in sorted(vars_set):
+        if at in eps_ids:
+            continue
+        fs = _cert_finset_of(at, cs, fin_extra)
+        if not fs:
+            continue
+        vals = []
+        ok = True
+        for v in fs:
+            if isinstance(v, bool):
+                vals.append(1 if v else 0)
+            elif isinstance(v, int):
+                vals.append(v)
+            else:
+                ok = False
+                break
+        if not ok or not vals:
+            continue
+        rows.append((f"fin:{at}", {at: 1}, max(vals)))
+        rows.append((f"fin:{at}", {at: -1}, -min(vals)))
+    for (eid, elo, ehi) in err:
+        if ehi is not None:
+            rows.append((f"eps:{eid}", {eid: 1}, ehi))
+        if elo is not None:
+            rows.append((f"eps:{eid}", {eid: -1}, -elo))
+    seen = set()
+    hyp_rows = []
+    for origin, c, r in rows:
+        cc, rr = _cert_canon(c, r)
+        key = (tuple(sorted(cc.items())), rr)
+        if key in seen:
+            continue
+        seen.add(key)
+        hyp_rows.append((origin, cc, rr))
+    goal_row = _cert_canon(grow[0], grow[1])
+    fm_rows = [({a: Fraction(v) for a, v in c.items()}, Fraction(r))
+               for (_o, c, r) in hyp_rows]
+    fm_rows.append(({a: Fraction(v) for a, v in goal_row[0].items()},
+                    Fraction(goal_row[1])))
+    try:
+        w = _cert_tracked_fm(fm_rows, vars_set)
+    except _CpCap:
+        raise StaticError("certificate exceeds verifier bounds",
+                          site["line"], site["col"], 1,
+                          help="simplify the contracts so their proofs "
+                               "fit the verifier limits")
+    if w is None:
+        return None
+    order_w = [w[-1]] + list(w[:-1])
+    lcm = 1
+    for x in order_w:
+        lcm = lcm * x.denominator // _gcd2(lcm, x.denominator)
+    ints = [int(x * lcm) for x in order_w]
+    g = 0
+    for v in ints:
+        g = _gcd2(g, abs(v))
+    if g > 1:
+        ints = [v // g for v in ints]
+    if ints[0] <= 0 or any(v < 0 for v in ints):
+        return None
+    eps_map = {}
+    op_map = {}
+
+    def rename(at):
+        if at in eps_ids:
+            if at not in eps_map:
+                eps_map[at] = len(eps_map)
+            return f"e{eps_map[at]}"
+        if cs is not None and at in cs["opaque_of"]:
+            vn, ver = cs["opaque_of"][at]
+            return f"{vn}${ver}"
+        if at.startswith("o") and at[1:].isdigit():
+            if at not in op_map:
+                op_map[at] = len(op_map)
+            return f"o${op_map[at]}"
+        if at.startswith("p:"):
+            return "old:" + at[2:]
+        if at.startswith("b:"):
+            return at[2:]
+        return at
+
+    def ren_row(row):
+        c, r = row
+        return ({rename(a): v for a, v in c.items()}, r)
+
+    goal_r = ren_row(goal_row)
+    hyps_r = []
+    for origin, c, r in hyp_rows:
+        o2 = origin
+        for pre in ("interval:", "fin:", "eps:"):
+            if o2.startswith(pre):
+                o2 = pre + rename(o2[len(pre):])
+                break
+        hyps_r.append((o2, ren_row((c, r))))
+    seq = [goal_r] + [row for (_o, row) in hyps_r]
+    accs = {}
+    acc_r = 0
+    bad = False
+    for idx, (c, r) in enumerate(seq):
+        wgt = ints[idx]
+        if abs(wgt) > _CERT_I128:
+            bad = True
+            break
+        for a, v in c.items():
+            p = wgt * v
+            if abs(p) > _CERT_I128:
+                bad = True
+                break
+            accs[a] = accs.get(a, 0) + p
+            if abs(accs[a]) > _CERT_I128:
+                bad = True
+                break
+        if bad:
+            break
+        pr = wgt * r
+        if abs(pr) > _CERT_I128:
+            bad = True
+            break
+        acc_r += pr
+        if abs(acc_r) > _CERT_I128:
+            bad = True
+            break
+    if bad:
+        raise StaticError("certificate exceeds verifier bounds",
+                          site["line"], site["col"], 1,
+                          help="simplify the contracts so their proofs "
+                               "fit the verifier limits")
+    return {"site": (site["kind"], site["name"], site["line"],
+                     site["col"]),
+            "ctx": site["ctx"], "path": list(site["path"]),
+            "goal": goal_r, "hyps": hyps_r, "weights": ints}
+
+
+def _cert_hook(goal_form, cons, cs, fin_extra):
+    if not _CERT_ON or not _CERT_SITES:
+        return
+    e = _cert_entry(goal_form, cons, cs, fin_extra)
+    if e is not None:
+        _CERT_ENTRIES.append(e)
+
+
+def _cert_bool_form(node, cmap):
+    k = node.get("k") if isinstance(node, dict) else None
+    if k == "lit":
+        v = node.get("v")
+        if v is True:
+            return cp_fconst(1)
+        if v is False:
+            return cp_fconst(0)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return cp_fconst(v)
+        return None
+    if k == "var":
+        nm = node["name"]
+        if nm == "result":
+            f = cmap.get("result_f")
+            if f is not None:
+                return cp_fcopy(f)
+            return {"c": {"result": 1}, "k": 0, "e": (0, 0)}
+        f = cmap.get("params_f", {}).get(nm)
+        if f is not None:
+            return cp_fcopy(f)
+        f = cmap.get("params_bf", {}).get(nm)
+        if f is not None:
+            return cp_fcopy(f)
+        return {"c": {f"b:{nm}": 1}, "k": 0, "e": (0, 0)}
+    if k == "old":
+        f = cmap.get("old_f", {}).get(node["name"])
+        if f is not None:
+            return cp_fcopy(f)
+        return {"c": {f"b:old:{node['name']}": 1}, "k": 0, "e": (0, 0)}
+    if k == "un" and node.get("op") == "not":
+        f = _cert_bool_form(node["a"], cmap)
+        return None if f is None else cp_fsub(cp_fconst(1), f)
+    if k == "neg":
+        f = _cert_bool_form(node["a"], cmap)
+        return None if f is None else cp_fscale(f, -1)
+    return cp_contract_int_form(node, cmap)
+
+
+def _cert_bool_expr_form(arg, cs, aliases):
+    k = arg.get("k") if isinstance(arg, dict) else None
+    if k == "lit":
+        v = arg.get("v")
+        if v is True:
+            return cp_fconst(1)
+        if v is False:
+            return cp_fconst(0)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return cp_fconst(v)
+        return None
+    if k == "var":
+        if cs is not None and arg["name"] in cs["forms"]:
+            return cp_fcopy(cs["forms"][arg["name"]])
+        return {"c": {f"b:{arg['name']}": 1}, "k": 0, "e": (0, 0)}
+    if k == "un" and arg.get("op") == "not":
+        f = _cert_bool_expr_form(arg["a"], cs, aliases)
+        return None if f is None else cp_fsub(cp_fconst(1), f)
+    if k == "neg":
+        f = _cert_bool_expr_form(arg["a"], cs, aliases)
+        return None if f is None else cp_fscale(f, -1)
+    return cp_int_form(arg, cs, aliases)
+
+
+def _cert_fin_cmp(fa, fb, op, t, cmap):
+    """Emite las entradas Farkas de una hoja decidida por conjuntos
+    finitos (sin FM en el productor original)."""
+    if not _CERT_ON or not _CERT_SITES or fa is None or fb is None:
+        return
+    cs = cmap.get("cs")
+    cons = cmap.get("cons", [])
+    fin_extra = {}
+    for at in list(fa["c"]) + list(fb["c"]):
+        if at == "result":
+            fin_extra[at] = cmap.get("result_fin")
+    D = cp_fsub(fa, fb)
+    nD = cp_fscale(D, -1)
+
+    def neg(X):
+        return _cp_form_plus(cp_fscale(X, -1), 1)
+
+    goals = []
+    if op == "<=":
+        goals = [neg(D)] if t else [D]
+    elif op == "<":
+        D1 = _cp_form_plus(D, 1)
+        goals = [neg(D1)] if t else [D1]
+    elif op == ">=":
+        goals = [neg(nD)] if t else [nD]
+    elif op == ">":
+        E1 = _cp_form_plus(nD, 1)
+        goals = [neg(E1)] if t else [E1]
+    elif op == "==":
+        goals = [neg(D), neg(nD)] if t else [("ref", D), ("ref", nD)]
+    elif op == "<>":
+        goals = [("ref", D), ("ref", nD)] if t else [neg(D), neg(nD)]
+    else:
+        return
+    for g in goals:
+        if isinstance(g, tuple):
+            e = _cert_entry(g[1], cons, cs, fin_extra)
+            if e is not None:
+                _CERT_ENTRIES.append(e)
+                break
+        else:
+            e = _cert_entry(g, cons, cs, fin_extra)
+            if e is not None:
+                _CERT_ENTRIES.append(e)
+
+
+
+def _cert_aux_cmap(cs, aliases):
+    return {"cs": cs, "aliases": aliases,
+            "params_f": dict(cs["forms"]) if cs is not None else {},
+            "params_fin": dict(cs["fin"]) if cs is not None else {},
+            "old_f": {},
+            "old_fin": dict(cs["entry_fin"]) if cs is not None else {},
+            "result_f": None, "result_fin": None,
+            "len_iv": dict(cs["len_entry"]) if cs is not None else {},
+            "len_form": {nm: {"c": {at: 1}, "k": 0, "e": (0, 0)}
+                         for nm, at in cs["len_atoms"].items()}
+            if cs is not None else {},
+            "result_len": (0, None),
+            "cons": list(cs["cons"]) if cs is not None else []}
+
+
+def _cert_aux_push(node, cs):
+    path = list(cs["path"]) if cs is not None and "path" in cs else []
+    ctx = _CERT_CTX[-1] if _CERT_CTX else "top"
+    a = node.get("a") or {}
+    nm = a["name"] if a.get("k") == "var" else "-"
+    _CERT_SITES.append({"kind": "finproof", "name": nm,
+                        "line": node.get("line", 1),
+                        "col": node.get("col", 1),
+                        "ctx": ctx, "path": path})
+
+
+def _cert_aux_cmp(fa, fb, op, t, node, cs, aliases):
+    if not _CERT_ON or _CERT_SITES or cs is None:
+        return
+    _cert_aux_push(node, cs)
+    try:
+        _cert_fin_cmp(fa, fb, op, t, _cert_aux_cmap(cs, aliases))
+    finally:
+        _CERT_SITES.pop()
+
+def _cert_row_text(row):
+    c, r = row
+    if not c:
+        return f"0 <= {r}"
+    terms = " ".join(f"{c[a]}*{a}" for a in sorted(c))
+    return f"{terms} <= {r}"
+
+
+def _cert_build(src_bytes):
+    global _CERT_TEXT
+    import hashlib
+    _seen = set()
+    _uniq = []
+    for e in _CERT_ENTRIES:
+        _gk = (tuple(sorted(e["goal"][0].items())), e["goal"][1])
+        _hk = tuple(sorted((o, tuple(sorted(r[0].items())), r[1])
+                            for o, r in e["hyps"]))
+        _kk = (e["site"], e["ctx"], tuple(e["path"]), _gk, _hk,
+               tuple(e["weights"]))
+        if _kk in _seen:
+            continue
+        _seen.add(_kk)
+        _uniq.append(e)
+    sites = {}
+    for e in _uniq:
+        sites.setdefault(e["site"], []).append(e)
+    keys = sorted(sites.keys(), key=lambda k: (k[2], k[3], k[0], k[1]))
+    lines = ["TINO-CERT-1",
+             f"source-sha256 {hashlib.sha256(src_bytes).hexdigest()}",
+             "target-sha256 none",
+             f"entries {len(_uniq)}"]
+    n = 0
+    for k in keys:
+        kind, name, ln, col = k
+        for e in sites[k]:
+            lines.append(f"entry e{n}")
+            n += 1
+            lines.append(f"site {kind} {name} {ln}:{col}")
+            lines.append("path " + e["ctx"]
+                         + "".join(" " + d for d in e["path"]))
+            lines.append("goal " + _cert_row_text(e["goal"]))
+            for origin, row in e["hyps"]:
+                lines.append(f"hyp {origin} {_cert_row_text(row)}")
+            lines.append("weights "
+                         + " ".join(str(w) for w in e["weights"]))
+    lines.append("end")
+    _CERT_TEXT = "\n".join(lines) + "\n"
+
+
 def cp_prove_le(E, cons, cs):
     """True: E<=0 demostrado. False: refutado. None: desconocido."""
+    plain = [f for (f, _o) in cons] if cons else []
     try:
         negE = _cp_form_plus(cp_fscale(E, -1), 1)
-        if not _cp_feasible(list(cons) + [negE], cs):
+        if not _cp_feasible(plain + [negE], cs):
+            _cert_hook(negE, cons, cs, None)
             return True
-        if not _cp_feasible(list(cons) + [E], cs):
+        if not _cp_feasible(plain + [E], cs):
+            _cert_hook(E, cons, cs, None)
             return False
         return None
     except (_CpCap, _CpSat):
@@ -3511,9 +4064,12 @@ def cp_bool_body(node, cs, aliases):
         ca = cp_cat(node["a"].get("ty"), aliases)
         cb = cp_cat(node["b"].get("ty"), aliases)
         if ca == "int" and cb == "int":
-            return cp_prove_cmp(cp_int_form(node["a"], cs, aliases),
-                                cp_int_form(node["b"], cs, aliases),
-                                node["op"], cons, cs)
+            _fa = cp_int_form(node["a"], cs, aliases)
+            _fb = cp_int_form(node["b"], cs, aliases)
+            _t = cp_prove_cmp(_fa, _fb, node["op"], cons, cs)
+            if _t is not None:
+                _cert_aux_cmp(_fa, _fb, node["op"], _t, node, cs, aliases)
+            return _t
         if node["op"] in ("==", "<>"):
             fa = cp_finset_body(node["a"], cs, aliases)
             fb = cp_finset_body(node["b"], cs, aliases)
@@ -3536,7 +4092,18 @@ def cp_bool_body(node, cs, aliases):
             t2 = cp_prove_cmp(f, cp_fconst(hi), "<=", cons, cs)
         except _CpSat:
             return None
-        return _cp_and3(t1, t2)
+        _t = _cp_and3(t1, t2)
+        if _t is not None and _CERT_ON and not _CERT_SITES and cs is not None:
+            _cert_aux_push(node, cs)
+            try:
+                _cmap = _cert_aux_cmap(cs, aliases)
+                if t1 is not None:
+                    _cert_fin_cmp(f, cp_fconst(lo), ">=", t1, _cmap)
+                if t2 is not None:
+                    _cert_fin_cmp(f, cp_fconst(hi), "<=", t2, _cmap)
+            finally:
+                _CERT_SITES.pop()
+        return _t
     return _cp_trit_of_set(cp_finset_type(node.get("ty"), aliases))
 
 
@@ -3650,12 +4217,24 @@ def cp_contract_bool(node, cmap):
     if k == "var":
         nm = node["name"]
         if nm == "result":
-            return _cp_trit_of_set(cmap.get("result_fin"))
+            t = _cp_trit_of_set(cmap.get("result_fin"))
+            if t is not None:
+                _cert_fin_cmp(_cert_bool_form(node, cmap), cp_fconst(1),
+                              "==", t, cmap)
+            return t
         if nm in cmap.get("params_fin", {}):
-            return _cp_trit_of_set(cmap["params_fin"][nm])
+            t = _cp_trit_of_set(cmap["params_fin"][nm])
+            if t is not None:
+                _cert_fin_cmp(_cert_bool_form(node, cmap), cp_fconst(1),
+                              "==", t, cmap)
+            return t
         return _cp_trit_of_set(cp_contract_finset(node, cmap))
     if k == "old":
-        return _cp_trit_of_set(cmap.get("old_fin", {}).get(node["name"]))
+        t = _cp_trit_of_set(cmap.get("old_fin", {}).get(node["name"]))
+        if t is not None:
+            _cert_fin_cmp(_cert_bool_form(node, cmap), cp_fconst(1),
+                          "==", t, cmap)
+        return t
     if k == "un" and node["op"] == "not":
         return _cp_flip3(cp_contract_bool(node["a"], cmap))
     if k == "bin" and node["op"] in ("and", "or"):
@@ -3677,6 +4256,11 @@ def cp_contract_bool(node, cmap):
             res = {(x == y) for x in fa for y in fb}
             r = True if res == {True} else False if res == {False} \
                 else None
+            if r is not None:
+                _cert_fin_cmp(_cert_bool_form(node["a"], cmap),
+                              _cert_bool_form(node["b"], cmap),
+                              node["op"],
+                              (not r) if node["op"] == "<>" else r, cmap)
             return (not r) if (node["op"] == "<>" and r is not None) \
                 else r
         return None
@@ -3910,7 +4494,7 @@ def cp_set_var(name, expr, expr_ty, declared_ty, subset_yes, aliases):
         f = cp_int_form(expr, cs, aliases)
         fi = cp_form_interval(f, cs)
         viv = cp_iv_inter(fi, decl_iv)
-        cs["forms"][name] = f if subset_yes else cp_opaque(cs, viv)
+        cs["forms"][name] = f if subset_yes else cp_opaque(cs, viv, name)
         cs["viv"][name] = viv
         cs["decl_iv"][name] = decl_iv
         cs["fin"].pop(name, None)
@@ -3952,7 +4536,7 @@ def cp_reset_var(cs, name):
         return
     if name in cs["decl_iv"]:
         iv = cs["decl_iv"][name]
-        cs["forms"][name] = cp_opaque(cs, iv)
+        cs["forms"][name] = cp_opaque(cs, iv, name)
         cs["viv"][name] = iv
     if name in cs["decl_fin"]:
         cs["fin"][name] = cs["decl_fin"][name]
@@ -3964,7 +4548,7 @@ def cp_set_loop_var(cs, name, elem_ty, aliases):
     cat = cp_cat(elem_ty, aliases)
     if cat == "int":
         iv = cp_interval_type(elem_ty, aliases)
-        cs["forms"][name] = cp_opaque(cs, iv)
+        cs["forms"][name] = cp_opaque(cs, iv, name)
         cs["viv"][name] = iv
         cs["decl_iv"][name] = iv
     elif cat in _CP_FINCATS:
@@ -3981,6 +4565,10 @@ def cp_merge_many(states, pre, aliases):
         for at, iv in s["atoms"].items():
             res["atoms"][at] = iv
         res["counter"] = max(res["counter"], s["counter"])
+        res["opaque_of"].update(s["opaque_of"])
+        for _vn, _vc in s["opaque_ver"].items():
+            res["opaque_ver"][_vn] = max(
+                res["opaque_ver"].get(_vn, 0), _vc)
     for nm in list(pre["forms"].keys()):
         fl = [s["forms"].get(nm) for s in states]
         vl = [s["viv"].get(nm, pre["viv"].get(nm)) for s in states]
@@ -3994,7 +4582,7 @@ def cp_merge_many(states, pre, aliases):
                     hull = v if hull is None else cp_iv_hull(hull, v)
             if hull is None:
                 hull = pre["viv"].get(nm, (None, None))
-            res["forms"][nm] = cp_opaque(res, hull)
+            res["forms"][nm] = cp_opaque(res, hull, nm)
             res["viv"][nm] = hull
     if len(states) == 1:
         res["cons"] = list(states[0]["cons"])
@@ -4017,10 +4605,14 @@ def cp_merge_many(states, pre, aliases):
     return res
 
 
-def cp_apply_branch(cs, cond, pol, aliases):
+def cp_apply_branch(cs, cond, pol, aliases, dec=None):
     def ff(e):
         return cp_int_form(e, cs, aliases)
-    cs["cons"] = list(cs["cons"]) + cp_extract_cons(cond, ff, aliases, pol)
+    cs["cons"] = list(cs["cons"]) + [
+        (f, "branch:%d:%s" % (cond.get("line", 1), "T" if pol else "F"))
+        for f in cp_extract_cons(cond, ff, aliases, pol)]
+    if dec is not None and "path" in cs:
+        cs["path"].append(dec)
     cp_refine_viv(cs, [(cond, pol)], aliases)
     cp_refine_fin_from(cs, cond, pol, aliases)
 
@@ -4100,8 +4692,8 @@ def cp_init_fundef_cs(fd, aliases):
             "result_len": (0, None), "cons": []}
     cons = []
     for cl in fd.get("requires", []):
-        cons += cp_extract_cons(cl, lambda e: cp_contract_int_form(e, cmap),
-                                aliases, True)
+        cons += [(f, "clause:" + fd["name"]) for f in cp_extract_cons(
+            cl, lambda e: cp_contract_int_form(e, cmap), aliases, True)]
     cs["cons"] = cons
     cp_refine_viv(cs, [(cl, True) for cl in fd.get("requires", [])],
                   aliases)
@@ -4123,7 +4715,7 @@ def cp_init_fnlit_cs(e, outer_cs, outer_t, aliases):
         if outer_cs is not None and nm in outer_cs["forms"]:
             iv = outer_cs["viv"].get(
                 nm, cp_form_interval(outer_cs["forms"][nm], outer_cs))
-            cs["forms"][nm] = cp_opaque(cs, iv)
+            cs["forms"][nm] = cp_opaque(cs, iv, nm)
             cs["viv"][nm] = iv
             cs["decl_iv"][nm] = outer_cs["decl_iv"].get(nm, iv)
         elif outer_cs is not None and nm in outer_cs["fin"]:
@@ -4136,6 +4728,9 @@ def cp_init_fnlit_cs(e, outer_cs, outer_t, aliases):
             cs["len_atoms"][nm] = _at
         if outer_cs is not None and nm in outer_cs["lens"]:
             cs["lens"][nm] = outer_cs["lens"][nm]
+    if "path" in cs and outer_cs is not None and "path" in outer_cs:
+        cs["path"] = list(outer_cs["path"]) + [
+            f"fnlit:{e.get('line', 1)}"]
     return cs
 
 
@@ -4153,6 +4748,10 @@ def cp_prove_call(fd, argnodes, cs, aliases):
             "params_fin": params_fin, "old_f": {}, "old_fin": {},
             "result_f": None, "result_fin": None, "len_iv": len_iv,
             "result_len": (0, None), "cons": list(cs["cons"])}
+    if _CERT_ON:
+        cmap["params_bf"] = {
+            prm["name"]: _cert_bool_expr_form(arg, cs, aliases)
+            for prm, arg in zip(fd["params"], argnodes)}
     return cp_prove_clauses(fd.get("requires", []), cmap)
 
 
@@ -5109,6 +5708,8 @@ def run_source(src, filename="program.tino"):
                 help="Tino source must be UTF-8 encoded (RFC 0002, section 2)")
             return [], [render_static(err, filename, disp)], [], 2
     src_lines = src.split("\n")
+    if _CERT_ON:
+        _cert_begin()
     statics = []
     items = []
     try:
@@ -5186,6 +5787,13 @@ def run_source(src, filename="program.tino"):
             except StaticError as e:
                 statics.append(e)
 
+    if not statics and _CERT_ON:
+        try:
+            _cert_build(src.encode("utf-8") if isinstance(src, str)
+                        else src)
+        except StaticError as e:
+            statics.append(e)
+
     if statics:
         rendered = [render_static(e, filename, src_lines) for e in statics]
         return [], rendered, [], 2
@@ -5214,12 +5822,50 @@ def run_source(src, filename="program.tino"):
 
 
 def main(argv):
-    if len(argv) < 2:
-        print("usage: tino_spec.py <file.tino>", file=sys.stderr)
+    emit_cert = None
+    verify_path = None
+    files = []
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--emit-cert" and i + 1 < len(argv):
+            emit_cert = argv[i + 1]
+            i += 2
+        elif a == "--verify" and i + 1 < len(argv):
+            verify_path = argv[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            print("usage: tino_spec.py [--emit-cert PATH] [--verify PATH] "
+                  "<file.tino>", file=sys.stderr)
+            return 2
+        else:
+            files.append(a)
+            i += 1
+    if len(files) != 1:
+        print("usage: tino_spec.py [--emit-cert PATH] [--verify PATH] "
+              "<file.tino>", file=sys.stderr)
         return 2
-    path = argv[1]
+    path = files[0]
     with open(path, "rb") as fh:
         src = fh.read()
+    if verify_path is not None:
+        import tino_verifier
+        try:
+            with open(verify_path, "rb") as fh:
+                cert_b = fh.read()
+        except OSError as ex:
+            print(f"error: cannot read {verify_path}: {ex.strerror or ex}",
+                  file=sys.stderr)
+            return 1
+        reason = tino_verifier.verify(
+            cert_b.decode("utf-8", errors="replace"), src, None)
+        if reason is not None:
+            print(f"error: certificate does not verify: {reason}",
+                  file=sys.stderr)
+            return 1
+    global _CERT_ON
+    if emit_cert is not None:
+        _CERT_ON = True
     results, statics, runtime_errs, code = run_source(src, path)
     for s in statics:
         print(s, file=sys.stderr)
@@ -5227,6 +5873,9 @@ def main(argv):
         print(r, file=sys.stderr)
     for line in results:
         print(line)
+    if emit_cert is not None and code != 2 and _CERT_TEXT is not None:
+        with open(emit_cert, "w", encoding="utf-8") as fh:
+            fh.write(_CERT_TEXT)
     return code
 
 
