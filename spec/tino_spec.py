@@ -2810,7 +2810,7 @@ def cp_new_cs():
     return {"atoms": {}, "counter": 0, "forms": {}, "viv": {},
             "decl_iv": {}, "fin": {}, "decl_fin": {}, "cons": [],
             "len_entry": {}, "entry_atoms": {}, "atom_param": {},
-            "entry_fin": {}}
+            "entry_fin": {}, "len_atoms": {}, "lens": {}}
 
 
 def cp_copy_cs(cs):
@@ -2824,7 +2824,9 @@ def cp_copy_cs(cs):
             "cons": list(cs["cons"]), "len_entry": dict(cs["len_entry"]),
             "entry_atoms": dict(cs["entry_atoms"]),
             "atom_param": dict(cs["atom_param"]),
-            "entry_fin": dict(cs["entry_fin"])}
+            "entry_fin": dict(cs["entry_fin"]),
+            "len_atoms": dict(cs["len_atoms"]),
+            "lens": dict(cs["lens"])}
 
 
 # ---------------- intervalos (extremos en Z o None = abierto)
@@ -3192,6 +3194,8 @@ def cp_len_interval(node, cs, aliases):
     if k == "lit" and isinstance(node["v"], str):
         n = len(node["v"])
         return (n, n)
+    if k == "var" and cs is not None and node["name"] in cs["lens"]:
+        return cs["lens"][node["name"]]
     if k == "var" and cs is not None and node["name"] in cs["len_entry"]:
         return cs["len_entry"][node["name"]]
     if k == "old" and cs is not None and node["name"] in cs["len_entry"]:
@@ -3569,7 +3573,16 @@ def _cp_cif(node, cmap):
     if k == "neg":
         return cp_fscale(_cp_cif(node["a"], cmap), -1)
     if k == "field" and node.get("name") == "len":
-        return cp_opaque(cs, cp_contract_len(node["a"], cmap))
+        obj = node["a"]
+        _nm = None
+        if obj.get("k") == "var" and obj["name"] != "result":
+            _nm = obj["name"]
+        elif obj.get("k") == "old":
+            _nm = obj["name"]
+        _lf = cmap.get("len_form", {})
+        if _nm is not None and _nm in _lf:
+            return cp_fcopy(_lf[_nm])
+        return cp_opaque(cs, cp_contract_len(obj, cmap))
     if k == "bin" and node["op"] in ("+", "-", "*"):
         lf = _cp_cif(node["a"], cmap)
         rf = _cp_cif(node["b"], cmap)
@@ -3813,6 +3826,71 @@ def cp_refine_viv(cs, exprs, aliases):
             break
 
 
+def _cp_bool_conjuncts(node, pol, out):
+    if not isinstance(node, dict):
+        return
+    k = node.get("k")
+    if k == "bin" and node["op"] == "and" and pol:
+        _cp_bool_conjuncts(node["a"], True, out)
+        _cp_bool_conjuncts(node["b"], True, out)
+        return
+    if k == "bin" and node["op"] == "or" and not pol:
+        _cp_bool_conjuncts(node["a"], False, out)
+        _cp_bool_conjuncts(node["b"], False, out)
+        return
+    if k == "un" and node["op"] == "not":
+        _cp_bool_conjuncts(node["a"], not pol, out)
+        return
+    if k == "var":
+        out.append(("varbool", node, pol))
+        return
+    if k == "bin" and node["op"] in ("==", "<>"):
+        eff = (node["op"] == "==") == pol
+        out.append(("eq", node["a"], node["b"], eff))
+
+
+def cp_refine_fin_from(cs, expr, pol, aliases):
+    """Refina cs['fin'] con coyunturas Bool/atomos de un predicado."""
+    if cs is None:
+        return
+    items = []
+    _cp_bool_conjuncts(expr, pol, items)
+    if not items:
+        return
+    for _ in range(2):
+        changed = False
+        for item in items:
+            if item[0] == "varbool":
+                _k, node, want_true = item
+                nm = node.get("name")
+                if nm not in cs["fin"] or cs["fin"][nm] is None:
+                    continue
+                want = frozenset({True}) if want_true \
+                    else frozenset({False})
+                new = cs["fin"][nm] & want
+                if new != cs["fin"][nm]:
+                    cs["fin"][nm] = new
+                    changed = True
+            else:
+                _k, a, b, eff = item
+                for side, other in ((a, b), (b, a)):
+                    if side.get("k") != "var":
+                        continue
+                    nm = side["name"]
+                    if nm not in cs["fin"] or cs["fin"][nm] is None:
+                        continue
+                    ofs = cp_finset_body(other, cs, aliases)
+                    if ofs is None:
+                        continue
+                    new = (cs["fin"][nm] & ofs) if eff \
+                        else (cs["fin"][nm] - ofs)
+                    if new != cs["fin"][nm]:
+                        cs["fin"][nm] = new
+                        changed = True
+        if not changed:
+            break
+
+
 # ---------------- estado de flujo: altas, resets, fusiones, ramas
 
 def cp_set_var(name, expr, expr_ty, declared_ty, subset_yes, aliases):
@@ -3852,12 +3930,21 @@ def cp_set_var(name, expr, expr_ty, declared_ty, subset_yes, aliases):
         cs["forms"].pop(name, None)
         cs["viv"].pop(name, None)
         cs["decl_iv"].pop(name, None)
+    elif cat in ("list", "map", "text") \
+            or dcat in ("list", "map", "text"):
+        cs["lens"][name] = cp_len_interval(expr, cs, aliases)
+        cs["forms"].pop(name, None)
+        cs["viv"].pop(name, None)
+        cs["decl_iv"].pop(name, None)
+        cs["fin"].pop(name, None)
+        cs["decl_fin"].pop(name, None)
     else:
         cs["forms"].pop(name, None)
         cs["viv"].pop(name, None)
         cs["decl_iv"].pop(name, None)
         cs["fin"].pop(name, None)
         cs["decl_fin"].pop(name, None)
+        cs["lens"].pop(name, None)
 
 
 def cp_reset_var(cs, name):
@@ -3869,6 +3956,8 @@ def cp_reset_var(cs, name):
         cs["viv"][name] = iv
     if name in cs["decl_fin"]:
         cs["fin"][name] = cs["decl_fin"][name]
+    if name in cs["lens"]:
+        cs["lens"][name] = (0, None)
 
 
 def cp_set_loop_var(cs, name, elem_ty, aliases):
@@ -3882,6 +3971,8 @@ def cp_set_loop_var(cs, name, elem_ty, aliases):
         fs = cp_finset_type(elem_ty, aliases)
         cs["fin"][name] = fs
         cs["decl_fin"][name] = fs
+    elif cat in ("list", "map", "text"):
+        cs["lens"][name] = (0, None)
 
 
 def cp_merge_many(states, pre, aliases):
@@ -3916,6 +4007,13 @@ def cp_merge_many(states, pre, aliases):
             for v in vals:
                 u = u | v
             res["fin"][nm] = u
+    for nm in list(pre["lens"].keys()):
+        hull = None
+        for s_ in states:
+            v = s_["lens"].get(nm, pre["lens"][nm])
+            hull = v if hull is None else cp_iv_hull(hull, v)
+        if hull is not None:
+            res["lens"][nm] = hull
     return res
 
 
@@ -3924,6 +4022,7 @@ def cp_apply_branch(cs, cond, pol, aliases):
         return cp_int_form(e, cs, aliases)
     cs["cons"] = list(cs["cons"]) + cp_extract_cons(cond, ff, aliases, pol)
     cp_refine_viv(cs, [(cond, pol)], aliases)
+    cp_refine_fin_from(cs, cond, pol, aliases)
 
 
 def cp_assigned_vars(stmts):
@@ -3982,6 +4081,10 @@ def _cp_entry_maps(params, aliases, cs):
             params_fin[nm] = fs
         elif cat in ("list", "map", "text"):
             cs["len_entry"][nm] = (0, None)
+            cs["lens"][nm] = (0, None)
+            at = f"len:{nm}"
+            cs["atoms"][at] = (0, None)
+            cs["len_atoms"][nm] = at
     return params_f, params_fin
 
 
@@ -3992,6 +4095,8 @@ def cp_init_fundef_cs(fd, aliases):
             "params_fin": params_fin, "old_f": dict(params_f),
             "old_fin": dict(params_fin), "result_f": None,
             "result_fin": None, "len_iv": dict(cs["len_entry"]),
+            "len_form": {nm: {"c": {at: 1}, "k": 0, "e": (0, 0)}
+                         for nm, at in cs["len_atoms"].items()},
             "result_len": (0, None), "cons": []}
     cons = []
     for cl in fd.get("requires", []):
@@ -4000,6 +4105,11 @@ def cp_init_fundef_cs(fd, aliases):
     cs["cons"] = cons
     cp_refine_viv(cs, [(cl, True) for cl in fd.get("requires", [])],
                   aliases)
+    for cl in fd.get("requires", []):
+        cp_refine_fin_from(cs, cl, True, aliases)
+    for nm in cs["entry_fin"]:
+        if nm in cs["fin"]:
+            cs["entry_fin"][nm] = cs["fin"][nm]
     return cs
 
 
@@ -4021,6 +4131,11 @@ def cp_init_fnlit_cs(e, outer_cs, outer_t, aliases):
             cs["decl_fin"][nm] = outer_cs["decl_fin"].get(nm)
         if outer_cs is not None and nm in outer_cs["len_entry"]:
             cs["len_entry"][nm] = outer_cs["len_entry"][nm]
+            _at = f"len:{nm}"
+            cs["atoms"][_at] = outer_cs["len_entry"][nm]
+            cs["len_atoms"][nm] = _at
+        if outer_cs is not None and nm in outer_cs["lens"]:
+            cs["lens"][nm] = outer_cs["lens"][nm]
     return cs
 
 
@@ -4054,6 +4169,8 @@ def cp_prove_ensures(fd, cs, aliases, result_f, result_fin, result_len):
             "old_f": old_f, "old_fin": dict(cs["entry_fin"]),
             "result_f": result_f, "result_fin": result_fin,
             "len_iv": dict(cs["len_entry"]), "result_len": result_len,
+            "len_form": {nm: {"c": {at: 1}, "k": 0, "e": (0, 0)}
+                         for nm, at in cs["len_atoms"].items()},
             "cons": list(cs["cons"])}
     return cp_prove_clauses(fd.get("ensures", []), cmap)
 
@@ -4327,8 +4444,7 @@ def cp_validate_contracts(fd, funcs, aliases):
     for kind in ("requires", "ensures"):
         for clause in fd.get(kind, []):
             env = {nm: ty for nm, (ty, _ch) in params.items()}
-            if kind == "ensures":
-                env["result"] = ret_t
+            env["result"] = ret_t
             old_refs = CHECK["refs"]
             old_funcs = CHECK["funcs"]
             old_cs = CHECK.get("cs")
