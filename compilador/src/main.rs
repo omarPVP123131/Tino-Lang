@@ -3,13 +3,7 @@
 //! the output is a static x86-64 Linux ELF written by hand.
 //! Comments in Spanish, identifiers in English (P8).
 
-mod check;
-mod codegen;
-mod contract;
-mod lexer;
-mod parser;
-mod sha256;
-mod types;
+use tino::{check, codegen, contract};
 
 use std::process::exit;
 
