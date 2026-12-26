@@ -2,6 +2,7 @@
 //! errores por corrida (seccion 8) y mensajes identicos a spec/tino_spec.py.
 
 use crate::parser::{Item, Kind, Lit, Node};
+use crate::contract::{self, Cs};
 use crate::types::{
     self, choose_size, render as render_ty, resolve, subset3, Aliases, Trit, Ty,
 };
@@ -46,9 +47,10 @@ pub fn render(err: &StaticError, filename: &str, src_lines: &[&str]) -> String {
 }
 
 // 16 palabras del RFC 0001 §3 (0002 §1) + preludio no sombreable
-const RESERVED: [&str; 26] = [
+const RESERVED: [&str; 30] = [
     "if", "else", "each", "in", "while", "loop", "return", "stop", "skip",
     "change", "cases", "other", "where", "not", "and", "or",
+    "requires", "ensures", "result", "old",
     "true", "false", "none", "Int", "Real", "Bool", "Text", "Bytes", "Never",
     "Any",
 ];
@@ -61,6 +63,7 @@ struct Checker<'a> {
     aliases: &'a Aliases,
     atoms: &'a HashSet<String>,
     atom_ids: &'a HashMap<String, i64>,
+    atoms_rev: HashMap<i64, String>,
 }
 
 type Env = HashMap<String, Ty>;
@@ -79,6 +82,10 @@ pub struct FnInfo {
     pub params: Vec<crate::parser::Param>,
     pub ret: Ty,
     pub builtin_print: bool,
+    /// RFC 0005: clausulas de contrato (con tipos anotados al validar)
+    pub requires: Vec<Node>,
+    pub ensures: Vec<Node>,
+    pub result_bounds: Option<contract::Iv>,
 }
 
 /// Alcance del chequeo de funciones (secciones 2-5): tipos + permisos +
@@ -96,6 +103,13 @@ pub struct Scope {
     pub funcs: HashMap<String, FnInfo>,
     /// firmas de variables locales que valen funciones (literales)
     pub local_sigs: HashMap<String, Vec<crate::parser::Param>>,
+    /// RFC 0005: estado de flujo del demostrador (None fuera de funcion o
+    /// en la validacion de clausulas)
+    pub cs: Option<Cs>,
+    /// estado al final del ultimo bloque checado (para merges)
+    pub cs_end: Option<Cs>,
+    /// (nombre, ensures) de la funcion en curso, si hay
+    pub fn_ctx: Option<(String, Vec<Node>)>,
 }
 
 impl Scope {
@@ -123,7 +137,7 @@ impl Scope {
 
 /// RFC 0003 seccion 3: los tipos cuyo conjunto son enteros se ensanchan
 /// a Int (recursivo dentro de estructuras); el resto tal cual.
-fn widen(t: &Ty, aliases: &Aliases) -> Ty {
+pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     if is_intish(t, aliases) {
         return Ty::Base("Int".into());
     }
@@ -271,6 +285,14 @@ fn func_type_of(info: &FnInfo) -> Ty {
 }
 
 impl<'a> Checker<'a> {
+    fn ctx(&self) -> contract::Ctx<'_> {
+        contract::Ctx {
+            aliases: self.aliases,
+            atom_ids: self.atom_ids,
+            atoms_rev: &self.atoms_rev,
+        }
+    }
+
     fn check_type(
         &self,
         t: &Ty,
@@ -378,6 +400,21 @@ impl<'a> Checker<'a> {
                 Lit::Bytes(_) => Ty::Base("Bytes".into()),
                 Lit::None_ => Ty::None_,
             }),
+            Kind::Old(nm) => {
+                if let Some(t) = env.types.get(nm) {
+                    Ok(t.clone())
+                } else {
+                    let mut err = StaticError::new(
+                        format!("unknown name '{nm}'"),
+                        e.line,
+                        e.col,
+                        nm.len(),
+                    );
+                    err.help = Some(
+                        "declare it or check the spelling".to_string());
+                    Err(err)
+                }
+            }
             Kind::Var(name) => {
                 if let Some(t) = env.types.get(name) {
                     env.refs.insert(name.clone());
@@ -395,6 +432,19 @@ impl<'a> Checker<'a> {
                     return Err(err);
                 }
                 if let Some(info) = env.funcs.get(name) {
+                    // RFC 0005: funcion con contratos no vale como valor
+                    if !info.requires.is_empty() || !info.ensures.is_empty() {
+                        let mut err = StaticError::new(
+                            format!("function '{name}' has contracts and \
+                                     cannot be used as a value"),
+                            e.line,
+                            e.col,
+                            name.len(),
+                        );
+                        err.help = Some(format!(
+                            "call '{name}' by name, or remove its contracts"));
+                        return Err(err);
+                    }
                     return Ok(func_type_of(info));
                 }
                 if self.atoms.contains(name) {
@@ -766,11 +816,53 @@ impl<'a> Checker<'a> {
         if let Kind::If { cond, then, els, .. } = &e.kind {
             self.check_cond(cond, env, statics,
                             "'if' needs a Bool condition")?;
+            if env.cs.is_none() {
+                let then_ty = self.check_block(then, env, statics)?;
+                return match els {
+                    None => Ok(Ty::None_),
+                    Some(b) => {
+                        let else_ty = self.check_block(b, env, statics)?;
+                        Ok(Ty::union(then_ty, else_ty))
+                    }
+                };
+            }
+            // RFC 0005: flujo con ramas y fusión de estados
+            let ctx = self.ctx();
+            let pre = env.cs.clone().unwrap();
+            let mut cs_then = pre.clone();
+            contract::apply_branch(&mut cs_then, cond, true, (&env.types, &env.funcs), &ctx);
+            env.cs = Some(cs_then.clone());
             let then_ty = self.check_block(then, env, statics)?;
+            let end_then = env.cs_end.clone().unwrap_or_else(|| cs_then.clone());
+            let then_ret = returns_always(then);
             match els {
-                None => Ok(Ty::None_),
+                None => {
+                    let mut fall = pre.clone();
+                    contract::apply_branch(&mut fall, cond, false, (&env.types, &env.funcs), &ctx);
+                    let states = if then_ret {
+                        vec![fall]
+                    } else {
+                        vec![end_then, fall]
+                    };
+                    env.cs = Some(contract::merge_many(states, &pre));
+                    Ok(Ty::None_)
+                }
                 Some(b) => {
+                    let mut cs_else = pre.clone();
+                    contract::apply_branch(&mut cs_else, cond, false, (&env.types, &env.funcs), &ctx);
+                    env.cs = Some(cs_else.clone());
                     let else_ty = self.check_block(b, env, statics)?;
+                    let end_else =
+                        env.cs_end.clone().unwrap_or_else(|| cs_else.clone());
+                    let else_ret = returns_always(b);
+                    let states = if then_ret && !else_ret {
+                        vec![end_else]
+                    } else if else_ret && !then_ret {
+                        vec![end_then]
+                    } else {
+                        vec![end_then, end_else]
+                    };
+                    env.cs = Some(contract::merge_many(states, &pre));
                     Ok(Ty::union(then_ty, else_ty))
                 }
             }
@@ -788,7 +880,26 @@ impl<'a> Checker<'a> {
         env: &mut Scope,
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
-        let tf = self.check_expr(f, env, statics)?;
+        // RFC 0005: llamada por nombre a funcion con 'requires' no pasa
+        // por el caso Var (quedaria prohibida como valor); se anota la
+        // obligacion y se prueba tras checar los argumentos
+        let mut contracted: Option<FnInfo> = None;
+        let tf: Ty = match &f.kind {
+            Kind::Var(nm) if !env.types.contains_key(nm) => {
+                match env.funcs.get(nm) {
+                    Some(info) if !info.builtin_print => {
+                        let t = func_type_of(info);
+                        f.ty.replace(Some(t.clone()));
+                        if !info.requires.is_empty() {
+                            contracted = Some(info.clone());
+                        }
+                        t
+                    }
+                    _ => self.check_expr(f, env, statics)?,
+                }
+            }
+            _ => self.check_expr(f, env, statics)?,
+        };
         // print builtin: variadic, cada argumento debe ser imprimible
         if let Kind::Var(n) = &f.kind {
             let is_builtin = env.funcs.get(n)
@@ -853,6 +964,7 @@ impl<'a> Checker<'a> {
             a.change_sig.set(sc);
         }
         let mut seen_change: HashSet<String> = HashSet::new();
+        let mut change_resets: Vec<String> = Vec::new();
         for (i, (a, want)) in args.iter().zip(argtys.iter()).enumerate() {
             let ta = self.check_expr(a, env, statics)?;
             if a.change_arg.get() {
@@ -904,6 +1016,9 @@ impl<'a> Checker<'a> {
                             sp[i].name, render_ty(want, self.aliases, false)));
                         return Err(err);
                     }
+                    if i < sp.len() && sp[i].change {
+                        change_resets.push(nm.clone());
+                    }
                 }
             }
             match subset3(&ta, want, self.aliases) {
@@ -919,6 +1034,46 @@ impl<'a> Checker<'a> {
                     a.guard.replace(Some(want.clone()));
                 }
                 Trit::Yes => {}
+            }
+        }
+        // RFC 0005: probar el 'requires' del callee contra los argumentos
+        if let Some(info) = &contracted {
+            if env.cs.is_some() {
+                let ctx = self.ctx();
+                let proof = {
+                    let cs = env.cs.as_mut().unwrap();
+                    contract::prove_call(info, args, cs, (&env.types, &env.funcs), &ctx)
+                };
+                if proof == Some(false) {
+                    let mut err = StaticError::new(
+                        format!("'requires' of '{fname}' is provably \
+                                 false here"),
+                        f.line, f.col, fname.len(),
+                    );
+                    err.help = Some(
+                        "these argument values can never satisfy it"
+                            .to_string());
+                    return Err(err);
+                }
+                if proof.is_none() {
+                    let mut err = StaticError::new(
+                        format!("cannot prove 'requires' of '{fname}' at \
+                                 this call"),
+                        f.line, f.col, fname.len(),
+                    );
+                    err.help = Some(
+                        "make the argument values provably satisfy it: \
+                         narrow their types or values"
+                            .to_string());
+                    return Err(err);
+                }
+            }
+        }
+        // tras la llamada, todo 'change' vuelve a opaco
+        if env.cs.is_some() {
+            let cs = env.cs.as_mut().unwrap();
+            for nm in &change_resets {
+                contract::reset_var(cs, nm);
             }
         }
         Ok(ret)
@@ -942,6 +1097,8 @@ impl<'a> Checker<'a> {
         let outer_loop = env.loop_depth;
         let outer_ret = env.ret.take();
         let outer_infn = env.in_fn;
+        let outer_cs = env.cs.clone();
+        let outer_fn = env.fn_ctx.take();
         env.types = outer_t.clone();
         env.muts = outer_m.clone();
         env.local_sigs = outer_sigs.clone();
@@ -952,6 +1109,13 @@ impl<'a> Checker<'a> {
         env.loop_depth = 0;
         env.in_fn = true;
         env.ret = Some(ret.cloned().unwrap_or(Ty::None_));
+        // RFC 0005: estado fresco (los hechos exteriores llegan opacos)
+        {
+            let ctx = self.ctx();
+            env.cs = Some(contract::init_fnlit_cs(
+                params, outer_cs.as_ref(), &outer_t, &ctx));
+        }
+        env.fn_ctx = None;
         let mut result = Ok(Ty::None_);
         let mut seen: HashSet<String> = HashSet::new();
         for pr in params {
@@ -1018,11 +1182,16 @@ impl<'a> Checker<'a> {
         env.loop_depth = outer_loop;
         env.ret = outer_ret;
         env.in_fn = outer_infn;
+        env.cs = outer_cs;
+        env.fn_ctx = outer_fn;
         result.map(|_| {
             let mut info = FnInfo {
                 params: params.to_vec(),
                 ret: ret.cloned().unwrap_or(Ty::None_),
                 builtin_print: false,
+                requires: vec![],
+                ensures: vec![],
+                result_bounds: None,
             };
             info.params = params.to_vec();
             func_type_of(&info)
@@ -1038,7 +1207,9 @@ impl<'a> Checker<'a> {
     ) -> Result<HashMap<String, FnInfo>, StaticError> {
         let mut funcs: HashMap<String, FnInfo> = HashMap::new();
         for it in items {
-            if let Item::Fundef { name, params, ret, line, col, len, .. } = it
+            if let Item::Fundef {
+                name, params, ret, line, col, len, requires, ensures, ..
+            } = it
             {
                 if funcs.contains_key(name) {
                     let mut err = StaticError::new(
@@ -1069,6 +1240,9 @@ impl<'a> Checker<'a> {
                     params: params.clone(),
                     ret: ret.clone().unwrap_or(Ty::None_),
                     builtin_print: false,
+                    requires: requires.clone(),
+                    ensures: ensures.clone(),
+                    result_bounds: None,
                 });
             }
         }
@@ -1077,6 +1251,9 @@ impl<'a> Checker<'a> {
                 params: vec![],
                 ret: Ty::None_,
                 builtin_print: true,
+                requires: vec![],
+                ensures: vec![],
+                result_bounds: None,
             });
         }
         // forma de main
@@ -1109,7 +1286,75 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // RFC 0005: contratos de cada función (tipado, fragmento, cotas)
+        let mut fnames: Vec<String> = Vec::new();
+        for it in items {
+            if let Item::Fundef { name, .. } = it {
+                fnames.push(name.clone());
+            }
+        }
+        for nm in fnames {
+            let mut info = funcs[&nm].clone();
+            self.validate_contracts(&mut info, &funcs)?;
+            funcs.insert(nm, info);
+        }
         Ok(funcs)
+    }
+
+    /// RFC 0005: tipa y valida el fragmento de los contratos de una
+    /// función; anota `result_bounds` y los tipos de los nodos cláusula.
+    fn validate_contracts(
+        &self,
+        info: &mut FnInfo,
+        funcs: &HashMap<String, FnInfo>,
+    ) -> Result<(), StaticError> {
+        let ctx = self.ctx();
+        let mut params: HashMap<String, (Ty, bool)> = HashMap::new();
+        for p in &info.params {
+            params.insert(p.name.clone(), (p.ty.clone(), p.change));
+        }
+        let ret_t = info.ret.clone();
+        for kind_requires in [true, false] {
+            let nclauses = if kind_requires {
+                info.requires.len()
+            } else {
+                info.ensures.len()
+            };
+            for idx in 0..nclauses {
+                let clause: &Node = if kind_requires {
+                    &info.requires[idx]
+                } else {
+                    &info.ensures[idx]
+                };
+                let mut scope = Scope::empty();
+                scope.push_block();
+                for (pn, (pty, ch)) in &params {
+                    scope.types.insert(pn.clone(), pty.clone());
+                    scope.muts.insert(pn.clone(), Mut {
+                        change: *ch, loop_: false, param: true,
+                    });
+                }
+                scope.types.insert("result".to_string(), ret_t.clone());
+                scope.funcs = funcs.clone();
+                let mut scratch: Vec<StaticError> = Vec::new();
+                let t = self.check_expr(clause, &mut scope, &mut scratch)?;
+                let boolt = Ty::Base("Bool".to_string());
+                if subset3(&t, &boolt, self.aliases) != Trit::Yes {
+                    let kind =
+                        if kind_requires { "requires" } else { "ensures" };
+                    return Err(type_mismatch(
+                        clause, &t, &boolt, self.aliases,
+                        Some(format!("'{kind}' must be a Bool expression")),
+                    ));
+                }
+                contract::validate_clause_fragment(
+                    clause, kind_requires, &params, &ctx)?;
+            }
+        }
+        let bounds = contract::solve_result_bounds(
+            &info.params.clone(), &ret_t, &info.ensures.clone(), &ctx);
+        info.result_bounds = Some(bounds);
+        Ok(())
     }
 
     fn check_fundef(
@@ -1120,6 +1365,9 @@ impl<'a> Checker<'a> {
         body: &[Node],
         funcs: &HashMap<String, FnInfo>,
         statics: &mut Vec<StaticError>,
+        line: usize,
+        col: usize,
+        len: usize,
     ) -> Result<(), StaticError> {
         let _ = name;
         let mut env = Scope::empty();
@@ -1146,6 +1394,18 @@ impl<'a> Checker<'a> {
             env.blocks.last_mut().unwrap().insert(pr.name.clone());
             env.locals.insert(pr.name.clone());
         }
+        // RFC 0005: estado de flujo inicial desde la firma y el requires
+        let (req_clauses, ens_clauses) = match funcs.get(name) {
+            Some(info) => (info.requires.clone(), info.ensures.clone()),
+            None => (vec![], vec![]),
+        };
+        {
+            let ctx = self.ctx();
+            let cs0 =
+                contract::init_fundef_cs(params, &req_clauses, (&env.types, &env.funcs), &ctx);
+            env.cs = Some(cs0);
+        }
+        env.fn_ctx = Some((name.to_string(), ens_clauses.clone()));
         let ret_ty = self.check_block(body, &mut env, statics)?;
         if !returns_always(body) {
             let want = env.ret.clone().unwrap_or(Ty::None_);
@@ -1172,6 +1432,40 @@ impl<'a> Checker<'a> {
                 Trit::Yes => {}
             }
         }
+        // RFC 0005: obligación de ensures al retorno implícito
+        if !ens_clauses.is_empty() && !returns_always(body) {
+            let mut cs_use = match env.cs_end.take() {
+                Some(c) => c,
+                None => env.cs.clone().unwrap_or_default(),
+            };
+            let ctx = self.ctx();
+            let (rf, rfin, rlen) =
+                contract::implicit_result(body, &ret_ty, &mut cs_use, (&env.types, &env.funcs), &ctx);
+            let proof = contract::prove_ensures(
+                &ens_clauses, &mut cs_use, &ctx, &rf, &rfin, rlen);
+            if proof == Some(false) {
+                let mut err = StaticError::new(
+                    format!("'ensures' of '{name}' is provably false at \
+                             the end of the function"),
+                    line, col, len,
+                );
+                err.help = Some(
+                    "this return value can never satisfy it".to_string());
+                return Err(err);
+            }
+            if proof.is_none() {
+                let mut err = StaticError::new(
+                    format!("cannot prove 'ensures' of '{name}' at the \
+                             end of the function"),
+                    line, col, len,
+                );
+                err.help = Some(
+                    "return a value that provably satisfies it, or \
+                     strengthen 'requires'"
+                        .to_string());
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -1184,6 +1478,7 @@ impl<'a> Checker<'a> {
         let snap_t = env.types.clone();
         let snap_m = env.muts.clone();
         let snap_s = env.local_sigs.clone();
+        let snap_cs = env.cs.clone();
         env.push_block();
         let mut last_ty = Ty::None_;
         let mut res = Ok(());
@@ -1200,6 +1495,10 @@ impl<'a> Checker<'a> {
         env.types = snap_t;
         env.muts = snap_m;
         env.local_sigs = snap_s;
+        if snap_cs.is_some() {
+            env.cs_end = env.cs.clone();
+            env.cs = snap_cs;
+        }
         res?;
         Ok(last_ty)
     }
@@ -1214,7 +1513,8 @@ impl<'a> Checker<'a> {
             Kind::VarDecl { name, ty, init, len } => {
                 self.check_type(ty, statics)?;
                 let ti = self.check_expr(init, env, statics)?;
-                match subset3(&ti, ty, self.aliases) {
+                let r = subset3(&ti, ty, self.aliases);
+                match r {
                     Trit::No => {
                         return Err(type_mismatch(
                             init, &ti, ty, self.aliases,
@@ -1240,6 +1540,11 @@ impl<'a> Checker<'a> {
                     return Err(err);
                 }
                 env.declare(name, widen(ty, self.aliases), Mut::default());
+                {
+                    let ctx = self.ctx();
+                    contract::set_var(env, name, init, &ti, Some(ty),
+                                      r == Trit::Yes, &ctx);
+                }
                 Ok(Ty::None_)
             }
             Kind::Assign { name, path, init } => {
@@ -1251,6 +1556,9 @@ impl<'a> Checker<'a> {
                             params: params.clone(),
                             ret: ret.clone().unwrap_or(Ty::None_),
                             builtin_print: false,
+                            requires: vec![],
+                            ensures: vec![],
+                            result_bounds: None,
                         };
                         env.declare(name, func_type_of(&info),
                                     Mut::default());
@@ -1286,7 +1594,8 @@ impl<'a> Checker<'a> {
                         want = self.path_target_type(
                             path, &want, st.line, st.col, env, statics)?;
                     }
-                    match subset3(&ti, &want, self.aliases) {
+                    let r = subset3(&ti, &want, self.aliases);
+                    match r {
                         Trit::No => {
                             return Err(type_mismatch(
                                 init, &ti, &want, self.aliases,
@@ -1297,6 +1606,11 @@ impl<'a> Checker<'a> {
                             init.guard.replace(Some(want.clone()));
                         }
                         Trit::Yes => {}
+                    }
+                    if path.is_empty() {
+                        let ctx = self.ctx();
+                        contract::set_var(env, name, init, &ti, None,
+                                          r == Trit::Yes, &ctx);
                     }
                     return Ok(Ty::None_);
                 }
@@ -1312,6 +1626,10 @@ impl<'a> Checker<'a> {
                 }
                 // declaracion implicita con inferencia
                 env.declare(name, widen(&ti, self.aliases), Mut::default());
+                {
+                    let ctx = self.ctx();
+                    contract::set_var(env, name, init, &ti, None, true, &ctx);
+                }
                 // la variable vale una funcion: conservar su firma
                 if let Kind::Fnlit { params, .. } = &init.kind {
                     env.local_sigs.insert(name.clone(), params.clone());
@@ -1345,6 +1663,21 @@ impl<'a> Checker<'a> {
                         return Err(err);
                     }
                 };
+                let pre_cs = env.cs.clone();
+                let assigned = if pre_cs.is_some() {
+                    contract::assigned_vars(body)
+                } else {
+                    HashSet::new()
+                };
+                if let Some(pre) = &pre_cs {
+                    let mut entry = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut entry, v);
+                    }
+                    let ctx = self.ctx();
+                    contract::set_loop_var(&mut entry, var, &elem, &ctx);
+                    env.cs = Some(entry);
+                }
                 let snap_t = std::mem::take(&mut env.types);
                 let snap_m = std::mem::take(&mut env.muts);
                 env.types = snap_t.clone();
@@ -1358,22 +1691,71 @@ impl<'a> Checker<'a> {
                 env.loop_depth -= 1;
                 env.types = snap_t;
                 env.muts = snap_m;
+                if let Some(pre) = &pre_cs {
+                    let mut post = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut post, v);
+                    }
+                    env.cs = Some(post);
+                }
                 r?;
                 Ok(Ty::None_)
             }
             Kind::While { cond, body } => {
                 self.check_cond(cond, env, statics,
                                 "'while' needs a Bool condition")?;
+                let pre_cs = env.cs.clone();
+                let assigned = if pre_cs.is_some() {
+                    contract::assigned_vars(body)
+                } else {
+                    HashSet::new()
+                };
+                if let Some(pre) = &pre_cs {
+                    let mut entry = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut entry, v);
+                    }
+                    let ctx = self.ctx();
+                    contract::apply_branch(&mut entry, cond, true, (&env.types, &env.funcs), &ctx);
+                    env.cs = Some(entry);
+                }
                 env.loop_depth += 1;
                 let r = self.check_block(body, env, statics);
                 env.loop_depth -= 1;
+                if let Some(pre) = &pre_cs {
+                    let mut post = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut post, v);
+                    }
+                    env.cs = Some(post);
+                }
                 r?;
                 Ok(Ty::None_)
             }
             Kind::Loop { body } => {
+                let pre_cs = env.cs.clone();
+                let assigned = if pre_cs.is_some() {
+                    contract::assigned_vars(body)
+                } else {
+                    HashSet::new()
+                };
+                if let Some(pre) = &pre_cs {
+                    let mut entry = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut entry, v);
+                    }
+                    env.cs = Some(entry);
+                }
                 env.loop_depth += 1;
                 let r = self.check_block(body, env, statics);
                 env.loop_depth -= 1;
+                if let Some(pre) = &pre_cs {
+                    let mut post = pre.clone();
+                    for v in &assigned {
+                        contract::reset_var(&mut post, v);
+                    }
+                    env.cs = Some(post);
+                }
                 r?;
                 Ok(Ty::None_)
             }
@@ -1401,16 +1783,68 @@ impl<'a> Checker<'a> {
                 let te = self.check_expr(e, env, statics)?;
                 let want = env.ret.clone().unwrap_or(Ty::None_);
                 match subset3(&te, &want, self.aliases) {
-                    Trit::No => Err(type_mismatch(
-                        e, &te, &want, self.aliases,
-                        Some("the returned value does not fit the declared return type".to_string()),
-                    )),
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            e, &te, &want, self.aliases,
+                            Some("the returned value does not fit the declared return type".to_string()),
+                        ));
+                    }
                     Trit::Unknown => {
                         e.guard.replace(Some(want));
-                        Ok(Ty::None_)
                     }
-                    Trit::Yes => Ok(Ty::None_),
+                    Trit::Yes => {}
                 }
+                // RFC 0005: obligacion de ensures en este retorno
+                let obligation = match &env.fn_ctx {
+                    Some((fname, ensures))
+                        if !ensures.is_empty() && env.cs.is_some() =>
+                    {
+                        Some((fname.clone(), ensures.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((fname, ensures)) = obligation {
+                    let ctx = self.ctx();
+                    let proof = {
+                        let cs = env.cs.as_mut().unwrap();
+                        let (rf, rfin, rlen) =
+                            if matches!(&e.kind, Kind::Lit(Lit::None_)) {
+                                (None,
+                                 Some(vec![contract::FinVal::NoneVal]),
+                                 (Some(0), None))
+                            } else {
+                                (Some(contract::int_form(e, cs, (&env.types, &env.funcs), &ctx)),
+                                 contract::finset_body(e, cs, (&env.types, &env.funcs), &ctx),
+                                 contract::len_interval(e, cs))
+                            };
+                        contract::prove_ensures(
+                            &ensures, cs, &ctx, &rf, &rfin, rlen)
+                    };
+                    if proof == Some(false) {
+                        let mut err = StaticError::new(
+                            format!("'ensures' of '{fname}' is provably \
+                                     false at this return"),
+                            st.line, st.col, 6,
+                        );
+                        err.help = Some(
+                            "this return value can never satisfy it"
+                                .to_string());
+                        return Err(err);
+                    }
+                    if proof.is_none() {
+                        let mut err = StaticError::new(
+                            format!("cannot prove 'ensures' of '{fname}' \
+                                     at this return"),
+                            st.line, st.col, 6,
+                        );
+                        err.help = Some(
+                            "return a value that provably satisfies it, \
+                             or strengthen 'requires'"
+                                .to_string());
+                        return Err(err);
+                    }
+                }
+                Ok(Ty::None_)
             }
             _ => Err(StaticError::new(
                 format!("unsupported statement"),
@@ -1527,10 +1961,21 @@ impl<'a> Checker<'a> {
         }
         env.loop_depth += 1;
         let mut value: Option<Ty> = None;
+        // RFC 0005: cada brazo parte del estado previo; se funden los
+        // que no retornan siempre (como el 'if' de check_if_node)
+        let pre_cs = env.cs.clone();
+        let mut end_states: Vec<(Cs, bool)> = Vec::new();
         let mut res = Ok(());
         for arm in arms {
+            if let Some(pre) = &pre_cs {
+                env.cs = Some(pre.clone());
+            }
             match self.check_block(&arm.body, env, statics) {
                 Ok(v) => {
+                    if let Some(pre) = &pre_cs {
+                        let st = env.cs_end.clone().unwrap_or_else(|| pre.clone());
+                        end_states.push((st, returns_always(&arm.body)));
+                    }
                     value = Some(match value {
                         None => v,
                         Some(prev) => Ty::union(prev, v),
@@ -1544,8 +1989,16 @@ impl<'a> Checker<'a> {
         }
         if res.is_ok() {
             if let Some(o) = other {
+                if let Some(pre) = &pre_cs {
+                    env.cs = Some(pre.clone());
+                }
                 match self.check_block(o, env, statics) {
                     Ok(v) => {
+                        if let Some(pre) = &pre_cs {
+                            let st =
+                                env.cs_end.clone().unwrap_or_else(|| pre.clone());
+                            end_states.push((st, returns_always(o)));
+                        }
                         value = Some(match value {
                             None => v,
                             Some(prev) => Ty::union(prev, v),
@@ -1556,6 +2009,17 @@ impl<'a> Checker<'a> {
             }
         }
         env.loop_depth -= 1;
+        if let Some(pre) = &pre_cs {
+            let mut states: Vec<Cs> = end_states
+                .into_iter()
+                .filter(|(_, ret)| !ret)
+                .map(|(s, _)| s)
+                .collect();
+            if states.is_empty() {
+                states.push(pre.clone());
+            }
+            env.cs = Some(contract::merge_many(states, pre));
+        }
         res?;
         Ok(value.unwrap_or(Ty::None_))
     }
@@ -2053,10 +2517,15 @@ pub fn run(src: &str) -> Checked {
     }
 
     // pase 3: validar los tipos declarados (y sus predicados where)
+    let atoms_rev: HashMap<i64, String> = atom_ids
+        .iter()
+        .map(|(k, v)| (*v, k.clone()))
+        .collect();
     let checker = Checker {
         aliases: &aliases,
         atoms: &atoms,
         atom_ids: &atom_ids,
+        atoms_rev,
     };
     for it in &items {
         if let Item::Decl { ty, .. } = it {
@@ -2096,10 +2565,13 @@ pub fn run(src: &str) -> Checked {
     if statics.is_empty() {
         if let Some(funcs) = &funcs {
             for it in &items {
-                if let Item::Fundef { name, params, ret, body, .. } = it {
+                if let Item::Fundef {
+                    name, params, ret, body, line, col, len, ..
+                } = it
+                {
                     if let Err(e) = checker.check_fundef(
                         name, params, ret.as_ref(), body, funcs,
-                        &mut statics,
+                        &mut statics, *line, *col, *len,
                     ) {
                         statics.push(e);
                     }
@@ -2113,6 +2585,7 @@ pub fn run(src: &str) -> Checked {
     if statics.is_empty() && !has_main {
         let mut env = Scope::empty();
         env.push_block();
+        env.cs = Some(Cs::new());
         if let Some(f) = &funcs {
             env.funcs = f.clone();
         }

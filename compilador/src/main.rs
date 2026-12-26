@@ -5,6 +5,7 @@
 
 mod check;
 mod codegen;
+mod contract;
 mod lexer;
 mod parser;
 mod types;

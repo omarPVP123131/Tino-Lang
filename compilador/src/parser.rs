@@ -32,6 +32,7 @@ pub enum Kind {
     Un { a: Box<Node> },
     Neg { a: Box<Node> },
     In { a: Box<Node>, ty: Ty },
+    Old(String),
     Index { a: Box<Node>, idx: Box<Node> },
     Field { a: Box<Node>, name: String },
     Ctor { name: String, args: Vec<Arg> },
@@ -133,7 +134,8 @@ pub enum Item {
     Decl { name: String, ty: Ty, line: usize, col: usize },
     Expr(Node),
     Fundef { name: String, params: Vec<Param>, ret: Option<Ty>,
-             body: Vec<Node>, line: usize, col: usize, len: usize },
+             body: Vec<Node>, line: usize, col: usize, len: usize,
+             requires: Vec<Node>, ensures: Vec<Node> },
 }
 
 fn show_tok(t: &Token) -> String {
@@ -164,11 +166,13 @@ fn tok_len(t: &Token) -> usize {
 pub struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
+    // dentro de una clausula de contrato (RFC 0005): habilita old(p)
+    in_contract: bool,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token]) -> Parser<'a> {
-        Parser { toks, pos: 0 }
+        Parser { toks, pos: 0, in_contract: false }
     }
 
     fn peek(&self, off: usize) -> &Token {
@@ -414,6 +418,28 @@ impl<'a> Parser<'a> {
             return Err(self.err_here(
                 "expected an indented block after function header", &ind));
         }
+        // RFC 0005: clausulas requires/ensures pegadas a la cabecera
+        let mut reqs: Vec<Node> = Vec::new();
+        let mut enss: Vec<Node> = Vec::new();
+        while matches!(&self.peek(0).t, Tok::Id(w) if w == "requires" || w == "ensures")
+        {
+            let kw = self.next();
+            let kwname = match &kw.t { Tok::Id(w) => w.clone(), _ => String::new() };
+            self.in_contract = true;
+            let cexpr = self.parse_expr();
+            self.in_contract = false;
+            let cexpr = cexpr?;
+            if kwname == "requires" {
+                reqs.push(cexpr);
+            } else {
+                enss.push(cexpr);
+            }
+            let nt = self.next();
+            if !matches!(nt.t, Tok::Nl) {
+                return Err(self.err_here(
+                    &format!("expected end of line after '{kwname}'"), &nt));
+            }
+        }
         let body = self.parse_block()?;
         let len = name.chars().count();
         Ok(Item::Fundef {
@@ -424,6 +450,8 @@ impl<'a> Parser<'a> {
             line: name_tok.line,
             col: name_tok.col,
             len,
+            requires: reqs,
+            ensures: enss,
         })
     }
 
@@ -560,6 +588,20 @@ impl<'a> Parser<'a> {
                                         t.line, t.col));
                 }
                 "cases" => return self.parse_cases(),
+                "requires" | "ensures" => {
+                    return Err(StaticError {
+                        msg: format!(
+                            "'{w}' must come right after a function header"),
+                        line: t.line,
+                        col: t.col,
+                        length: w.len(),
+                        note: None,
+                        help: Some(
+                            "contracts cannot appear in a body, and \
+                             anonymous functions cannot have contracts"
+                                .to_string()),
+                    });
+                }
                 _ => {}
             }
             // declaracion anotada: nombre : tipo = expr
@@ -1245,6 +1287,27 @@ impl<'a> Parser<'a> {
                 }
                 if name == "none" {
                     return Ok(Node::new(Kind::Lit(Lit::None_), t.line, t.col));
+                }
+                // RFC 0005: old(p) solo dentro de clausulas de contrato
+                if name == "old" && self.in_contract {
+                    self.expect_op("(")?;
+                    let nt = self.next();
+                    let pname = match &nt.t {
+                        Tok::Id(w) => w.clone(),
+                        _ => {
+                            return Err(StaticError {
+                                msg: "expected a parameter name after 'old('"
+                                    .to_string(),
+                                line: t.line,
+                                col: t.col,
+                                length: 3,
+                                note: None,
+                                help: None,
+                            });
+                        }
+                    };
+                    self.expect_op(")")?;
+                    return Ok(Node::new(Kind::Old(pname), t.line, t.col));
                 }
                 // constructor solo si sigue ( nombre :
                 if self.peek(0).is_op("(")

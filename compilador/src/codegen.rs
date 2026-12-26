@@ -1227,6 +1227,9 @@ impl Asm {
                 }
                 Lit::None_ => return Err(unsupported(e, "none is not compiled yet")),
             },
+            Kind::Old(_) => {
+                return Err(unsupported(e, "old(p) only appears in contracts"));
+            }
             Kind::Var(name) => {
                 if ctx.in_pred {
                     self.load_rbp(frame.pred, Reg::Rax);
