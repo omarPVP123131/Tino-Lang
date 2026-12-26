@@ -186,7 +186,14 @@ not trust the producer (see section~\ref{estado}). Tino's twist: \emph{mandatory
 always-on} verification, per binary, on a system without kernel changes --- the
 engineering question of R3. Validated on the 89-program corpus: the compiler's
 certificate core is byte-identical to the reference interpreter's, and the
-verifier rejects mutations of the certificate, the source and the target.
+verifier rejects mutations of the certificate, the source and the target. RFC
+0007 adds one site class: when a task is launched with \texttt{spawn}, the
+launched function's \texttt{requires} are proved at the launch site and
+recorded as \texttt{spawn} certificate entries; the task's return value is
+discarded, so its \texttt{ensures} are obligations nowhere. Reads of shared
+blocks (\texttt{get}) are opaque to the prover ---each task's flow state is
+local and another task may have written the block---: only the declared type's
+bounds hold.
 
 \section{Exploration lines with higher mathematics}
 \label{exploracion}
@@ -235,7 +242,18 @@ does with borrows and lifetimes --- the hypothesis is that Tino's set-theoretic
 formulation (sets with an owner, no storable references) allows simpler ownership
 rules than Rust's. RFC 0004 materializes this scheme: copying is the rule for
 assignment, return, and capture, and \texttt{change} (signature + call) is the
-only permission for in-site writes. \emph{Related work to review:} linear types, RustBelt,
+only permission for in-site writes. RFC 0007 extends the scheme to concurrency:
+the types \texttt{Shared(T)} and \texttt{Permit(T)} are linear ---they move,
+they are never copied--- and a static moved/live analysis, with joins at
+branches and a fixpoint at loops, guarantees that at every instant exactly one
+live capability exists per shared block; sending on a channel moves the value
+and its receiver becomes the sole owner. From this follows the ``no data
+races'' theorem (T1 of RFC 0007): by linearity, two concurrent accesses to a
+block cannot exist. The first version runs tasks on a deterministic cooperative
+FIFO scheduler ---green tasks on a single system thread, the same output for
+the same program---; operating-system threads remain a declared substrate
+evolution that changes neither the semantics nor capability uniqueness.
+\emph{Related work to review:} linear types, RustBelt,
 Idris/QTT.
 
 \subsection{Cost semantics: complexity as contract}
@@ -276,6 +294,18 @@ verification'' is Tino's bet. RFC 0005 materializes it:
 (intervals, linear forms, and Fourier--Motzkin elimination over the
 rationals), proven at compile time at every call and every return; if
 not proven, it does not compile --- never checked at runtime.
+
+\paragraph{Concurrency.}
+The lineage is that of linear and ownership types ---with Rust as the
+industrial reference---: share only with a provable permission. Tino's bet is
+to raise uniqueness to a transferable capability: sending moves the value to
+its receiver, and accessing a shared block requires the single live capability
+(\texttt{Shared} or \texttt{Permit}), checked by the moved/live analysis before
+anything runs. RFC 0007 materializes this on a deterministic cooperative
+scheduler, where an impossible block is reported as \texttt{deadlock} instead
+of hanging the program; operating-system threads are the declared substrate
+evolution (RFC 0007, §5.5), preserving the guarantee because it depends on
+linearity, not on scheduling.
 
 \paragraph{Where the novelty may be (thesis hypothesis).}
 \begin{enumerate}
@@ -327,9 +357,8 @@ RFC & Mathematical content & Expected result \\
 \end{tabular}
 \end{center}
 
-Status (December 21, 2026): RFCs 0000--0006 are implemented with their tests
-green (compiler–interpreter oracle, certificate cross-checks, mutation testing, and probe battery);
-0007 is planned.
+Status (December 21, 2026): RFCs 0000--0007 are implemented with their tests
+green (compiler–interpreter oracle, certificate cross-checks, compiler–interpreter parity on concurrent programs as well, mutation testing, and probe battery).
 
 \section{Consolidated design decisions}
 
@@ -341,8 +370,17 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
         \texttt{tino run} and \texttt{tino install} always verify. Witnesses are Farkas combinations checked
         arithmetically, hypotheses are re-derived from the source, and the
         binding is by SHA-256.
-  \item \textbf{Concurrency:} hybrid from the first version --- ownership
-        permissions for sharing memory and channels for messaging.
+  \item \textbf{Concurrency (0007):} hybrid from the first version --- ownership
+        permissions for sharing memory and channels for messaging. Mechanism:
+        tasks launched with \texttt{spawn} on a deterministic cooperative FIFO
+        scheduler (green tasks on a single system thread; real threads are a
+        declared evolution that preserves the semantics), \texttt{Chan(T)}
+        channels that move the value on send, and linear
+        \texttt{Shared(T)}/\texttt{Permit(T)} blocks with exactly one live
+        capability per block: ``race-free'' is a theorem of the linearity
+        (moved/live) analysis, not of the schedule. No new reserved words:
+        \texttt{spawn} and the primitives are library words, disabled if the
+        user defines them.
   \item \textbf{Modules:} \texttt{use "path.tino"}; no package manager and no
         network.
   \item \textbf{Anonymous functions:} nameless literals (same shape as a

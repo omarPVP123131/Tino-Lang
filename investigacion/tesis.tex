@@ -190,7 +190,14 @@ verificación \emph{obligatoria siempre}, por binario, en un sistema sin tocar e
 kernel — la pregunta de ingeniería de R3. Validado en el corpus de 89 programas:
 el núcleo del certificado del compilador es byte-idéntico al del intérprete de
 referencia y el verificador rechaza mutaciones del certificado, la fuente y el
-destino.
+destino. El RFC 0007 añade una clase de sitio: al lanzar una tarea con
+\texttt{spawn}, los \texttt{requires} de la función lanzada se demuestran en el
+sitio de lanzamiento y quedan registrados como entradas \texttt{spawn} del
+certificado; el valor devuelto por la tarea se descarta, así que sus
+\texttt{ensures} no son obligación en ningún sitio. Las lecturas de bloques
+compartidos (\texttt{get}) son opacas para el demostrador ---el estado de flujo
+de cada tarea es local y otra tarea pudo escribir el bloque---: solo valen las
+cotas del tipo declarado.
 
 \section{Líneas de exploración con matemática superior}
 \label{exploracion}
@@ -238,7 +245,18 @@ Rust hace con préstamos y vidas — la hipótesis es que la formulación conjun
 Tino (conjuntos con un dueño, sin referencias guardables) permite reglas de
 propiedad más simples que las de Rust. El RFC 0004 materializa este esquema:
 la copia es la regla en asignación, retorno y captura, y \texttt{change}
-(firma + llamada) es el único permiso de escritura en sitio.
+(firma + llamada) es el único permiso de escritura en sitio. El RFC 0007
+extiende el esquema a la concurrencia: los tipos \texttt{Shared(T)} y
+\texttt{Permit(T)} son lineales ---se mueven, nunca se copian--- y un análisis
+estático movido/vivo, con unión en las ramas y punto fijo en los bucles,
+garantiza que en cada instante existe exactamente una capacidad viva por bloque
+compartido; enviar por un canal mueve el valor y su receptor pasa a ser el
+único dueño. De ahí sale el teorema «sin carreras de datos» (T1 del RFC 0007):
+por linealidad no pueden existir dos accesos concurrentes a un bloque. La
+primera versión ejecuta las tareas con un scheduler cooperativo FIFO
+determinista ---tareas verdes en un solo hilo del sistema, la misma salida para
+el mismo programa---; los hilos del sistema quedan como evolución declarada del
+sustrato, que no cambia ni la semántica ni la unicidad de capacidad.
 \emph{Estado del arte a revisar:} tipos
 lineales, RustBelt, Idris/QTT.
 
@@ -281,6 +299,18 @@ fragmento acotado (intervalos, formas lineales y eliminación de
 Fourier--Motzkin sobre los racionales), demostradas en compilación en
 cada llamada y cada retorno; si no se demuestra, no compila — nunca
 se comprueban en ejecución.
+
+\paragraph{Concurrencia.}
+El linaje es el de los tipos lineales y de propiedad ---con Rust como
+referencia industrial---: compartir solo con permiso comprobable. La apuesta de
+Tino es llevar la unicidad al nivel de capacidad transferible: enviar mueve el
+valor al receptor, y el acceso a un bloque compartido exige la única capacidad
+viva (\texttt{Shared} o \texttt{Permit}), comprobado por el análisis
+movido/vivo antes de ejecutar nada. El RFC 0007 la materializa sobre un
+scheduler cooperativo determinista, donde el bloqueo imposible se reporta como
+\texttt{deadlock} en vez de colgar el programa; los hilos del sistema son la
+evolución declarada del sustrato (RFC 0007, §5.5), que conserva la garantía
+porque esta depende de la linealidad, no del horario.
 
 \paragraph{Donde puede estar la novedad (hipótesis de la tesis).}
 \begin{enumerate}
@@ -332,9 +362,9 @@ RFC & Contenido matemático & Resultado esperado \\
 \end{tabular}
 \end{center}
 
-Estado (21 de diciembre de 2026): los RFC 0000--0006 están implementados y
-con sus pruebas en verde (oráculo compilador–intérprete con chequeo cruzado de certificados, prueba de mutación
-y batería de sondas); el 0007 está planeado.
+Estado (21 de diciembre de 2026): los RFC 0000--0007 están implementados y
+con sus pruebas en verde (oráculo compilador–intérprete con chequeo cruzado de certificados, paridad compilador–intérprete también en programas concurrentes, prueba de mutación
+y batería de sondas).
 
 \section{Decisiones de diseño consolidadas}
 
@@ -344,7 +374,17 @@ Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en
   \item \textbf{Certificado:} lanzador verificador — el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; \texttt{tino run} e \texttt{tino install} siempre verifican. Los testigos son combinaciones de Farkas
         verificadas solo aritméticamente, las hipótesis se re-derivan desde la
         fuente y la ligadura es por SHA-256.
-  \item \textbf{Concurrencia:} híbrido desde la primera versión — permisos de dueño para compartir memoria y canales para mensajería.
+  \item \textbf{Concurrencia (0007):} híbrido desde la primera versión —
+        permisos de dueño para compartir memoria y canales para mensajería.
+        Mecanismo: tareas lanzadas con \texttt{spawn} sobre un scheduler
+        cooperativo FIFO determinista (tareas verdes en un solo hilo del
+        sistema; los hilos reales son evolución declarada que conserva la
+        semántica), canales \texttt{Chan(T)} que mueven el valor al enviar, y
+        bloques \texttt{Shared(T)}/\texttt{Permit(T)} lineales con exactamente
+        una capacidad viva por bloque: «sin carreras» es un teorema del
+        análisis de linealidad (movido/vivo), no una propiedad del horario. Sin
+        palabras reservadas nuevas: \texttt{spawn} y las primitivas son
+        palabras de biblioteca, desactivables si el usuario las define.
   \item \textbf{Módulos:} \texttt{use "ruta.tino"}; sin gestor de paquetes y sin red.
   \item \textbf{Funciones anónimas:} literales sin nombre (misma forma que una definición, sin \texttt{fn} ni flechas) — decisión delegada al criterio de ``mejor lenguaje''.
   \item \textbf{Números:} \texttt{Int} con tamaño probado (1/2/4/8 bytes según el conjunto que demuestre el compilador); \texttt{Real} = doble IEEE-754.
