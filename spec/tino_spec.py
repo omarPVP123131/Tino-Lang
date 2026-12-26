@@ -24,6 +24,8 @@ RESERVED = {
     # fragmento 0002 no las use todavía — llegan con el RFC 0003
     "if", "else", "each", "in", "while", "loop", "return", "stop", "skip",
     "change", "cases", "other", "where", "not", "and", "or",
+    # RFC 0005: contratos
+    "requires", "ensures", "result", "old",
     # preludio que no se puede sombrear
     "true", "false", "none",
     "Int", "Real", "Bool", "Text", "Bytes", "Never", "Any",
@@ -314,6 +316,7 @@ class Parser:
     def __init__(self, toks):
         self.toks = toks
         self.pos = 0
+        self.in_contract = False
 
     def peek(self, off=0):
         return self.toks[min(self.pos + off, len(self.toks) - 1)]
@@ -448,9 +451,25 @@ class Parser:
         if ind[0] != "indent":
             raise StaticError("expected an indented block after function header",
                               ind[2], ind[3], 1)
+        reqs = []
+        enss = []
+        while self.peek()[0] == "id" \
+                and self.peek()[1] in ("requires", "ensures"):
+            kw = self.next()
+            self.in_contract = True
+            try:
+                cexpr = self.parse_expr()
+            finally:
+                self.in_contract = False
+            (reqs if kw[1] == "requires" else enss).append(cexpr)
+            nt = self.next()
+            if nt[0] != "nl":
+                raise StaticError(
+                    f"expected end of line after '{kw[1]}'", nt[2], nt[3], 1)
         body = self.parse_block()
         return _node("fundef", name_tok[2], name=name_tok[1], params=params,
-                     ret=ret, body=body, col=name_tok[3])
+                     ret=ret, body=body, col=name_tok[3],
+                     requires=reqs, ensures=enss)
 
     def parse_params(self):
         params = []
@@ -549,6 +568,12 @@ class Parser:
                 return _node("return", t[2], e=e, col=t[3])
             if w == "cases":
                 return self.parse_cases()
+            if w in ("requires", "ensures"):
+                raise StaticError(
+                    f"'{w}' must come right after a function header",
+                    t[2], t[3], len(w),
+                    help="contracts cannot appear in a body, and anonymous "
+                         "functions cannot have contracts")
             if self.peek(1)[0] == "op" and self.peek(1)[1] == ":":
                 name_tok = self.next()
                 self.next()  # ':'
@@ -958,6 +983,15 @@ class Parser:
                 return _node("lit", t[2], v=(t[1] == "true"), col=t[3])
             if t[1] == "none":
                 return _node("lit", t[2], v=NONE_VALUE, col=t[3])
+            if t[1] == "old" and self.in_contract:
+                self.expect_op("(")
+                nt = self.next()
+                if nt[0] != "id":
+                    raise StaticError(
+                        "expected a parameter name after 'old('",
+                        t[2], t[3], 3)
+                self.expect_op(")")
+                return _node("old", t[2], name=nt[1], col=t[3])
             if (self.peek()[0] == "op" and self.peek(1)[0] == "id"
                     and self.peek(2)[0] == "op" and self.peek(2)[1] == ":"):
                 self.next()  # '('
@@ -1500,19 +1534,21 @@ def check_union_operand(t, aliases, statics):
 # check_expr; "mut" guarda permisos por nombre.
 CHECK = {"types": {}, "mut": {}, "blocks": [set()], "loop": 0,
          "ret": None, "refs": set(), "funcs": {}, "locals": set(),
-         "in_fn": False}
+         "in_fn": False, "cs": None, "cs_end": None, "fn": None}
 
 
 def ck_save():
     c = CHECK
     return (c["types"], c["mut"], c["blocks"], c["loop"], c["ret"],
-            c["refs"], c["funcs"], c["locals"], c["in_fn"])
+            c["refs"], c["funcs"], c["locals"], c["in_fn"],
+            cp_copy_cs(c["cs"]) if c.get("cs") is not None else None,
+            c.get("fn"))
 
 
 def ck_restore(st):
     (CHECK["types"], CHECK["mut"], CHECK["blocks"], CHECK["loop"],
      CHECK["ret"], CHECK["refs"], CHECK["funcs"], CHECK["locals"],
-     CHECK["in_fn"]) = st
+     CHECK["in_fn"], CHECK["cs"], CHECK["fn"]) = st
 
 
 def widen(t, aliases):
@@ -1633,6 +1669,10 @@ def pass_signatures(items, aliases, statics):
         if fd["ret"] is not None and resolve(fd["ret"], aliases)["k"] != "none":
             raise StaticError("main must return none", fd["line"], fd["col"],
                               4, help="remove the return type or use none")
+    # RFC 0005: contratos de cada funcion (tipado, fragmento, cotas result)
+    for _fd in funcs.values():
+        if _fd.get("builtin") is None:
+            cp_validate_contracts(_fd, funcs, aliases)
     return funcs
 
 
@@ -1659,6 +1699,9 @@ def check_fundef(fd, funcs, aliases, statics):
                                     "param": True}
         CHECK["blocks"][0].add(pr["name"])
         CHECK["locals"].add(pr["name"])
+    CHECK["cs"] = cp_init_fundef_cs(fd, aliases)
+    CHECK["fn"] = {"fd": fd, "name": fd["name"],
+                   "ensures": fd.get("ensures", [])}
     try:
         ret_ty = check_block(fd["body"], aliases, statics)
         if not returns_always(fd["body"]):
@@ -1670,6 +1713,26 @@ def check_fundef(fd, funcs, aliases, statics):
                                     "of its return type")
             if r == "unknown" and node is not None:
                 node["guard"] = CHECK["ret"]
+        if fd.get("ensures") and not returns_always(fd["body"]):
+            if CHECK.get("cs_end") is not None:
+                CHECK["cs"] = CHECK["cs_end"]
+            _rf, _rfin, _rlen = cp_implicit_result(
+                fd, ret_ty, CHECK["cs"], aliases)
+            _st = cp_prove_ensures(fd, CHECK["cs"], aliases,
+                                   _rf, _rfin, _rlen)
+            if _st is False:
+                raise StaticError(
+                    f"'ensures' of '{fd['name']}' is provably false at "
+                    "the end of the function", fd["line"], fd["col"],
+                    len(fd["name"]),
+                    help="this return value can never satisfy it")
+            if _st is None:
+                raise StaticError(
+                    f"cannot prove 'ensures' of '{fd['name']}' at the "
+                    "end of the function", fd["line"], fd["col"],
+                    len(fd["name"]),
+                    help="return a value that provably satisfies it, "
+                         "or strengthen 'requires'")
     finally:
         ck_restore(snap)
 
@@ -1677,6 +1740,8 @@ def check_fundef(fd, funcs, aliases, statics):
 def check_block(stmts, aliases, statics):
     snap_t = CHECK["types"]
     snap_m = CHECK["mut"]
+    snap_cs = cp_copy_cs(CHECK["cs"]) if CHECK.get("cs") is not None \
+        else None
     CHECK["types"] = dict(snap_t)
     CHECK["mut"] = dict(snap_m)
     CHECK["blocks"].append(set())
@@ -1685,6 +1750,9 @@ def check_block(stmts, aliases, statics):
         for st in stmts:
             last_ty = check_stmt(st, aliases, statics)
     finally:
+        if snap_cs is not None:
+            CHECK["cs_end"] = cp_copy_cs(CHECK["cs"])
+            CHECK["cs"] = snap_cs
         CHECK["blocks"].pop()
         CHECK["types"] = snap_t
         CHECK["mut"] = snap_m
@@ -1777,6 +1845,7 @@ def check_stmt(st, aliases, statics):
         CHECK["mut"][name] = {"change": False, "loop": False, "param": False}
         CHECK["blocks"][-1].add(name)
         CHECK["locals"].add(name)
+        cp_set_var(name, st["init"], ti, st["type"], r == "yes", aliases)
         return t_none()
     if k == "assign":
         tgt = st["target"]
@@ -1821,6 +1890,9 @@ def check_stmt(st, aliases, statics):
                                     "value does not fit the variable's type")
             if r == "unknown":
                 st["init"]["guard"] = want
+            if plain:
+                cp_set_var(name, st["init"], ti, None, r == "yes",
+                           aliases)
             return t_none()
         if not plain:
             # un camino exige una variable ya declarada (sin declaracion
@@ -1834,16 +1906,44 @@ def check_stmt(st, aliases, statics):
         CHECK["mut"][name] = {"change": False, "loop": False, "param": False}
         CHECK["blocks"][-1].add(name)
         CHECK["locals"].add(name)
+        cp_set_var(name, st["init"], ti, None, True, aliases)
         return t_none()
     if k == "exprstmt":
         return check_expr(st["e"], aliases, CHECK["types"], statics)
     if k == "if":
         check_cond(st["cond"], aliases, statics,
                    "'if' needs a Bool condition")
+        if CHECK.get("cs") is None:
+            then_ty = check_block(st["then"], aliases, statics)
+            if st["else_"] is None:
+                return t_none()
+            else_ty = check_block(st["else_"], aliases, statics)
+            return union_node(then_ty, else_ty)
+        pre_cs = cp_copy_cs(CHECK["cs"])
+        cs_then = cp_copy_cs(pre_cs)
+        cp_apply_branch(cs_then, st["cond"], True, aliases)
+        CHECK["cs"] = cs_then
         then_ty = check_block(st["then"], aliases, statics)
+        end_then = CHECK.get("cs_end") or cs_then
+        then_ret = returns_always(st["then"])
         if st["else_"] is None:
+            fall_cs = cp_copy_cs(pre_cs)
+            cp_apply_branch(fall_cs, st["cond"], False, aliases)
+            _states = [fall_cs] if then_ret else [end_then, fall_cs]
+            CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
             return t_none()
+        cs_else = cp_copy_cs(pre_cs)
+        cp_apply_branch(cs_else, st["cond"], False, aliases)
+        CHECK["cs"] = cs_else
         else_ty = check_block(st["else_"], aliases, statics)
+        end_else = CHECK.get("cs_end") or cs_else
+        if then_ret and not returns_always(st["else_"]):
+            _states = [end_else]
+        elif returns_always(st["else_"]) and not then_ret:
+            _states = [end_then]
+        else:
+            _states = [end_then, end_else]
+        CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
         return union_node(then_ty, else_ty)
     if k == "each":
         ts = check_expr(st["seq"], aliases, CHECK["types"], statics)
@@ -1854,6 +1954,15 @@ def check_stmt(st, aliases, statics):
                 st["line"], st["col"], 4,
                 help="iterate over a list or over the keys of a map")
         elem = rs["elem"] if rs["k"] == "list" else rs["key"]
+        pre_cs = cp_copy_cs(CHECK["cs"]) \
+            if CHECK.get("cs") is not None else None
+        assigned = cp_assigned_vars(st["body"]) if pre_cs else set()
+        if pre_cs is not None:
+            entry_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(entry_cs, _v)
+            cp_set_loop_var(entry_cs, st["var"], elem, aliases)
+            CHECK["cs"] = entry_cs
         snap_t = CHECK["types"]
         snap_m = CHECK["mut"]
         CHECK["types"] = dict(snap_t)
@@ -1868,22 +1977,54 @@ def check_stmt(st, aliases, statics):
             CHECK["loop"] -= 1
             CHECK["types"] = snap_t
             CHECK["mut"] = snap_m
+        if pre_cs is not None:
+            post_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(post_cs, _v)
+            CHECK["cs"] = post_cs
         return t_none()
     if k == "while":
         check_cond(st["cond"], aliases, statics,
                    "'while' needs a Bool condition")
+        pre_cs = cp_copy_cs(CHECK["cs"]) \
+            if CHECK.get("cs") is not None else None
+        assigned = cp_assigned_vars(st["body"]) if pre_cs else set()
+        if pre_cs is not None:
+            entry_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(entry_cs, _v)
+            cp_apply_branch(entry_cs, st["cond"], True, aliases)
+            CHECK["cs"] = entry_cs
         CHECK["loop"] += 1
         try:
             check_block(st["body"], aliases, statics)
         finally:
             CHECK["loop"] -= 1
+        if pre_cs is not None:
+            post_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(post_cs, _v)
+            CHECK["cs"] = post_cs
         return t_none()
     if k == "loop":
+        pre_cs = cp_copy_cs(CHECK["cs"]) \
+            if CHECK.get("cs") is not None else None
+        assigned = cp_assigned_vars(st["body"]) if pre_cs else set()
+        if pre_cs is not None:
+            entry_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(entry_cs, _v)
+            CHECK["cs"] = entry_cs
         CHECK["loop"] += 1
         try:
             check_block(st["body"], aliases, statics)
         finally:
             CHECK["loop"] -= 1
+        if pre_cs is not None:
+            post_cs = cp_copy_cs(pre_cs)
+            for _v in assigned:
+                cp_reset_var(post_cs, _v)
+            CHECK["cs"] = post_cs
         return t_none()
     if k == "cases":
         return check_cases(st, aliases, statics)
@@ -1904,6 +2045,28 @@ def check_stmt(st, aliases, statics):
                                 "declared return type")
         if r == "unknown":
             st["e"]["guard"] = CHECK["ret"]
+        _fn = CHECK.get("fn")
+        if _fn and _fn.get("ensures") and CHECK.get("cs") is not None:
+            _e = st["e"]
+            if _e["k"] == "lit" and _e["v"] is NONE_VALUE:
+                _rf, _rfin, _rlen = None, frozenset({NONE_VALUE}), (0, None)
+            else:
+                _rf = cp_int_form(_e, CHECK["cs"], aliases)
+                _rfin = cp_finset_body(_e, CHECK["cs"], aliases)
+                _rlen = cp_len_interval(_e, CHECK["cs"], aliases)
+            _st = cp_prove_ensures(_fn["fd"], CHECK["cs"], aliases,
+                                   _rf, _rfin, _rlen)
+            if _st is False:
+                raise StaticError(
+                    f"'ensures' of '{_fn['name']}' is provably false "
+                    "at this return", st["line"], st["col"], 6,
+                    help="this return value can never satisfy it")
+            if _st is None:
+                raise StaticError(
+                    f"cannot prove 'ensures' of '{_fn['name']}' at "
+                    "this return", st["line"], st["col"], 6,
+                    help="return a value that provably satisfies it, "
+                         "or strengthen 'requires'")
         return t_none()
     raise StaticError(f"unsupported statement '{k}'", st.get("line", 1),
                       st.get("col", 1), 1)
@@ -1997,15 +2160,35 @@ def check_cases(st, aliases, statics):
                 help="add an 'other' branch")
     CHECK["loop"] += 1
     value = None
+    pre_cs = cp_copy_cs(CHECK["cs"]) \
+        if CHECK.get("cs") is not None else None
+    end_states = []
     try:
         for arm in st["arms"]:
+            if pre_cs is not None:
+                CHECK["cs"] = cp_copy_cs(pre_cs)
             vt = check_block(arm["body"], aliases, statics)
+            if pre_cs is not None:
+                end_states.append(
+                    (CHECK.get("cs_end") or cp_copy_cs(pre_cs),
+                     returns_always(arm["body"])))
             value = vt if value is None else union_node(value, vt)
         if other is not None:
+            if pre_cs is not None:
+                CHECK["cs"] = cp_copy_cs(pre_cs)
             vt = check_block(other, aliases, statics)
+            if pre_cs is not None:
+                end_states.append(
+                    (CHECK.get("cs_end") or cp_copy_cs(pre_cs),
+                     returns_always(other)))
             value = vt if value is None else union_node(value, vt)
     finally:
         CHECK["loop"] -= 1
+    if pre_cs is not None:
+        _states = [s for (s, _ret) in end_states if not _ret]
+        if not _states:
+            _states = [pre_cs]
+        CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
     if value is None:
         value = t_none()
     # como ultimo elemento del bloque, 'cases' aporta sus valores de rama
@@ -2026,15 +2209,54 @@ def func_type_of(fd):
 
 def check_if_expr(e, aliases, statics):
     check_cond(e["cond"], aliases, statics, "'if' needs a Bool condition")
+    if CHECK.get("cs") is None:
+        then_ty = check_block(e["then"], aliases, statics)
+        if e["else_"] is None:
+            return t_none()
+        else_ty = check_block(e["else_"], aliases, statics)
+        return union_node(then_ty, else_ty)
+    pre_cs = cp_copy_cs(CHECK["cs"])
+    cs_then = cp_copy_cs(pre_cs)
+    cp_apply_branch(cs_then, e["cond"], True, aliases)
+    CHECK["cs"] = cs_then
     then_ty = check_block(e["then"], aliases, statics)
+    end_then = CHECK.get("cs_end") or cs_then
+    then_ret = returns_always(e["then"])
     if e["else_"] is None:
+        fall_cs = cp_copy_cs(pre_cs)
+        cp_apply_branch(fall_cs, e["cond"], False, aliases)
+        _states = [fall_cs] if then_ret else [end_then, fall_cs]
+        CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
         return t_none()
+    cs_else = cp_copy_cs(pre_cs)
+    cp_apply_branch(cs_else, e["cond"], False, aliases)
+    CHECK["cs"] = cs_else
     else_ty = check_block(e["else_"], aliases, statics)
+    end_else = CHECK.get("cs_end") or cs_else
+    if then_ret and not returns_always(e["else_"]):
+        _states = [end_else]
+    elif returns_always(e["else_"]) and not then_ret:
+        _states = [end_then]
+    else:
+        _states = [end_then, end_else]
+    CHECK["cs"] = cp_merge_many(_states, pre_cs, aliases)
     return union_node(then_ty, else_ty)
 
 
 def check_call(e, aliases, statics):
-    tf = check_expr(e["f"], aliases, CHECK["types"], statics)
+    contracted_fd = None
+    tf = None
+    if e["f"].get("k") == "var":
+        _nm = e["f"]["name"]
+        if _nm not in CHECK["types"]:
+            _fd0 = CHECK["funcs"].get(_nm)
+            if _fd0 is not None and _fd0.get("builtin") is None:
+                tf = func_type_of(_fd0)
+                e["f"]["ty"] = tf
+                if _fd0.get("requires"):
+                    contracted_fd = _fd0
+    if tf is None:
+        tf = check_expr(e["f"], aliases, CHECK["types"], statics)
     rf = resolve(tf, aliases)
     if rf["k"] != "func":
         raise StaticError(
@@ -2059,6 +2281,7 @@ def check_call(e, aliases, statics):
             note="wrong call signature",
             help="check the number of arguments")
     seen_change = set()
+    change_resets = []
     for i, (a, want) in enumerate(zip(e["args"], args_t)):
         ta = check_expr(a, aliases, CHECK["types"], statics)
         if a.get("change_arg"):
@@ -2093,6 +2316,8 @@ def check_call(e, aliases, statics):
                     a.get("line", e["line"]), a.get("col", e["col"]), 1,
                     help=f"declare it as 'change {pns[i]}: "
                          f"{render(want, aliases)}'")
+            if i < len(changes) and changes[i]:
+                change_resets.append(nm)
         r = subset3(ta, want, aliases)
         if r == "no":
             raise type_mismatch(a, ta, want, aliases,
@@ -2100,6 +2325,23 @@ def check_call(e, aliases, statics):
                                 "parameter type")
         if r == "unknown":
             a["guard"] = want
+    if contracted_fd is not None and CHECK.get("cs") is not None:
+        _st = cp_prove_call(contracted_fd, e["args"], CHECK["cs"],
+                            aliases)
+        if _st is False:
+            raise StaticError(
+                f"'requires' of '{fname}' is provably false here",
+                e["f"]["line"], e["f"]["col"], len(fname),
+                help="these argument values can never satisfy it")
+        if _st is None:
+            raise StaticError(
+                f"cannot prove 'requires' of '{fname}' at this call",
+                e["f"]["line"], e["f"]["col"], len(fname),
+                help="make the argument values provably satisfy it: "
+                     "narrow their types or values")
+    if CHECK.get("cs") is not None:
+        for _nm in change_resets:
+            cp_reset_var(CHECK["cs"], _nm)
     return rf["ret"]
 
 
@@ -2113,6 +2355,8 @@ def check_fnlit(e, aliases, statics):
     outer_ret = CHECK["ret"]
     outer_infn = CHECK["in_fn"]
     outer_funcs = CHECK["funcs"]
+    outer_cs = CHECK.get("cs")
+    outer_fn = CHECK.get("fn")
     CHECK["types"] = dict(outer_t)
     CHECK["mut"] = dict(outer_m)
     CHECK["blocks"] = [set()]
@@ -2120,6 +2364,8 @@ def check_fnlit(e, aliases, statics):
     CHECK["locals"] = set()
     CHECK["loop"] = 0
     CHECK["in_fn"] = True
+    CHECK["cs"] = cp_init_fnlit_cs(e, outer_cs, outer_t, aliases)
+    CHECK["fn"] = None
     CHECK["ret"] = e["ret"] if e["ret"] is not None else t_none()
     seen = set()
     for pr in e["params"]:
@@ -2160,6 +2406,8 @@ def check_fnlit(e, aliases, statics):
         CHECK["ret"] = outer_ret
         CHECK["in_fn"] = outer_infn
         CHECK["funcs"] = outer_funcs
+        CHECK["cs"] = outer_cs
+        CHECK["fn"] = outer_fn
     return func_type_of({"params": e["params"], "ret": e["ret"]})
 
 
@@ -2188,6 +2436,13 @@ def _check_expr(e, aliases, env, statics):
         if v is NONE_VALUE:
             return t_none()
         raise StaticError("unsupported literal", e.get("line", 1), e.get("col", 1), 1)
+    if k == "old":
+        nm = e["name"]
+        if nm in env:
+            return env[nm]
+        raise StaticError(f"unknown name '{nm}'", e.get("line", 1),
+                          e.get("col", 1), len(nm),
+                          help="declare it or check the spelling")
     if k == "var":
         if e["name"] in env:
             CHECK["refs"].add(e["name"])
@@ -2197,7 +2452,15 @@ def _check_expr(e, aliases, env, statics):
                               e.get("col", 1), len(e["name"]),
                               note="types cannot be used as values")
         if e["name"] in CHECK["funcs"]:
-            return func_type_of(CHECK["funcs"][e["name"]])
+            _fd = CHECK["funcs"][e["name"]]
+            if _fd.get("requires") or _fd.get("ensures"):
+                raise StaticError(
+                    f"function '{e['name']}' has contracts and cannot "
+                    "be used as a value", e["line"], e["col"],
+                    len(e["name"]),
+                    help=f"call '{e['name']}' by name, or remove its "
+                         "contracts")
+            return func_type_of(_fd)
         if e["name"] in ATOMS:
             return {"k": "name", "name": e["name"]}
         raise StaticError(f"unknown name '{e['name']}'", e["line"], e.get("col", 1),
@@ -2500,6 +2763,1597 @@ def strip_none(t, aliases):
             return union_node(strip_none(t["a"], aliases), t["b"])
         return union_node(t["a"], strip_none(t["b"], aliases))
     return t
+
+
+
+# ---------------------------------------------------------------- contratos (RFC 0005)
+# Demostrador de predicados: intervalos + formas lineales + Fourier-Motzkin
+# sobre los racionales. Tres resultados: True (demostrado), False (refutado),
+# None (desconocido). Topes de la norma: LIM=2^63, 12 atomos, 48 restricciones.
+
+from fractions import Fraction
+
+_CP_LIM = 1 << 63
+_CP_FMCAP = 1 << 124
+_CP_MAXV = 12
+_CP_MAXR = 48
+_CP_HELP_FRAG = ("contracts may use parameters, result, old(p), literals, "
+                 "+, -, *, comparisons, and, or, not, 'in' with a range, "
+                 "and .len")
+_CP_RTB = "contracts over Real, Text and Bytes are not allowed yet"
+_CP_OPT = "contracts over optional values are not allowed yet"
+_CP_GEN = "this expression is not allowed in contracts"
+_CP_FINCATS = ("bool", "atom", "none", "fin", "boolnone")
+
+
+class _CpSat(Exception):
+    pass
+
+
+class _CpCap(Exception):
+    pass
+
+
+def _cp_satbound(v):
+    if v is None or abs(v) > _CP_LIM:
+        return None
+    return v
+
+
+def _cp_chk(v):
+    if abs(v) > _CP_LIM:
+        raise _CpSat()
+    return v
+
+
+def cp_new_cs():
+    return {"atoms": {}, "counter": 0, "forms": {}, "viv": {},
+            "decl_iv": {}, "fin": {}, "decl_fin": {}, "cons": [],
+            "len_entry": {}, "entry_atoms": {}, "atom_param": {},
+            "entry_fin": {}}
+
+
+def cp_copy_cs(cs):
+    if cs is None:
+        return None
+    return {"atoms": dict(cs["atoms"]), "counter": cs["counter"],
+            "forms": {k: {"c": dict(f["c"]), "k": f["k"], "e": f["e"]}
+                      for k, f in cs["forms"].items()},
+            "viv": dict(cs["viv"]), "decl_iv": dict(cs["decl_iv"]),
+            "fin": dict(cs["fin"]), "decl_fin": dict(cs["decl_fin"]),
+            "cons": list(cs["cons"]), "len_entry": dict(cs["len_entry"]),
+            "entry_atoms": dict(cs["entry_atoms"]),
+            "atom_param": dict(cs["atom_param"]),
+            "entry_fin": dict(cs["entry_fin"])}
+
+
+# ---------------- intervalos (extremos en Z o None = abierto)
+
+def cp_iv_add(a, b):
+    return (_cp_satbound(None if a[0] is None or b[0] is None else a[0] + b[0]),
+            _cp_satbound(None if a[1] is None or b[1] is None else a[1] + b[1]))
+
+
+def cp_iv_neg(a):
+    return (_cp_satbound(None if a[1] is None else -a[1]),
+            _cp_satbound(None if a[0] is None else -a[0]))
+
+
+def cp_iv_sub(a, b):
+    return cp_iv_add(a, cp_iv_neg(b))
+
+
+def cp_iv_mul(a, b):
+    if a == (0, 0) or b == (0, 0):
+        return (0, 0)
+    if a[0] is None or a[1] is None or b[0] is None or b[1] is None:
+        return (None, None)
+    vals = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+    return (_cp_satbound(min(vals)), _cp_satbound(max(vals)))
+
+
+def cp_iv_hull(a, b):
+    return (None if a[0] is None or b[0] is None else min(a[0], b[0]),
+            None if a[1] is None or b[1] is None else max(a[1], b[1]))
+
+
+def cp_iv_inter(a, b):
+    lo = b[0] if a[0] is None else a[0] if b[0] is None else max(a[0], b[0])
+    hi = b[1] if a[1] is None else a[1] if b[1] is None else min(a[1], b[1])
+    return (lo, hi)
+
+
+def cp_iv_tighten(iv, op, oiv):
+    lo, hi = iv
+    if op == "==":
+        return cp_iv_inter(iv, oiv)
+    if op == "<=":
+        if oiv[1] is not None:
+            hi = oiv[1] if hi is None else min(hi, oiv[1])
+    elif op == "<":
+        if oiv[1] is not None:
+            b = oiv[1] - 1
+            hi = b if hi is None else min(hi, b)
+    elif op == ">=":
+        if oiv[0] is not None:
+            lo = oiv[0] if lo is None else max(lo, oiv[0])
+    elif op == ">":
+        if oiv[0] is not None:
+            b = oiv[0] + 1
+            lo = b if lo is None else max(lo, b)
+    return (_cp_satbound(lo), _cp_satbound(hi))
+
+
+def cp_iv_divmod(op, a, b):
+    if b[0] is None or b[1] is None or b[0] <= 0 <= b[1] \
+            or a[0] is None or a[1] is None:
+        return (None, None)
+    if op == "/":
+        vals = []
+        for x in (a[0], a[1]):
+            for y in (b[0], b[1]):
+                q = abs(x) // abs(y)
+                if (x < 0) != (y < 0):
+                    q = -q
+                vals.append(q)
+        return (_cp_satbound(min(vals) - 1), _cp_satbound(max(vals) + 1))
+    m = max(abs(b[0]), abs(b[1])) - 1
+    return (_cp_satbound(-m), _cp_satbound(m))
+
+
+def _cp_flip_op(op):
+    return {"<": ">=", "<=": ">", ">": "<=", ">=": "<",
+            "==": "<>", "<>": "=="}.get(op, op)
+
+
+def cp_const_int(node):
+    """Valor entero de una expresion constante, o None si no lo es."""
+    if not isinstance(node, dict):
+        return None
+    k = node.get("k")
+    if k == "lit":
+        v = node["v"]
+        if isinstance(v, int) and not isinstance(v, bool) \
+                and abs(v) <= _CP_LIM:
+            return v
+        return None
+    if k == "neg":
+        v = cp_const_int(node["a"])
+        return None if v is None else -v
+    if k == "bin" and node["op"] in ("+", "-", "*"):
+        a = cp_const_int(node["a"])
+        b = cp_const_int(node["b"])
+        if a is None or b is None:
+            return None
+        r = a + b if node["op"] == "+" else a - b if node["op"] == "-" \
+            else a * b
+        return r if abs(r) <= _CP_LIM else None
+    return None
+
+
+def cp_flatten_atoms(node, pol, aliases):
+    """Atomos de comparacion de un predicado, con polaridad aplicada.
+    Devuelve items {"op","l","r"} o {"in","type","pol"}."""
+    out = []
+    if not isinstance(node, dict):
+        return out
+    k = node.get("k")
+    if k == "bin" and node["op"] == "and":
+        if pol:
+            out += cp_flatten_atoms(node["a"], True, aliases)
+            out += cp_flatten_atoms(node["b"], True, aliases)
+        return out
+    if k == "bin" and node["op"] == "or":
+        if not pol:
+            out += cp_flatten_atoms(node["a"], False, aliases)
+            out += cp_flatten_atoms(node["b"], False, aliases)
+        return out
+    if k == "un" and node["op"] == "not":
+        return cp_flatten_atoms(node["a"], not pol, aliases)
+    if k == "bin" and node["op"] in ("<", "<=", ">", ">=", "==", "<>"):
+        op = node["op"] if pol else _cp_flip_op(node["op"])
+        out.append({"op": op, "l": node["a"], "r": node["b"]})
+        return out
+    if k == "in":
+        out.append({"in": node["a"], "type": node["type"], "pol": pol})
+        return out
+    return out
+
+
+def cp_interval_type(t, aliases):
+    """Intervalo de un tipo (categorias enteras); (None, None) si no aplica."""
+    if t is None:
+        return (None, None)
+    t = resolve(t, aliases)
+    k = t["k"]
+    if k == "range":
+        lo = t["lo"]
+        hi = t["hi"] if t["closed"] else t["hi"] - 1
+        if lo > hi:
+            return (None, None)
+        return (_cp_satbound(lo), _cp_satbound(hi))
+    if k == "base" and t["name"] == "Int":
+        return (-(1 << 63), (1 << 63) - 1)
+    if k == "where":
+        iv = cp_interval_type(t["base"], aliases)
+        var = t["var"]
+        for at in cp_flatten_atoms(t["pred"], True, aliases):
+            if "in" in at:
+                a = at["in"]
+                if at["pol"] and a.get("k") == "var" and a["name"] == var:
+                    rt = resolve(at["type"], aliases)
+                    if rt["k"] == "range":
+                        hiv = rt["hi"] if rt["closed"] else rt["hi"] - 1
+                        iv = cp_iv_tighten(iv, ">=", (rt["lo"], rt["lo"]))
+                        iv = cp_iv_tighten(iv, "<=", (hiv, hiv))
+                continue
+            op, l, r = at["op"], at["l"], at["r"]
+            for side, other, rev in ((l, r, False), (r, l, True)):
+                if side.get("k") == "var" and side["name"] == var:
+                    c = cp_const_int(other)
+                    if c is not None:
+                        eff = _cp_flip_op(op) if rev else op
+                        iv = cp_iv_tighten(iv, eff, (c, c))
+        return iv
+    if k == "union":
+        if _has_none(t, aliases):
+            return (None, None)
+        return cp_iv_hull(cp_interval_type(t["a"], aliases),
+                          cp_interval_type(t["b"], aliases))
+    if k == "inter":
+        if _has_none(t, aliases):
+            return (None, None)
+        return cp_iv_inter(cp_interval_type(t["a"], aliases),
+                           cp_interval_type(t["b"], aliases))
+    return (None, None)
+
+
+def cp_leaf_cats(t, aliases, _seen=None):
+    if t is None:
+        return {"other"}
+    if _seen is None:
+        _seen = set()
+    if id(t) in _seen:
+        return {"other"}
+    _seen = _seen | {id(t)}
+    t = resolve(t, aliases)
+    k = t["k"]
+    if k == "base":
+        return {{"Int": "int", "Bool": "bool", "Real": "real",
+                 "Text": "text", "Bytes": "bytes"}.get(t["name"], "other")}
+    if k == "range":
+        return {"int"}
+    if k == "where":
+        return cp_leaf_cats(t["base"], aliases, _seen)
+    if k == "name":
+        return {"atom"}
+    if k == "none":
+        return {"none"}
+    if k == "union":
+        return cp_leaf_cats(t["a"], aliases, _seen) \
+            | cp_leaf_cats(t["b"], aliases, _seen)
+    if k == "inter":
+        return cp_leaf_cats(t["a"], aliases, _seen) \
+            & cp_leaf_cats(t["b"], aliases, _seen) or {"other"}
+    return {k}
+
+
+def cp_cat(t, aliases):
+    s = cp_leaf_cats(t, aliases)
+    if len(s) == 1:
+        return next(iter(s))
+    if s == {"int", "none"}:
+        return "intnone"
+    if s == {"bool", "none"}:
+        return "boolnone"
+    if s <= {"atom", "none"} or s <= {"bool", "atom", "none"}:
+        return "fin"
+    return "other"
+
+
+def cp_finset_type(t, aliases, _seen=None):
+    """Conjunto finito de valores de un tipo, o None si es infinito/top."""
+    if t is None:
+        return None
+    if _seen is None:
+        _seen = set()
+    if id(t) in _seen:
+        return None
+    _seen = _seen | {id(t)}
+    t = resolve(t, aliases)
+    k = t["k"]
+    if k == "base" and t["name"] == "Bool":
+        return frozenset({True, False})
+    if k == "name":
+        return frozenset({t["name"]})
+    if k == "none":
+        return frozenset({NONE_VALUE})
+    if k == "union":
+        a = cp_finset_type(t["a"], aliases, _seen)
+        b = cp_finset_type(t["b"], aliases, _seen)
+        return None if a is None or b is None else a | b
+    if k == "inter":
+        a = cp_finset_type(t["a"], aliases, _seen)
+        b = cp_finset_type(t["b"], aliases, _seen)
+        return None if a is None or b is None else a & b
+    if k == "where":
+        base = cp_finset_type(t["base"], aliases, _seen)
+        if base is None:
+            return None
+        out = set()
+        for v in base:
+            ev = Atom(v) if isinstance(v, str) else v
+            try:
+                val, _ = eval_node(t["pred"], {t["var"]: ev}, aliases)
+            except Exception:
+                val = False
+            if val is True:
+                out.add(v)
+        return frozenset(out)
+    return None
+
+
+# ---------------- formas lineales
+
+def cp_fconst(k):
+    _cp_chk(k)
+    return {"c": {}, "k": k, "e": (0, 0)}
+
+
+def cp_fcopy(f):
+    return {"c": dict(f["c"]), "k": f["k"], "e": f["e"]}
+
+
+def _cp_eadd(x, y):
+    return None if x is None or y is None else _cp_chk(x + y)
+
+
+def cp_fadd(a, b):
+    c = dict(a["c"])
+    for at, v in b["c"].items():
+        nv = _cp_chk(c.get(at, 0) + v)
+        if nv:
+            c[at] = nv
+        elif at in c:
+            del c[at]
+    return {"c": c, "k": _cp_chk(a["k"] + b["k"]),
+            "e": (_cp_eadd(a["e"][0], b["e"][0]),
+                  _cp_eadd(a["e"][1], b["e"][1]))}
+
+
+def cp_fscale(a, m):
+    if m == 0:
+        return {"c": {}, "k": 0, "e": (0, 0)}
+    _cp_chk(m)
+    c = {}
+    for at, v in a["c"].items():
+        nv = _cp_chk(v * m)
+        if nv:
+            c[at] = nv
+    elo, ehi = a["e"]
+    if m > 0:
+        e = (None if elo is None else _cp_chk(m * elo),
+             None if ehi is None else _cp_chk(m * ehi))
+    else:
+        e = (None if ehi is None else _cp_chk(m * ehi),
+             None if elo is None else _cp_chk(m * elo))
+    return {"c": c, "k": _cp_chk(a["k"] * m), "e": e}
+
+
+def cp_fsub(a, b):
+    return cp_fadd(a, cp_fscale(b, -1))
+
+
+def cp_opaque(cs, iv):
+    if cs is None:
+        return {"c": {}, "k": 0, "e": (None, None)}
+    at = f"o{cs['counter']}"
+    cs["counter"] += 1
+    cs["atoms"][at] = iv
+    return {"c": {at: 1}, "k": 0, "e": (0, 0)}
+
+
+def cp_form_interval(f, cs):
+    acc = (f["k"], f["k"])
+    if cs is not None:
+        for at, c in f["c"].items():
+            iv = cs["atoms"].get(at, (None, None))
+            pn = cs["atom_param"].get(at)
+            if pn is not None and pn in cs["viv"]:
+                iv = cs["viv"][pn]
+            acc = cp_iv_add(acc, cp_iv_mul((c, c), iv))
+    else:
+        if f["c"]:
+            return (None, None)
+    return cp_iv_add(acc, f["e"])
+
+
+def cp_lookup_named(callnode):
+    f = callnode.get("f") if isinstance(callnode, dict) else None
+    if f and f.get("k") == "var":
+        nm = f["name"]
+        if nm not in CHECK.get("types", {}):
+            fd = CHECK.get("funcs", {}).get(nm)
+            if fd is not None and fd.get("builtin") is None:
+                return fd
+    return None
+
+
+def cp_len_interval(node, cs, aliases):
+    if not isinstance(node, dict):
+        return (0, None)
+    k = node.get("k")
+    if k == "list":
+        n = len(node["elems"])
+        return (n, n)
+    if k == "map":
+        n = len(node["pairs"])
+        return (n, n)
+    if k == "lit" and isinstance(node["v"], str):
+        n = len(node["v"])
+        return (n, n)
+    if k == "var" and cs is not None and node["name"] in cs["len_entry"]:
+        return cs["len_entry"][node["name"]]
+    if k == "old" and cs is not None and node["name"] in cs["len_entry"]:
+        return cs["len_entry"][node["name"]]
+    return (0, None)
+
+
+def cp_interval_eval(node, cs, aliases):
+    """Intervalo de una expresion Int usando el estado de flujo."""
+    if not isinstance(node, dict):
+        return (None, None)
+    k = node.get("k")
+    if k == "lit":
+        v = node["v"]
+        if isinstance(v, int) and not isinstance(v, bool):
+            return (_cp_satbound(v), _cp_satbound(v))
+        return (None, None)
+    if k == "var":
+        if cs is not None and node["name"] in cs["viv"]:
+            return cs["viv"][node["name"]]
+        return cp_interval_type(node.get("ty"), aliases)
+    if k == "neg":
+        return cp_iv_neg(cp_interval_eval(node["a"], cs, aliases))
+    if k == "field" and node.get("name") == "len":
+        return cp_len_interval(node["a"], cs, aliases)
+    if k == "bin":
+        op = node["op"]
+        ia = cp_interval_eval(node["a"], cs, aliases)
+        ib = cp_interval_eval(node["b"], cs, aliases)
+        if op == "+":
+            return cp_iv_add(ia, ib)
+        if op == "-":
+            return cp_iv_sub(ia, ib)
+        if op == "*":
+            return cp_iv_mul(ia, ib)
+        if op in ("/", "%"):
+            return cp_iv_divmod(op, ia, ib)
+        return cp_interval_type(node.get("ty"), aliases)
+    if k == "call":
+        iv = cp_interval_type(node.get("ty"), aliases)
+        fd = cp_lookup_named(node)
+        if fd is not None and fd.get("result_bounds"):
+            iv = cp_iv_inter(iv, fd["result_bounds"])
+        return iv
+    ty = node.get("ty")
+    return cp_interval_type(ty, aliases) if ty is not None else (None, None)
+
+
+def cp_int_form(node, cs, aliases):
+    try:
+        return _cp_int_form(node, cs, aliases)
+    except _CpSat:
+        return cp_opaque(cs, cp_interval_eval(node, cs, aliases))
+
+
+def _cp_int_form(node, cs, aliases):
+    k = node.get("k")
+    if k == "lit":
+        v = node["v"]
+        if isinstance(v, int) and not isinstance(v, bool):
+            return cp_fconst(v)
+        return cp_opaque(cs, cp_interval_eval(node, cs, aliases))
+    if k == "var":
+        if cs is not None and node["name"] in cs["forms"]:
+            return cp_fcopy(cs["forms"][node["name"]])
+        if cs is not None and node["name"] in cs["viv"]:
+            iv = cs["viv"][node["name"]]
+        else:
+            iv = cp_interval_type(node.get("ty"), aliases)
+        return cp_opaque(cs, iv)
+    if k == "neg":
+        return cp_fscale(_cp_int_form(node["a"], cs, aliases), -1)
+    if k == "bin" and node["op"] in ("+", "-", "*"):
+        lf = _cp_int_form(node["a"], cs, aliases)
+        rf = _cp_int_form(node["b"], cs, aliases)
+        if node["op"] == "+":
+            return cp_fadd(lf, rf)
+        if node["op"] == "-":
+            return cp_fsub(lf, rf)
+        if not lf["c"]:
+            return cp_fscale(rf, lf["k"])
+        if not rf["c"]:
+            return cp_fscale(lf, rf["k"])
+        return cp_opaque(cs, cp_interval_eval(node, cs, aliases))
+    return cp_opaque(cs, cp_interval_eval(node, cs, aliases))
+
+
+# ---------------- Fourier-Motzkin
+
+def _cp_trit_of_set(s):
+    if s is None:
+        return None
+    if s == {True}:
+        return True
+    if s == {False}:
+        return False
+    return None
+
+
+def _cp_feasible(forms_le0, cs):
+    rows = []
+    vars_set = set()
+    err_bounds = []
+
+    def add_form(f):
+        coeffs = dict(f["c"])
+        elo, ehi = f["e"]
+        if (elo, ehi) != (0, 0):
+            eid = f"e{len(err_bounds)}"
+            err_bounds.append((eid, elo, ehi))
+            coeffs[eid] = coeffs.get(eid, 0) + 1
+        for at in coeffs:
+            vars_set.add(at)
+        rows.append((coeffs, -f["k"]))
+
+    for f in forms_le0:
+        add_form(f)
+    for at in sorted(vars_set):
+        if at.startswith("e") and at[1:].isdigit():
+            continue
+        iv = cs["atoms"].get(at, (None, None)) if cs is not None \
+            else (None, None)
+        if iv[1] is not None:
+            rows.append(({at: 1}, iv[1]))
+        if iv[0] is not None:
+            rows.append(({at: -1}, -iv[0]))
+    for (eid, elo, ehi) in err_bounds:
+        if ehi is not None:
+            rows.append(({eid: 1}, ehi))
+        if elo is not None:
+            rows.append(({eid: -1}, -elo))
+    seen = set()
+    urows = []
+    for c, r in rows:
+        if abs(r) > _CP_FMCAP:
+            raise _CpCap()
+        for v in c.values():
+            if abs(v) > _CP_FMCAP:
+                raise _CpCap()
+        key = (tuple(sorted(c.items())), r)
+        if key not in seen:
+            seen.add(key)
+            urows.append((c, r))
+    if len(vars_set) > _CP_MAXV or len(urows) > _CP_MAXR:
+        raise _CpCap()
+    return _cp_fm(urows, vars_set)
+
+
+def _cp_fm(rows, vars_set):
+    rows = [({k: Fraction(v) for k, v in c.items() if v != 0}, Fraction(r))
+            for c, r in rows]
+    for v in sorted(vars_set):
+        pos = []
+        neg = []
+        zero = []
+        for c, r in rows:
+            cv = c.get(v, 0)
+            if cv > 0:
+                pos.append((c, r))
+            elif cv < 0:
+                neg.append((c, r))
+            else:
+                zero.append((c, r))
+        new = list(zero)
+        for pc, pr in pos:
+            ap = pc[v]
+            for nc, nr in neg:
+                an = nc[v]
+                mp = -an
+                mn = ap
+                c = {}
+                for key in set(pc) | set(nc):
+                    if key == v:
+                        continue
+                    val = mp * pc.get(key, 0) + mn * nc.get(key, 0)
+                    if val:
+                        if abs(val.numerator) > _CP_FMCAP \
+                                or val.denominator > _CP_FMCAP:
+                            raise _CpCap()
+                        c[key] = val
+                rhs = mp * pr + mn * nr
+                if abs(rhs.numerator) > _CP_FMCAP \
+                        or rhs.denominator > _CP_FMCAP:
+                    raise _CpCap()
+                new.append((c, rhs))
+                if len(new) > _CP_MAXR:
+                    raise _CpCap()
+        rows = new
+    return all(r >= 0 for c, r in rows)
+
+
+def _cp_form_plus(f, delta):
+    return {"c": dict(f["c"]), "k": f["k"] + delta, "e": f["e"]}
+
+
+def cp_prove_le(E, cons, cs):
+    """True: E<=0 demostrado. False: refutado. None: desconocido."""
+    try:
+        negE = _cp_form_plus(cp_fscale(E, -1), 1)
+        if not _cp_feasible(list(cons) + [negE], cs):
+            return True
+        if not _cp_feasible(list(cons) + [E], cs):
+            return False
+        return None
+    except (_CpCap, _CpSat):
+        return None
+
+
+def cp_prove_cmp(fa, fb, op, cons, cs):
+    try:
+        D = cp_fsub(fa, fb)
+        if op == "<=":
+            return cp_prove_le(D, cons, cs)
+        if op == "<":
+            return cp_prove_le(_cp_form_plus(D, 1), cons, cs)
+        if op == ">=":
+            return cp_prove_le(cp_fscale(D, -1), cons, cs)
+        if op == ">":
+            return cp_prove_le(_cp_form_plus(cp_fscale(D, -1), 1),
+                               cons, cs)
+        if op in ("==", "<>"):
+            a = cp_prove_le(D, cons, cs)
+            b = cp_prove_le(cp_fscale(D, -1), cons, cs)
+            if a is True and b is True:
+                r = True
+            elif a is False or b is False:
+                r = False
+            else:
+                r = None
+            if op == "<>" and r is not None:
+                return not r
+            return r
+    except _CpSat:
+        return None
+    return None
+
+
+def _cp_and3(a, b):
+    if a is False or b is False:
+        return False
+    if a is True and b is True:
+        return True
+    return None
+
+
+def _cp_or3(a, b):
+    if a is True or b is True:
+        return True
+    if a is False and b is False:
+        return False
+    return None
+
+
+def _cp_flip3(a):
+    return None if a is None else (not a)
+
+
+# ---------------- conjuntos finitos en el cuerpo (para el estado de flujo)
+
+def cp_finset_body(node, cs, aliases):
+    k = node.get("k")
+    if k == "lit":
+        return frozenset({node["v"]})
+    if k == "var":
+        nm = node["name"]
+        if cs is not None and nm in cs["fin"]:
+            return cs["fin"][nm]
+        return cp_finset_type(node.get("ty"), aliases)
+    if k == "un" and node["op"] == "not":
+        s = cp_finset_body(node["a"], cs, aliases)
+        if s is None:
+            return None
+        return frozenset({not x for x in s if isinstance(x, bool)})
+    if k == "bin" and node["op"] in ("and", "or"):
+        a = cp_finset_body(node["a"], cs, aliases)
+        b = cp_finset_body(node["b"], cs, aliases)
+        if a is None or b is None:
+            return None
+        if node["op"] == "and":
+            return frozenset({(x and y) for x in a for y in b
+                              if isinstance(x, bool) and isinstance(y, bool)})
+        return frozenset({(x or y) for x in a for y in b
+                          if isinstance(x, bool) and isinstance(y, bool)})
+    if k == "bin" and node["op"] in ("<", "<=", ">", ">=", "==", "<>") \
+            or k == "in":
+        t = cp_bool_body(node, cs, aliases)
+        if t is True:
+            return frozenset({True})
+        if t is False:
+            return frozenset({False})
+        return frozenset({True, False})
+    return cp_finset_type(node.get("ty"), aliases)
+
+
+def cp_bool_body(node, cs, aliases):
+    k = node.get("k")
+    cons = list(cs["cons"]) if cs is not None else []
+    if k == "lit":
+        v = node["v"]
+        return v if isinstance(v, bool) else None
+    if k == "var":
+        nm = node["name"]
+        if cs is not None and nm in cs["fin"]:
+            return _cp_trit_of_set(cs["fin"][nm])
+        return _cp_trit_of_set(cp_finset_type(node.get("ty"), aliases))
+    if k == "un" and node["op"] == "not":
+        return _cp_flip3(cp_bool_body(node["a"], cs, aliases))
+    if k == "bin" and node["op"] in ("and", "or"):
+        a = cp_bool_body(node["a"], cs, aliases)
+        b = cp_bool_body(node["b"], cs, aliases)
+        return _cp_and3(a, b) if node["op"] == "and" else _cp_or3(a, b)
+    if k == "bin" and node["op"] in ("<", "<=", ">", ">=", "==", "<>"):
+        ca = cp_cat(node["a"].get("ty"), aliases)
+        cb = cp_cat(node["b"].get("ty"), aliases)
+        if ca == "int" and cb == "int":
+            return cp_prove_cmp(cp_int_form(node["a"], cs, aliases),
+                                cp_int_form(node["b"], cs, aliases),
+                                node["op"], cons, cs)
+        if node["op"] in ("==", "<>"):
+            fa = cp_finset_body(node["a"], cs, aliases)
+            fb = cp_finset_body(node["b"], cs, aliases)
+            if fa is None or fb is None:
+                return None
+            res = {(x == y) for x in fa for y in fb}
+            r = True if res == {True} else False if res == {False} \
+                else None
+            return (not r) if (node["op"] == "<>" and r is not None) else r
+        return None
+    if k == "in":
+        rt = resolve(node["type"], aliases)
+        if rt["k"] != "range":
+            return None
+        lo = rt["lo"]
+        hi = rt["hi"] if rt["closed"] else rt["hi"] - 1
+        f = cp_int_form(node["a"], cs, aliases)
+        try:
+            t1 = cp_prove_cmp(f, cp_fconst(lo), ">=", cons, cs)
+            t2 = cp_prove_cmp(f, cp_fconst(hi), "<=", cons, cs)
+        except _CpSat:
+            return None
+        return _cp_and3(t1, t2)
+    return _cp_trit_of_set(cp_finset_type(node.get("ty"), aliases))
+
+
+# ---------------- evaluacion de contratos (con sustituciones)
+
+def cp_contract_int_form(node, cmap):
+    try:
+        return _cp_cif(node, cmap)
+    except _CpSat:
+        return cp_opaque(cmap.get("cs"), (None, None))
+
+
+def _cp_cif(node, cmap):
+    cs = cmap.get("cs")
+    k = node.get("k")
+    if k == "lit":
+        v = node["v"]
+        if isinstance(v, int) and not isinstance(v, bool):
+            return cp_fconst(v)
+        return cp_opaque(cs, (None, None))
+    if k == "var":
+        nm = node["name"]
+        if nm == "result":
+            f = cmap.get("result_f")
+            return cp_fcopy(f) if f is not None \
+                else cp_opaque(cs, (None, None))
+        f = cmap.get("params_f", {}).get(nm)
+        if f is not None:
+            return cp_fcopy(f)
+        return cp_opaque(cs, (None, None))
+    if k == "old":
+        f = cmap.get("old_f", {}).get(node["name"])
+        return cp_fcopy(f) if f is not None else cp_opaque(cs, (None, None))
+    if k == "neg":
+        return cp_fscale(_cp_cif(node["a"], cmap), -1)
+    if k == "field" and node.get("name") == "len":
+        return cp_opaque(cs, cp_contract_len(node["a"], cmap))
+    if k == "bin" and node["op"] in ("+", "-", "*"):
+        lf = _cp_cif(node["a"], cmap)
+        rf = _cp_cif(node["b"], cmap)
+        if node["op"] == "+":
+            return cp_fadd(lf, rf)
+        if node["op"] == "-":
+            return cp_fsub(lf, rf)
+        if not lf["c"]:
+            return cp_fscale(rf, lf["k"])
+        if not rf["c"]:
+            return cp_fscale(lf, rf["k"])
+        return cp_opaque(cs, cp_iv_mul(cp_form_interval(lf, cs),
+                                       cp_form_interval(rf, cs)))
+    return cp_opaque(cs, (None, None))
+
+
+def cp_contract_len(obj, cmap):
+    if isinstance(obj, dict):
+        if obj.get("k") == "var":
+            nm = obj["name"]
+            if nm == "result":
+                return cmap.get("result_len", (0, None))
+            return cmap.get("len_iv", {}).get(nm, (0, None))
+        if obj.get("k") == "old":
+            return cmap.get("len_iv", {}).get(obj["name"], (0, None))
+    return (0, None)
+
+
+def cp_contract_finset(node, cmap):
+    k = node.get("k")
+    if k == "lit":
+        return frozenset({node["v"]})
+    if k == "var":
+        nm = node["name"]
+        if nm == "result":
+            return cmap.get("result_fin")
+        fs = cmap.get("params_fin", {}).get(nm)
+        if fs is not None or nm in cmap.get("params_fin", {}):
+            return fs
+        ty = node.get("ty")
+        if ty is not None and resolve(ty, cmap.get("aliases", {}))["k"] \
+                == "name":
+            return frozenset({resolve(ty, cmap["aliases"])["name"]})
+        return None
+    if k == "old":
+        return cmap.get("old_fin", {}).get(node["name"])
+    if k in ("bin", "un", "in"):
+        t = cp_contract_bool(node, cmap)
+        if t is True:
+            return frozenset({True})
+        if t is False:
+            return frozenset({False})
+        return frozenset({True, False})
+    return None
+
+
+def cp_contract_bool(node, cmap):
+    cs = cmap.get("cs")
+    cons = cmap.get("cons", [])
+    aliases = cmap.get("aliases", {})
+    k = node.get("k")
+    if k == "lit":
+        v = node["v"]
+        return v if isinstance(v, bool) else None
+    if k == "var":
+        nm = node["name"]
+        if nm == "result":
+            return _cp_trit_of_set(cmap.get("result_fin"))
+        if nm in cmap.get("params_fin", {}):
+            return _cp_trit_of_set(cmap["params_fin"][nm])
+        return _cp_trit_of_set(cp_contract_finset(node, cmap))
+    if k == "old":
+        return _cp_trit_of_set(cmap.get("old_fin", {}).get(node["name"]))
+    if k == "un" and node["op"] == "not":
+        return _cp_flip3(cp_contract_bool(node["a"], cmap))
+    if k == "bin" and node["op"] in ("and", "or"):
+        a = cp_contract_bool(node["a"], cmap)
+        b = cp_contract_bool(node["b"], cmap)
+        return _cp_and3(a, b) if node["op"] == "and" else _cp_or3(a, b)
+    if k == "bin" and node["op"] in ("<", "<=", ">", ">=", "==", "<>"):
+        ca = cp_cat(node["a"].get("ty"), aliases)
+        cb = cp_cat(node["b"].get("ty"), aliases)
+        if ca == "int" and cb == "int":
+            return cp_prove_cmp(cp_contract_int_form(node["a"], cmap),
+                                cp_contract_int_form(node["b"], cmap),
+                                node["op"], cons, cs)
+        if node["op"] in ("==", "<>"):
+            fa = cp_contract_finset(node["a"], cmap)
+            fb = cp_contract_finset(node["b"], cmap)
+            if fa is None or fb is None:
+                return None
+            res = {(x == y) for x in fa for y in fb}
+            r = True if res == {True} else False if res == {False} \
+                else None
+            return (not r) if (node["op"] == "<>" and r is not None) \
+                else r
+        return None
+    if k == "in":
+        rt = resolve(node["type"], aliases)
+        if rt["k"] != "range":
+            return None
+        lo = rt["lo"]
+        hi = rt["hi"] if rt["closed"] else rt["hi"] - 1
+        f = cp_contract_int_form(node["a"], cmap)
+        try:
+            t1 = cp_prove_cmp(f, cp_fconst(lo), ">=", cons, cs)
+            t2 = cp_prove_cmp(f, cp_fconst(hi), "<=", cons, cs)
+        except _CpSat:
+            return None
+        return _cp_and3(t1, t2)
+    return _cp_trit_of_set(cp_contract_finset(node, cmap))
+
+
+def cp_prove_clauses(clauses, cmap):
+    """True: todas demostradas. False: alguna refutada. None: desconocido."""
+    status = True
+    for cl in clauses:
+        t = cp_contract_bool(cl, cmap)
+        if t is False:
+            return False
+        if t is None:
+            status = None
+    return status
+
+
+def cp_extract_cons(node, form_func, aliases, pol=True):
+    """Restricciones (formas <= 0) de los atomos de un predicado."""
+    out = []
+    if not isinstance(node, dict):
+        return out
+    k = node.get("k")
+    if k == "bin" and node["op"] == "and":
+        if pol:
+            out += cp_extract_cons(node["a"], form_func, aliases, True)
+            out += cp_extract_cons(node["b"], form_func, aliases, True)
+        return out
+    if k == "bin" and node["op"] == "or":
+        if not pol:
+            out += cp_extract_cons(node["a"], form_func, aliases, False)
+            out += cp_extract_cons(node["b"], form_func, aliases, False)
+        return out
+    if k == "un" and node["op"] == "not":
+        return cp_extract_cons(node["a"], form_func, aliases, not pol)
+    if k == "bin" and node["op"] in ("<", "<=", ">", ">=", "==", "<>"):
+        op = node["op"] if pol else _cp_flip_op(node["op"])
+        if op == "<>":
+            return out
+        try:
+            fa = form_func(node["a"])
+            fb = form_func(node["b"])
+            if fa is None or fb is None:
+                return out
+            D = cp_fsub(fa, fb)
+            if op == "<=":
+                out.append(D)
+            elif op == "<":
+                out.append(_cp_form_plus(D, 1))
+            elif op == ">=":
+                out.append(cp_fscale(D, -1))
+            elif op == ">":
+                out.append(_cp_form_plus(cp_fscale(D, -1), 1))
+            elif op == "==":
+                out.append(D)
+                out.append(cp_fscale(D, -1))
+        except _CpSat:
+            return out
+        return out
+    if k == "in" and pol:
+        rt = resolve(node["type"], aliases)
+        if rt["k"] != "range":
+            return out
+        lo = rt["lo"]
+        hi = rt["hi"] if rt["closed"] else rt["hi"] - 1
+        try:
+            f = form_func(node["a"])
+            if f is None:
+                return out
+            out.append(_cp_form_plus(cp_fscale(f, -1), lo))
+            out.append(_cp_form_plus(f, -hi))
+        except _CpSat:
+            return out
+        return out
+    return out
+
+
+def cp_node_mentions(node, nm):
+    if isinstance(node, dict):
+        if node.get("k") == "var" and node.get("name") == nm:
+            return True
+        return any(cp_node_mentions(v, nm) for v in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(cp_node_mentions(v, nm) for v in node)
+    return False
+
+
+def cp_refine_viv(cs, exprs, aliases):
+    """Refina viv[] con atomos 'variable <cmp> expresion' hasta punto fijo."""
+    if cs is None:
+        return
+    atoms = []
+    for (e, pol) in exprs:
+        atoms += cp_flatten_atoms(e, pol, aliases)
+    if not atoms:
+        return
+    for _ in range(len(cs["viv"]) + 2):
+        changed = False
+        for at in atoms:
+            if "in" in at:
+                if not at["pol"]:
+                    continue
+                a = at["in"]
+                if a.get("k") != "var" or a["name"] not in cs["viv"]:
+                    continue
+                rt = resolve(at["type"], aliases)
+                if rt["k"] != "range":
+                    continue
+                hiv = rt["hi"] if rt["closed"] else rt["hi"] - 1
+                new = cp_iv_inter(cs["viv"][a["name"]],
+                                  (_cp_satbound(rt["lo"]),
+                                   _cp_satbound(hiv)))
+                if new != cs["viv"][a["name"]]:
+                    cs["viv"][a["name"]] = new
+                    changed = True
+                continue
+            op, l, r = at["op"], at["l"], at["r"]
+            for side, other, rev in ((l, r, False), (r, l, True)):
+                if side.get("k") != "var":
+                    continue
+                nm = side["name"]
+                if nm not in cs["viv"] or cp_node_mentions(other, nm):
+                    continue
+                oiv = cp_interval_eval(other, cs, aliases)
+                eff = _cp_flip_op(op) if rev else op
+                if eff == "<>":
+                    continue
+                new = cp_iv_tighten(cs["viv"][nm], eff, oiv)
+                if new != cs["viv"][nm]:
+                    cs["viv"][nm] = new
+                    changed = True
+        if not changed:
+            break
+
+
+# ---------------- estado de flujo: altas, resets, fusiones, ramas
+
+def cp_set_var(name, expr, expr_ty, declared_ty, subset_yes, aliases):
+    cs = CHECK.get("cs")
+    if cs is None:
+        return
+    cat = cp_cat(expr_ty, aliases) if expr_ty is not None else "other"
+    dcat = cp_cat(declared_ty, aliases) if declared_ty is not None \
+        else None
+    if cat == "int" or dcat == "int":
+        if declared_ty is not None:
+            decl_iv = cp_interval_type(declared_ty, aliases)
+        elif name in cs["decl_iv"]:
+            decl_iv = cs["decl_iv"][name]
+        else:
+            decl_iv = cp_interval_type(widen(expr_ty, aliases), aliases)
+        f = cp_int_form(expr, cs, aliases)
+        fi = cp_form_interval(f, cs)
+        viv = cp_iv_inter(fi, decl_iv)
+        cs["forms"][name] = f if subset_yes else cp_opaque(cs, viv)
+        cs["viv"][name] = viv
+        cs["decl_iv"][name] = decl_iv
+        cs["fin"].pop(name, None)
+        cs["decl_fin"].pop(name, None)
+    elif cat in _CP_FINCATS or dcat in _CP_FINCATS:
+        fs = cp_finset_body(expr, cs, aliases)
+        if declared_ty is not None:
+            dfs = cp_finset_type(declared_ty, aliases)
+        elif name in cs["decl_fin"]:
+            dfs = cs["decl_fin"][name]
+        else:
+            dfs = cp_finset_type(widen(expr_ty, aliases), aliases)
+        if fs is not None and dfs is not None:
+            fs = fs & dfs
+        cs["fin"][name] = fs
+        cs["decl_fin"][name] = dfs
+        cs["forms"].pop(name, None)
+        cs["viv"].pop(name, None)
+        cs["decl_iv"].pop(name, None)
+    else:
+        cs["forms"].pop(name, None)
+        cs["viv"].pop(name, None)
+        cs["decl_iv"].pop(name, None)
+        cs["fin"].pop(name, None)
+        cs["decl_fin"].pop(name, None)
+
+
+def cp_reset_var(cs, name):
+    if cs is None:
+        return
+    if name in cs["decl_iv"]:
+        iv = cs["decl_iv"][name]
+        cs["forms"][name] = cp_opaque(cs, iv)
+        cs["viv"][name] = iv
+    if name in cs["decl_fin"]:
+        cs["fin"][name] = cs["decl_fin"][name]
+
+
+def cp_set_loop_var(cs, name, elem_ty, aliases):
+    cat = cp_cat(elem_ty, aliases)
+    if cat == "int":
+        iv = cp_interval_type(elem_ty, aliases)
+        cs["forms"][name] = cp_opaque(cs, iv)
+        cs["viv"][name] = iv
+        cs["decl_iv"][name] = iv
+    elif cat in _CP_FINCATS:
+        fs = cp_finset_type(elem_ty, aliases)
+        cs["fin"][name] = fs
+        cs["decl_fin"][name] = fs
+
+
+def cp_merge_many(states, pre, aliases):
+    res = cp_copy_cs(pre)
+    for s in states:
+        for at, iv in s["atoms"].items():
+            res["atoms"][at] = iv
+        res["counter"] = max(res["counter"], s["counter"])
+    for nm in list(pre["forms"].keys()):
+        fl = [s["forms"].get(nm) for s in states]
+        vl = [s["viv"].get(nm, pre["viv"].get(nm)) for s in states]
+        if fl and all(f is not None and f == fl[0] for f in fl):
+            res["forms"][nm] = cp_fcopy(fl[0])
+            res["viv"][nm] = vl[0]
+        else:
+            hull = None
+            for v in vl:
+                if v is not None:
+                    hull = v if hull is None else cp_iv_hull(hull, v)
+            if hull is None:
+                hull = pre["viv"].get(nm, (None, None))
+            res["forms"][nm] = cp_opaque(res, hull)
+            res["viv"][nm] = hull
+    if len(states) == 1:
+        res["cons"] = list(states[0]["cons"])
+    for nm in list(pre["fin"].keys()):
+        vals = [s["fin"].get(nm, pre["fin"][nm]) for s in states]
+        if any(v is None for v in vals):
+            res["fin"][nm] = None
+        else:
+            u = frozenset()
+            for v in vals:
+                u = u | v
+            res["fin"][nm] = u
+    return res
+
+
+def cp_apply_branch(cs, cond, pol, aliases):
+    def ff(e):
+        return cp_int_form(e, cs, aliases)
+    cs["cons"] = list(cs["cons"]) + cp_extract_cons(cond, ff, aliases, pol)
+    cp_refine_viv(cs, [(cond, pol)], aliases)
+
+
+def cp_assigned_vars(stmts):
+    out = set()
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            k = obj.get("k")
+            if k == "fnlit":
+                return
+            if k == "assign":
+                root = obj.get("target")
+                while isinstance(root, dict) \
+                        and root.get("k") in ("field", "index"):
+                    root = root.get("obj") or root.get("a")
+                if isinstance(root, dict) and root.get("k") == "var":
+                    out.add(root["name"])
+            if k == "call":
+                for a in obj.get("args", []):
+                    if isinstance(a, dict) and a.get("change_arg") \
+                            and a.get("k") == "var":
+                        out.add(a["name"])
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                walk(v)
+
+    walk(stmts)
+    return out
+
+
+def _cp_entry_maps(params, aliases, cs):
+    params_f = {}
+    params_fin = {}
+    for prm in params:
+        nm = prm["name"]
+        ty = prm["type"]
+        cat = cp_cat(ty, aliases)
+        if cat == "int":
+            at = f"p:{nm}"
+            iv = cp_interval_type(ty, aliases)
+            cs["atoms"][at] = iv
+            cs["entry_atoms"][nm] = at
+            cs["atom_param"][at] = nm
+            f = {"c": {at: 1}, "k": 0, "e": (0, 0)}
+            cs["forms"][nm] = f
+            cs["viv"][nm] = iv
+            cs["decl_iv"][nm] = iv
+            params_f[nm] = f
+        elif cat in _CP_FINCATS:
+            fs = cp_finset_type(ty, aliases)
+            cs["fin"][nm] = fs
+            cs["decl_fin"][nm] = fs
+            cs["entry_fin"][nm] = fs
+            params_fin[nm] = fs
+        elif cat in ("list", "map", "text"):
+            cs["len_entry"][nm] = (0, None)
+    return params_f, params_fin
+
+
+def cp_init_fundef_cs(fd, aliases):
+    cs = cp_new_cs()
+    params_f, params_fin = _cp_entry_maps(fd["params"], aliases, cs)
+    cmap = {"cs": cs, "aliases": aliases, "params_f": params_f,
+            "params_fin": params_fin, "old_f": dict(params_f),
+            "old_fin": dict(params_fin), "result_f": None,
+            "result_fin": None, "len_iv": dict(cs["len_entry"]),
+            "result_len": (0, None), "cons": []}
+    cons = []
+    for cl in fd.get("requires", []):
+        cons += cp_extract_cons(cl, lambda e: cp_contract_int_form(e, cmap),
+                                aliases, True)
+    cs["cons"] = cons
+    cp_refine_viv(cs, [(cl, True) for cl in fd.get("requires", [])],
+                  aliases)
+    return cs
+
+
+def cp_init_fnlit_cs(e, outer_cs, outer_t, aliases):
+    cs = cp_new_cs()
+    _cp_entry_maps(e["params"], aliases, cs)
+    pnames = {p["name"] for p in e["params"]}
+    for nm, ty in outer_t.items():
+        if nm in pnames:
+            continue
+        if outer_cs is not None and nm in outer_cs["forms"]:
+            iv = outer_cs["viv"].get(
+                nm, cp_form_interval(outer_cs["forms"][nm], outer_cs))
+            cs["forms"][nm] = cp_opaque(cs, iv)
+            cs["viv"][nm] = iv
+            cs["decl_iv"][nm] = outer_cs["decl_iv"].get(nm, iv)
+        elif outer_cs is not None and nm in outer_cs["fin"]:
+            cs["fin"][nm] = outer_cs["fin"][nm]
+            cs["decl_fin"][nm] = outer_cs["decl_fin"].get(nm)
+        if outer_cs is not None and nm in outer_cs["len_entry"]:
+            cs["len_entry"][nm] = outer_cs["len_entry"][nm]
+    return cs
+
+
+def cp_prove_call(fd, argnodes, cs, aliases):
+    params_f = {}
+    params_fin = {}
+    len_iv = {}
+    for prm, arg in zip(fd["params"], argnodes):
+        nm = prm["name"]
+        if cp_cat(prm["type"], aliases) == "int":
+            params_f[nm] = cp_int_form(arg, cs, aliases)
+        params_fin[nm] = cp_finset_body(arg, cs, aliases)
+        len_iv[nm] = cp_len_interval(arg, cs, aliases)
+    cmap = {"cs": cs, "aliases": aliases, "params_f": params_f,
+            "params_fin": params_fin, "old_f": {}, "old_fin": {},
+            "result_f": None, "result_fin": None, "len_iv": len_iv,
+            "result_len": (0, None), "cons": list(cs["cons"])}
+    return cp_prove_clauses(fd.get("requires", []), cmap)
+
+
+def cp_prove_ensures(fd, cs, aliases, result_f, result_fin, result_len):
+    if cs is None or not fd.get("ensures"):
+        return True
+    old_f = {}
+    for nm, at in cs["entry_atoms"].items():
+        old_f[nm] = {"c": {at: 1}, "k": 0, "e": (0, 0)}
+    params_fin = dict(cs["entry_fin"])
+    params_fin.update(cs["fin"])
+    cmap = {"cs": cs, "aliases": aliases,
+            "params_f": dict(cs["forms"]), "params_fin": params_fin,
+            "old_f": old_f, "old_fin": dict(cs["entry_fin"]),
+            "result_f": result_f, "result_fin": result_fin,
+            "len_iv": dict(cs["len_entry"]), "result_len": result_len,
+            "cons": list(cs["cons"])}
+    return cp_prove_clauses(fd.get("ensures", []), cmap)
+
+
+def cp_implicit_result(fd, ret_ty, cs, aliases):
+    body = fd["body"]
+    last = body[-1] if body else None
+    if last is not None and last.get("k") == "exprstmt":
+        e = last["e"]
+        if e.get("k") == "lit" and e["v"] is NONE_VALUE:
+            return None, frozenset({NONE_VALUE}), (0, None)
+        return (cp_int_form(e, cs, aliases),
+                cp_finset_body(e, cs, aliases),
+                cp_len_interval(e, cs, aliases))
+    return (cp_opaque(cs, cp_interval_type(ret_ty, aliases)), None,
+            (0, None))
+
+
+# ---------------- validacion de contratos en las firmas (pase de firmas)
+
+def _cp_frag_len(node):
+    k = node.get("k")
+    if k == "var":
+        return len(node["name"])
+    if k == "old":
+        return 4 + len(node["name"]) + 1
+    if k == "lit":
+        v = node["v"]
+        if v is NONE_VALUE:
+            return 4
+        if v is True:
+            return 4
+        if v is False:
+            return 5
+        return max(1, len(fmt(v)))
+    if k == "bin":
+        return len(node["op"])
+    if k == "un":
+        return len(node["op"])
+    if k == "neg":
+        return 1
+    if k == "in":
+        return 2
+    if k == "field":
+        return len(node["name"])
+    if k == "call":
+        f = node.get("f")
+        return len(f["name"]) if isinstance(f, dict) \
+            and f.get("k") == "var" else 1
+    return 1
+
+
+def cp_solve_result_bounds(fd, aliases):
+    ret_t = fd["ret"] if fd["ret"] is not None else t_none()
+    iv = cp_interval_type(ret_t, aliases)
+    if not fd.get("ensures"):
+        return iv
+    mini = cp_new_cs()
+    params_f, _ = _cp_entry_maps(fd["params"], aliases, mini)
+    mini["atoms"]["R"] = iv
+    cmap = {"cs": mini, "aliases": aliases, "params_f": params_f,
+            "params_fin": {}, "old_f": dict(params_f), "old_fin": {},
+            "result_f": {"c": {"R": 1}, "k": 0, "e": (0, 0)},
+            "result_fin": None, "len_iv": dict(mini["len_entry"]),
+            "result_len": (0, None), "cons": []}
+    lo, hi = iv
+    for clause in fd["ensures"]:
+        for at in cp_flatten_atoms(clause, True, aliases):
+            if "in" in at:
+                a = at["in"]
+                if at["pol"] and a.get("k") == "var" \
+                        and a["name"] == "result":
+                    rt = resolve(at["type"], aliases)
+                    if rt["k"] == "range":
+                        hiv = rt["hi"] if rt["closed"] else rt["hi"] - 1
+                        lo = rt["lo"] if lo is None else max(lo, rt["lo"])
+                        hi = hiv if hi is None else min(hi, hiv)
+                continue
+            op = at["op"]
+            if op == "<>":
+                continue
+            try:
+                fa = cp_contract_int_form(at["l"], cmap)
+                fb = cp_contract_int_form(at["r"], cmap)
+                D = cp_fsub(fa, fb)
+            except _CpSat:
+                continue
+            if set(D["c"].keys()) - {"R"}:
+                continue
+            les = []
+            if op in ("<=", "=="):
+                les.append(D)
+            if op == "<":
+                les.append(_cp_form_plus(D, 1))
+            if op in (">=", "=="):
+                les.append(cp_fscale(D, -1))
+            if op == ">":
+                les.append(_cp_form_plus(cp_fscale(D, -1), 1))
+            for E in les:
+                c = E["c"].get("R", 0)
+                elo = E["e"][0]
+                if c == 0 or elo is None:
+                    continue
+                thr = Fraction(-E["k"] - elo, c)
+                if c > 0:
+                    b = thr.numerator // thr.denominator
+                    hi = b if hi is None else min(hi, b)
+                else:
+                    b = -((-thr.numerator) // thr.denominator)
+                    lo = b if lo is None else max(lo, b)
+    return (_cp_satbound(lo), _cp_satbound(hi))
+
+
+def cp_validate_contracts(fd, funcs, aliases):
+    params = {p["name"]: (p["type"], p["change"]) for p in fd["params"]}
+    ret_t = fd["ret"] if fd["ret"] is not None else t_none()
+
+    def frag_err(node, note):
+        raise StaticError("contract is outside the provable fragment",
+                          node.get("line", 1), node.get("col", 1),
+                          _cp_frag_len(node), note=note,
+                          help=_CP_HELP_FRAG)
+
+    def bad_cat(node):
+        cat = cp_cat(node.get("ty"), aliases)
+        if cat in ("real", "text", "bytes"):
+            frag_err(node, _CP_RTB)
+        if cat == "intnone":
+            frag_err(node, _CP_OPT)
+
+    def val(node, kind):
+        k = node["k"]
+        ty = node.get("ty")
+        if k == "lit":
+            v = node["v"]
+            if isinstance(v, float):
+                frag_err(node, _CP_RTB)
+            if isinstance(v, (str, bytes)):
+                frag_err(node, _CP_RTB)
+            return
+        if k == "var":
+            nm = node["name"]
+            if nm == "result":
+                if kind == "requires":
+                    frag_err(node, "'result' is only allowed in 'ensures'")
+                cat = cp_cat(ty, aliases)
+                if cat in ("real", "text", "bytes"):
+                    frag_err(node, _CP_RTB)
+                if cat == "intnone":
+                    frag_err(node, _CP_OPT)
+                if cat in ("list", "map", "struct", "func"):
+                    frag_err(node, _CP_GEN)
+                return
+            if nm in params:
+                cat = cp_cat(params[nm][0], aliases)
+                if cat in ("real", "text", "bytes") or cat == "intnone" \
+                        or cat in ("list", "map", "struct", "func"):
+                    bad_cat(node)
+                    frag_err(node, _CP_GEN)
+                return
+            if ty is not None:
+                rt = resolve(ty, aliases)
+                if rt["k"] == "name":
+                    return
+                if rt["k"] == "func":
+                    frag_err(node, "functions cannot be used in contracts")
+            frag_err(node, _CP_GEN)
+        if k == "old":
+            if kind == "requires":
+                frag_err(node, "'old' is only allowed in 'ensures', "
+                               "applied to a parameter")
+            cat = cp_cat(ty, aliases)
+            if cat in ("real", "text", "bytes") or cat == "intnone" \
+                    or cat in ("list", "map", "struct", "func"):
+                bad_cat(node)
+                frag_err(node, _CP_GEN)
+            return
+        if k == "bin":
+            op = node["op"]
+            if op in ("/", "%"):
+                frag_err(node, "division and modulo are not allowed "
+                               "in contracts")
+            val(node["a"], kind)
+            val(node["b"], kind)
+            if op in ("and", "or"):
+                for side in (node["a"], node["b"]):
+                    if subset3(side["ty"], t_base("Bool"), aliases) \
+                            != "yes":
+                        frag_err(side, _CP_GEN)
+                return
+            ca = cp_cat(node["a"].get("ty"), aliases)
+            cb = cp_cat(node["b"].get("ty"), aliases)
+            if op in ("<", "<=", ">", ">="):
+                if ca != "int" or cb != "int":
+                    bad_cat(node["a"] if ca != "int" else node["b"])
+                    frag_err(node, _CP_GEN)
+            elif op in ("==", "<>"):
+                if ca == "int" and cb == "int":
+                    pass
+                elif ca in _CP_FINCATS and cb in _CP_FINCATS:
+                    pass
+                else:
+                    bad_cat(node["a"] if ca not in ("int",) + _CP_FINCATS
+                            else node["b"])
+                    frag_err(node, _CP_GEN)
+            else:
+                if ca != "int" or cb != "int":
+                    bad_cat(node["a"] if ca != "int" else node["b"])
+                    frag_err(node, _CP_GEN)
+            return
+        if k == "un":
+            val(node["a"], kind)
+            return
+        if k == "neg":
+            val(node["a"], kind)
+            cat = cp_cat(node["a"].get("ty"), aliases)
+            if cat != "int":
+                bad_cat(node["a"])
+                frag_err(node, _CP_GEN)
+            return
+        if k == "in":
+            val(node["a"], kind)
+            if resolve(node["type"], aliases)["k"] != "range":
+                frag_err(node, "only ranges are allowed after 'in' "
+                               "in contracts")
+            return
+        if k == "field":
+            if node["name"] != "len":
+                frag_err(node, "only '.len' is allowed in contracts")
+            obj = node["a"]
+            lennote = ("'.len' in contracts applies to a parameter "
+                       "or 'old(parameter)'")
+            if obj["k"] == "var":
+                nm = obj["name"]
+                if nm == "result":
+                    if kind == "requires":
+                        frag_err(obj, "'result' is only allowed "
+                                      "in 'ensures'")
+                    if cp_cat(obj.get("ty"), aliases) \
+                            not in ("list", "map", "text"):
+                        frag_err(obj, lennote)
+                    return
+                if nm in params:
+                    if cp_cat(params[nm][0], aliases) \
+                            not in ("list", "map", "text"):
+                        frag_err(obj, lennote)
+                    if kind == "ensures" and params[nm][1]:
+                        frag_err(obj, "'len' of a 'change' parameter "
+                                      "is only allowed through "
+                                      "'old(p)' in 'ensures'")
+                    return
+                frag_err(obj, lennote)
+            elif obj["k"] == "old":
+                if kind == "requires":
+                    frag_err(obj, "'old' is only allowed in 'ensures', "
+                                  "applied to a parameter")
+                nm = obj["name"]
+                if nm not in params or cp_cat(params[nm][0], aliases) \
+                        not in ("list", "map", "text"):
+                    frag_err(obj, lennote)
+                return
+            else:
+                frag_err(obj, lennote)
+            return
+        if k == "call":
+            frag_err(node, "calls are not allowed in contracts")
+        if k == "index":
+            frag_err(node, "indexing is not allowed in contracts")
+        frag_err(node, _CP_GEN)
+
+    for kind in ("requires", "ensures"):
+        for clause in fd.get(kind, []):
+            env = {nm: ty for nm, (ty, _ch) in params.items()}
+            if kind == "ensures":
+                env["result"] = ret_t
+            old_refs = CHECK["refs"]
+            old_funcs = CHECK["funcs"]
+            old_cs = CHECK.get("cs")
+            old_types = CHECK["types"]
+            old_mut = CHECK["mut"]
+            CHECK["refs"] = set()
+            CHECK["funcs"] = funcs
+            CHECK["cs"] = None
+            CHECK["types"] = dict(env)
+            CHECK["mut"] = {nm: {"change": ch, "loop": False,
+                                  "param": True}
+                            for nm, (_ty, ch) in params.items()}
+            try:
+                t = check_expr(clause, aliases, env, [])
+            finally:
+                CHECK["refs"] = old_refs
+                CHECK["funcs"] = old_funcs
+                CHECK["cs"] = old_cs
+                CHECK["types"] = old_types
+                CHECK["mut"] = old_mut
+            if subset3(t, t_base("Bool"), aliases) != "yes":
+                raise type_mismatch(clause, t, t_base("Bool"), aliases,
+                                    f"'{kind}' must be a Bool expression")
+            val(clause, kind)
+    fd["result_bounds"] = cp_solve_result_bounds(fd, aliases)
 
 
 # ---------------------------------------------------------------- evaluacion (seccion 6)
@@ -3206,6 +5060,9 @@ def run_source(src, filename="program.tino"):
         CHECK["refs"] = set()
         CHECK["locals"] = set()
         CHECK["in_fn"] = False
+        CHECK["cs"] = cp_new_cs()
+        CHECK["fn"] = None
+        CHECK["cs_end"] = None
         for it in top_exprs:
             try:
                 it["ty"] = check_expr(it, aliases, {}, statics)
