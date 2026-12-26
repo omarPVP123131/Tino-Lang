@@ -44,6 +44,7 @@ pub enum Kind {
     VarDecl { name: String, ty: Ty, init: Box<Node>, len: usize },
     Assign { name: String, path: Vec<TargetStep>, init: Box<Node> },
     ExprStmt { e: Box<Node> },
+    Spawn { e: Box<Node> },
     If { cond: Box<Node>, then: Vec<Node>, els: Option<Vec<Node>>,
          is_expr: bool },
     Each { var: String, seq: Box<Node>, body: Vec<Node> },
@@ -588,6 +589,32 @@ impl<'a> Parser<'a> {
                                         t.line, t.col));
                 }
                 "cases" => return self.parse_cases(),
+                "spawn" => {
+                    let is_id = matches!(self.peek(1).t, Tok::Id(_));
+                    let is_paren = self.peek(1).is_op("(");
+                    if is_id || is_paren {
+                        let save = self.pos;
+                        self.next();
+                        if is_id {
+                            let e = self.parse_expr()?;
+                            return Ok(Node::new(
+                                Kind::Spawn { e: Box::new(e) },
+                                t.line, t.col));
+                        }
+                        if let Ok(e) = self.parse_expr() {
+                            let commit = matches!(e.kind, Kind::Fnlit { .. })
+                                || matches!(&e.kind,
+                                    Kind::Call { f, .. }
+                                        if matches!(f.kind, Kind::Fnlit { .. }));
+                            if commit {
+                                return Ok(Node::new(
+                                    Kind::Spawn { e: Box::new(e) },
+                                    t.line, t.col));
+                            }
+                        }
+                        self.pos = save;
+                    }
+                }
                 "requires" | "ensures" => {
                     return Err(StaticError {
                         msg: format!(
@@ -1034,6 +1061,18 @@ impl<'a> Parser<'a> {
                     "none" => return Ok(Ty::None_),
                     _ => {}
                 }
+                if matches!(name.as_str(), "Chan" | "Shared" | "Permit")
+                    && self.peek(0).is_op("(")
+                {
+                    self.next();
+                    let inner = self.parse_type()?;
+                    self.expect_op(")")?;
+                    return Ok(match name.as_str() {
+                        "Chan" => Ty::Chan(Box::new(inner)),
+                        "Shared" => Ty::Shared(Box::new(inner)),
+                        _ => Ty::Permit(Box::new(inner)),
+                    });
+                }
                 if self.peek(0).is_op(":") {
                     self.next();
                     let base = self.parse_type()?;
@@ -1363,6 +1402,9 @@ impl<'a> Parser<'a> {
                 // literal de funcion: (p: T, ...): R  nl  INDENT  bloque
                 let is_fnlit = (matches!(&self.peek(0).t, Tok::Id(_))
                     && self.peek(1).is_op(":"))
+                    || (self.peek(0).is_id("change")
+                        && matches!(&self.peek(1).t, Tok::Id(_))
+                        && self.peek(2).is_op(":"))
                     || (self.peek(0).is_op(")")
                         && self.peek(1).is_op(":"));
                 if is_fnlit {

@@ -22,6 +22,9 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     Struct(Vec<(String, Ty)>),
     Func(Vec<Ty>, Box<Ty>),
+    Chan(Box<Ty>),
+    Shared(Box<Ty>),
+    Permit(Box<Ty>),
 }
 
 impl PartialEq for Ty {
@@ -45,6 +48,8 @@ impl PartialEq for Ty {
             (Map(a1, a2), Map(b1, b2)) => a1 == b1 && a2 == b2,
             (Struct(fa), Struct(fb)) => fa == fb,
             (Func(pa, ra), Func(pb, rb)) => pa == pb && ra == rb,
+            (Chan(x), Chan(y)) | (Shared(x), Shared(y))
+            | (Permit(x), Permit(y)) => x == y,
             _ => false,
         }
     }
@@ -163,6 +168,9 @@ pub fn render(t: &Ty, aliases: &Aliases, expand_alias: bool) -> String {
                 .collect();
             format!("({})", inner.join(", "))
         }
+        Ty::Chan(e) => format!("Chan({})", render(e, aliases, false)),
+        Ty::Shared(e) => format!("Shared({})", render(e, aliases, false)),
+        Ty::Permit(e) => format!("Permit({})", render(e, aliases, false)),
         Ty::Func(args, ret) => {
             let inner: Vec<String> =
                 args.iter().map(|a| render(a, aliases, false)).collect();
@@ -375,6 +383,18 @@ fn includes(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
         }
         return Trit::Unknown;
     }
+    if let (Ty::Chan(x), Ty::Chan(y)) = (a, b) {
+        if matches!(resolve(x, aliases), Ty::Any) {
+            return Trit::Yes;
+        }
+        return includes(x, y, aliases);
+    }
+    if let (Ty::Shared(x), Ty::Shared(y)) = (a, b) {
+        return invariant_includes(x, y, aliases);
+    }
+    if let (Ty::Permit(x), Ty::Permit(y)) = (a, b) {
+        return invariant_includes(x, y, aliases);
+    }
     if let (Ty::List(x), Ty::List(y)) = (a, b) {
         return includes(x, y, aliases);
     }
@@ -417,6 +437,18 @@ fn includes(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
     Trit::Unknown
 }
 
+fn invariant_includes(x: &Ty, y: &Ty, aliases: &Aliases) -> Trit {
+    let r1 = includes(x, y, aliases);
+    let r2 = includes(y, x, aliases);
+    if r1 == Trit::Yes && r2 == Trit::Yes {
+        return Trit::Yes;
+    }
+    if r1 == Trit::No || r2 == Trit::No {
+        return Trit::No;
+    }
+    Trit::Unknown
+}
+
 fn a_name(t: &Ty) -> Option<&str> {
     match t {
         Ty::Name(n, _, _) => Some(n),
@@ -447,6 +479,9 @@ fn tag(t: &Ty) -> &'static str {
             Ty::Inter(_, _) => "inter",
             Ty::Never => "never",
             Ty::Any => "any",
+            Ty::Chan(_) => "chan",
+            Ty::Shared(_) => "shared",
+            Ty::Permit(_) => "permit",
             Ty::Base(_) | Ty::Range { .. } | Ty::Name(..) | Ty::Where { .. } => {
                 unreachable!()
             }
@@ -573,6 +608,11 @@ fn disjoint(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
     }
     if matches!(ga, "list" | "map") || matches!(gb, "list" | "map") {
         return Trit::Unknown;
+    }
+    if matches!(ga, "chan" | "shared" | "permit")
+        || matches!(gb, "chan" | "shared" | "permit")
+    {
+        return if ga != gb { Trit::Yes } else { Trit::Unknown };
     }
     Trit::Unknown
 }

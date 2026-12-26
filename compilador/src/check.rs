@@ -1,7 +1,7 @@
 //! Chequeo del RFC 0002 — reglas Lit/Var/Sub/Check/Error con todos los
 //! errores por corrida (seccion 8) y mensajes identicos a spec/tino_spec.py.
 
-use crate::parser::{Item, Kind, Lit, Node};
+use crate::parser::{Item, Kind, Lit, Node, TargetStep};
 use crate::contract::{self, Cs};
 use crate::types::{
     self, choose_size, render as render_ty, resolve, subset3, Aliases, Trit, Ty,
@@ -97,6 +97,7 @@ pub struct FnInfo {
     pub params: Vec<crate::parser::Param>,
     pub ret: Ty,
     pub builtin_print: bool,
+    pub builtin_conc: Option<String>,
     /// RFC 0005: clausulas de contrato (con tipos anotados al validar)
     pub requires: Vec<Node>,
     pub ensures: Vec<Node>,
@@ -159,6 +160,9 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     let r = resolve(t, aliases);
     match &r {
         Ty::List(e) => Ty::List(Box::new(widen(e, aliases))),
+        Ty::Chan(e) => Ty::Chan(Box::new(widen(e, aliases))),
+        Ty::Shared(e) => Ty::Shared(Box::new(widen(e, aliases))),
+        Ty::Permit(e) => Ty::Permit(Box::new(widen(e, aliases))),
         Ty::Map(k, v) => Ty::Map(
             Box::new(widen(k, aliases)),
             Box::new(widen(v, aliases)),
@@ -173,6 +177,18 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
             Ty::union(widen(a, aliases), widen(b, aliases))
         }
         _ => t.clone(),
+    }
+}
+
+/// RFC 0007: Shared/Permit son lineales (tambien en uniones y alias).
+pub(crate) fn is_linear_type(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Shared(_) | Ty::Permit(_) => true,
+        Ty::Union(a, b) => {
+            is_linear_type(&a, aliases) || is_linear_type(&b, aliases)
+        }
+        Ty::Where { base, .. } => is_linear_type(&base, aliases),
+        _ => false,
     }
 }
 
@@ -258,6 +274,7 @@ fn kind_name(k: &Kind) -> &'static str {
         Kind::Return { .. } => "return",
         Kind::Stop => "stop",
         Kind::Skip => "skip",
+        Kind::Spawn { .. } => "spawn",
         _ => "expr",
     }
 }
@@ -313,6 +330,16 @@ impl<'a> Checker<'a> {
         t: &Ty,
         statics: &mut Vec<StaticError>,
     ) -> Result<(), StaticError> {
+        self.check_type_ctx(t, statics, 1, 1)
+    }
+
+    fn check_type_ctx(
+        &self,
+        t: &Ty,
+        statics: &mut Vec<StaticError>,
+        line: usize,
+        col: usize,
+    ) -> Result<(), StaticError> {
         match t {
             Ty::Name(n, line, col) => {
                 if self.aliases.contains_key(n) {
@@ -333,7 +360,7 @@ impl<'a> Checker<'a> {
                 Ok(())
             }
             Ty::Where { var, base, pred } => {
-                self.check_type(base, statics)?;
+                self.check_type_ctx(base, statics, line, col)?;
                 let mut env = Scope::empty();
                 env.push_block();
                 env.types.insert(var.clone(), (**base).clone());
@@ -348,22 +375,71 @@ impl<'a> Checker<'a> {
                 }
                 Ok(())
             }
+            Ty::Chan(elem) => {
+                self.check_type_ctx(elem, statics, line, col)?;
+                Ok(())
+            }
+            Ty::Shared(elem) => {
+                self.check_type_ctx(elem, statics, line, col)?;
+                if is_linear_type(elem, self.aliases) {
+                    return Err(store_linear_err(
+                        "a shared block", elem, line, col));
+                }
+                Ok(())
+            }
+            Ty::Permit(elem) => {
+                self.check_type_ctx(elem, statics, line, col)?;
+                if is_linear_type(elem, self.aliases) {
+                    return Err(store_linear_err(
+                        "a permit", elem, line, col));
+                }
+                Ok(())
+            }
+            Ty::List(elem) => {
+                self.check_type_ctx(elem, statics, line, col)?;
+                if is_linear_type(elem, self.aliases) {
+                    return Err(store_linear_err(
+                        "a list", elem, line, col));
+                }
+                Ok(())
+            }
+            Ty::Map(k, v) => {
+                self.check_type_ctx(k, statics, line, col)?;
+                self.check_type_ctx(v, statics, line, col)?;
+                if is_linear_type(k, self.aliases) {
+                    return Err(store_linear_err("a map", k, line, col));
+                }
+                if is_linear_type(v, self.aliases) {
+                    return Err(store_linear_err("a map", v, line, col));
+                }
+                Ok(())
+            }
+            Ty::Struct(fields) => {
+                for (_f, ft) in fields {
+                    self.check_type_ctx(ft, statics, line, col)?;
+                    if is_linear_type(ft, self.aliases) {
+                        return Err(store_linear_err(
+                            "a struct", ft, line, col));
+                    }
+                }
+                Ok(())
+            }
             _ => {
                 for field in ["a", "b", "base", "elem", "key", "val", "ret"] {
                     if let Some(child) = child_of(t, field) {
-                        self.check_type(child, statics)?;
+                        self.check_type_ctx(child, statics, line, col)?;
                     }
                 }
                 if let Ty::Struct(fields) = t {
                     for (_f, ft) in fields {
-                        self.check_type(ft, statics)?;
+                        self.check_type_ctx(ft, statics, line, col)?;
                     }
                 }
                 if let Ty::Func(args, ret) = t {
                     for a in args {
-                        self.check_type(a, statics)?;
+                        self.check_type_ctx(a, statics, line, col)?;
                     }
-                    self.check_type(ret, statics)?;
+                    self.check_type_ctx(ret, statics, line, col)?;
                 }
                 Ok(())
             }
@@ -518,7 +594,7 @@ impl<'a> Checker<'a> {
                 ))
             }
             Kind::Call { f, args } => {
-                self.check_call(e, f, args, env, statics)
+                self.check_call(e, f, args, env, statics, "call")
             }
             Kind::Fnlit { params, ret, body } => self.check_fnlit(
                 e, params, ret.as_ref(), body, env, statics),
@@ -527,6 +603,7 @@ impl<'a> Checker<'a> {
             | Kind::ExprStmt { .. } | Kind::Each { .. }
             | Kind::While { .. } | Kind::Loop { .. }
             | Kind::Cases { .. } | Kind::Return { .. }
+            | Kind::Spawn { .. }
             | Kind::Stop | Kind::Skip => {
                 // una sentencia en posicion de expresion no existe
                 Err(StaticError::new(
@@ -540,7 +617,7 @@ impl<'a> Checker<'a> {
             Kind::Bin { .. } => self.check_bin(e, env, statics),
             Kind::In { a, ty } => {
                 self.check_expr(a, env, statics)?;
-                self.check_type(ty, statics)?;
+                self.check_type_ctx(ty, statics, e.line, e.col)?;
                 // pertenencia decidible ahora (solo) o en runtime
                 let ab = bounds_ty(&a.ty(), self.atom_ids, self.aliases);
                 let r = subset3(&ab, ty, self.aliases);
@@ -751,6 +828,19 @@ impl<'a> Checker<'a> {
                 for x in elems {
                     types.push(self.check_expr(x, env, statics)?);
                 }
+                for (x, t) in elems.iter().zip(types.iter()) {
+                    if is_linear_type(t, self.aliases) {
+                        let mut err = StaticError::new(
+                            "linear value cannot be stored in a list"
+                                .to_string(),
+                            x.line, x.col, 1,
+                        );
+                        err.help = Some(
+                            "move the value instead of storing it in a list"
+                                .to_string());
+                        return Err(err);
+                    }
+                }
                 let mut u = types[0].clone();
                 for t in types.iter().skip(1) {
                     u = Ty::union(u, t.clone());
@@ -773,6 +863,24 @@ impl<'a> Checker<'a> {
                 for (kx, vx) in pairs {
                     let tk = self.check_expr(kx, env, statics)?;
                     let tv = self.check_expr(vx, env, statics)?;
+                    if is_linear_type(&tk, self.aliases)
+                        || is_linear_type(&tv, self.aliases)
+                    {
+                        let bad = if is_linear_type(&tk, self.aliases) {
+                            kx
+                        } else {
+                            vx
+                        };
+                        let mut err = StaticError::new(
+                            "linear value cannot be stored in a map"
+                                .to_string(),
+                            bad.line, bad.col, 1,
+                        );
+                        err.help = Some(
+                            "move the value instead of storing it in a map"
+                                .to_string());
+                        return Err(err);
+                    }
                     kt = Some(match kt {
                         None => tk,
                         Some(prev) => Ty::union(prev, tk),
@@ -894,6 +1002,7 @@ impl<'a> Checker<'a> {
         args: &[Node],
         env: &mut Scope,
         statics: &mut Vec<StaticError>,
+        site_kind: &str,
     ) -> Result<Ty, StaticError> {
         // RFC 0005: llamada por nombre a funcion con 'requires' no pasa
         // por el caso Var (quedaria prohibida como valor); se anota la
@@ -931,6 +1040,17 @@ impl<'a> Checker<'a> {
                     }
                 }
                 return Ok(Ty::None_);
+            }
+        }
+        // RFC 0007: palabras de biblioteca de concurrencia
+        if let Kind::Var(n) = &f.kind {
+            if !env.types.contains_key(n) {
+                if let Some(bname) = env.funcs.get(n)
+                    .and_then(|i| i.builtin_conc.clone())
+                {
+                    return self.check_conc_call(
+                        &bname, e, args, env, statics);
+                }
             }
         }
         let rf = resolve(&tf, self.aliases);
@@ -1059,7 +1179,7 @@ impl<'a> Checker<'a> {
                     let cs = env.cs.as_mut().unwrap();
                     let pth = cs.path.clone();
                     contract::cert_site_push(
-                        "call", &fname, f.line as i64, f.col as i64, &pth);
+                        site_kind, &fname, f.line as i64, f.col as i64, &pth);
                     let r = contract::prove_call(
                         info, args, cs, (&env.types, &env.funcs), &ctx);
                     contract::cert_site_pop();
@@ -1098,6 +1218,207 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(ret)
+    }
+
+    fn conc_arity(
+        &self,
+        name: &str,
+        e: &Node,
+        nargs: usize,
+        want: usize,
+    ) -> Result<(), StaticError> {
+        if nargs != want {
+            let mut err = StaticError::new(
+                format!("wrong number of arguments for '{name}': expected {}, found {}",
+                        want, nargs),
+                e.line, e.col, 1,
+            );
+            err.note = Some("wrong call signature".to_string());
+            err.help = Some("check the number of arguments".to_string());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn conc_chan_arg(
+        &self,
+        a: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+        who: &str,
+    ) -> Result<Ty, StaticError> {
+        let ta = self.check_expr(a, env, statics)?;
+        let r = resolve(&ta, self.aliases);
+        match &r {
+            Ty::Chan(_) => Ok(r),
+            _ => Err(type_mismatch(
+                a, &ta, &Ty::Chan(Box::new(Ty::Any)), self.aliases,
+                Some(format!("'{who}' needs a channel")),
+            )),
+        }
+    }
+
+    fn conc_cap_arg(
+        &self,
+        a: &Node,
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+        who: &str,
+    ) -> Result<Ty, StaticError> {
+        let ta = self.check_expr(a, env, statics)?;
+        let r = resolve(&ta, self.aliases);
+        match &r {
+            Ty::Shared(_) | Ty::Permit(_) => Ok(r),
+            _ => Err(type_mismatch(
+                a, &ta, &Ty::Shared(Box::new(Ty::Any)), self.aliases,
+                Some(format!(
+                    "'{who}' needs a shared block or a permit")),
+            )),
+        }
+    }
+
+    fn check_conc_call(
+        &self,
+        name: &str,
+        e: &Node,
+        args: &[Node],
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        for a in args {
+            if a.change_arg.get() {
+                return Err(StaticError::new(
+                    format!("'{name}' does not accept 'change' arguments"),
+                    a.line, a.col, 1,
+                ));
+            }
+        }
+        match name {
+            "channel" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                let intt = Ty::Base("Int".into());
+                match subset3(&ta, &intt, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[0], &ta, &intt, self.aliases,
+                            Some("channel capacity must be Int".to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[0].guard.replace(Some(intt));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(Ty::Chan(Box::new(Ty::Any)))
+            }
+            "send" => {
+                self.conc_arity(name, e, args.len(), 2)?;
+                let rc = self.conc_chan_arg(&args[0], env, statics, "send")?;
+                let elem = match &rc {
+                    Ty::Chan(el) => (**el).clone(),
+                    _ => unreachable!(),
+                };
+                let tv = self.check_expr(&args[1], env, statics)?;
+                match subset3(&tv, &elem, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[1], &tv, &elem, self.aliases,
+                            Some("sent value does not fit the channel type"
+                                .to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[1].guard.replace(Some(elem));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(Ty::None_)
+            }
+            "recv" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let rc = self.conc_chan_arg(&args[0], env, statics, "recv")?;
+                Ok(match rc {
+                    Ty::Chan(el) => *el,
+                    _ => unreachable!(),
+                })
+            }
+            "shared" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let tv = self.check_expr(&args[0], env, statics)?;
+                if is_linear_type(&tv, self.aliases) {
+                    let mut err = StaticError::new(
+                        "linear value cannot be stored in a shared block"
+                            .to_string(),
+                        args[0].line, args[0].col, 1,
+                    );
+                    err.help = Some(
+                        "a block holds plain values, not capabilities"
+                            .to_string());
+                    return Err(err);
+                }
+                Ok(Ty::Shared(Box::new(tv)))
+            }
+            "permit" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                let r = resolve(&ta, self.aliases);
+                match &r {
+                    Ty::Shared(el) => Ok(Ty::Permit(el.clone())),
+                    _ => Err(type_mismatch(
+                        &args[0], &ta,
+                        &Ty::Shared(Box::new(Ty::Any)), self.aliases,
+                        Some("'permit' needs the owner handle (Shared);                               a Permit is already a capability"
+                            .to_string()),
+                    )),
+                }
+            }
+            "reclaim" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                let r = resolve(&ta, self.aliases);
+                match &r {
+                    Ty::Permit(el) => Ok(Ty::Shared(el.clone())),
+                    _ => Err(type_mismatch(
+                        &args[0], &ta,
+                        &Ty::Permit(Box::new(Ty::Any)), self.aliases,
+                        Some("'reclaim' needs a Permit".to_string()),
+                    )),
+                }
+            }
+            "get" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let r = self.conc_cap_arg(&args[0], env, statics, "get")?;
+                Ok(match r {
+                    Ty::Shared(el) | Ty::Permit(el) => *el,
+                    _ => unreachable!(),
+                })
+            }
+            "set" => {
+                self.conc_arity(name, e, args.len(), 2)?;
+                let r = self.conc_cap_arg(&args[0], env, statics, "set")?;
+                let elem = match &r {
+                    Ty::Shared(el) | Ty::Permit(el) => (**el).clone(),
+                    _ => unreachable!(),
+                };
+                let tv = self.check_expr(&args[1], env, statics)?;
+                match subset3(&tv, &elem, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[1], &tv, &elem, self.aliases,
+                            Some("stored value does not fit the block type"
+                                .to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[1].guard.replace(Some(elem));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(Ty::None_)
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn check_fnlit(
@@ -1140,7 +1461,7 @@ impl<'a> Checker<'a> {
         let mut result = Ok(Ty::None_);
         let mut seen: HashSet<String> = HashSet::new();
         for pr in params {
-            if let Err(err) = self.check_type(&pr.ty, statics) {
+            if let Err(err) = self.check_type_ctx(&pr.ty, statics, pr.line, pr.col) {
                 result = Err(err);
                 break;
             }
@@ -1209,7 +1530,7 @@ impl<'a> Checker<'a> {
             let mut info = FnInfo {
                 params: params.to_vec(),
                 ret: ret.cloned().unwrap_or(Ty::None_),
-                builtin_print: false,
+                builtin_print: false, builtin_conc: None,
                 requires: vec![],
                 ensures: vec![],
                 result_bounds: None,
@@ -1252,15 +1573,15 @@ impl<'a> Checker<'a> {
                     return Err(err);
                 }
                 for pr in params {
-                    self.check_type(&pr.ty, statics)?;
+                    self.check_type_ctx(&pr.ty, statics, pr.line, pr.col)?;
                 }
                 if let Some(r) = ret {
-                    self.check_type(r, statics)?;
+                    self.check_type_ctx(r, statics, *line, *col)?;
                 }
                 funcs.insert(name.clone(), FnInfo {
                     params: params.clone(),
                     ret: ret.clone().unwrap_or(Ty::None_),
-                    builtin_print: false,
+                    builtin_print: false, builtin_conc: None,
                     requires: requires.clone(),
                     ensures: ensures.clone(),
                     result_bounds: None,
@@ -1271,11 +1592,25 @@ impl<'a> Checker<'a> {
             funcs.insert("print".to_string(), FnInfo {
                 params: vec![],
                 ret: Ty::None_,
-                builtin_print: true,
+                builtin_print: true, builtin_conc: None,
                 requires: vec![],
                 ensures: vec![],
                 result_bounds: None,
             });
+        }
+        for bn in ["spawn", "channel", "send", "recv", "shared",
+                   "permit", "reclaim", "get", "set"] {
+            if !funcs.contains_key(bn) {
+                funcs.insert(bn.to_string(), FnInfo {
+                    params: vec![],
+                    ret: Ty::None_,
+                    builtin_print: false,
+                    builtin_conc: Some(bn.to_string()),
+                    requires: vec![],
+                    ensures: vec![],
+                    result_bounds: None,
+                });
+            }
         }
         // forma de main
         for it in items {
@@ -1398,7 +1733,7 @@ impl<'a> Checker<'a> {
         env.ret = Some(ret.cloned().unwrap_or(Ty::None_));
         let mut seen: HashSet<String> = HashSet::new();
         for pr in params {
-            self.check_type(&pr.ty, statics)?;
+            self.check_type_ctx(&pr.ty, statics, pr.line, pr.col)?;
             if !seen.insert(pr.name.clone()) {
                 let mut err = StaticError::new(
                     format!("duplicate parameter '{}'", pr.name),
@@ -1429,6 +1764,7 @@ impl<'a> Checker<'a> {
         let _cert_guard = CertCtxGuard::new(name);
         env.fn_ctx = Some((name.to_string(), ens_clauses.clone()));
         let ret_ty = self.check_block(body, &mut env, statics)?;
+        mv_function(params, body, &HashMap::new(), funcs, self.aliases)?;
         if !returns_always(body) {
             let want = env.ret.clone().unwrap_or(Ty::None_);
             match subset3(&ret_ty, &want, self.aliases) {
@@ -1536,7 +1872,7 @@ impl<'a> Checker<'a> {
     ) -> Result<Ty, StaticError> {
         match &st.kind {
             Kind::VarDecl { name, ty, init, len } => {
-                self.check_type(ty, statics)?;
+                self.check_type_ctx(ty, statics, st.line, st.col)?;
                 let ti = self.check_expr(init, env, statics)?;
                 let r = subset3(&ti, ty, self.aliases);
                 match r {
@@ -1580,7 +1916,7 @@ impl<'a> Checker<'a> {
                         let info = FnInfo {
                             params: params.clone(),
                             ret: ret.clone().unwrap_or(Ty::None_),
-                            builtin_print: false,
+                            builtin_print: false, builtin_conc: None,
                             requires: vec![],
                             ensures: vec![],
                             result_bounds: None,
@@ -1666,6 +2002,63 @@ impl<'a> Checker<'a> {
                                               info.params.clone());
                     }
                 }
+                Ok(Ty::None_)
+            }
+            Kind::Spawn { e } => {
+                if let Some(info) = env.funcs.get("spawn") {
+                    if info.builtin_conc.is_none() && !info.builtin_print {
+                        let mut err = StaticError::new(
+                            "'spawn' is a user-defined function and cannot                              be used as a statement".to_string(),
+                            st.line, st.col, 5,
+                        );
+                        err.help = Some(
+                            "rename the function or remove the spawn statement"
+                                .to_string());
+                        return Err(err);
+                    }
+                }
+                let (f, args) = match &e.kind {
+                    Kind::Call { f, args } => (f, args),
+                    _ => {
+                        let mut err = StaticError::new(
+                            "spawn requires a call".to_string(),
+                            st.line, st.col, 5,
+                        );
+                        err.help = Some(
+                            "spawn a call by name or a function literal:                              spawn f(args)".to_string());
+                        return Err(err);
+                    }
+                };
+                for a in args.iter() {
+                    if a.change_arg.get() {
+                        let mut err = StaticError::new(
+                            "cannot pass 'change' to a spawned task"
+                                .to_string(),
+                            a.line, a.col, 1,
+                        );
+                        err.help = Some(
+                            "a task receives copies; send the result back                              through a channel".to_string());
+                        return Err(err);
+                    }
+                }
+                if let Kind::Var(n) = &f.kind {
+                    if !env.types.contains_key(n) {
+                        if let Some(info) = env.funcs.get(n) {
+                            if info.builtin_conc.is_some()
+                                || info.builtin_print
+                            {
+                                let mut err = StaticError::new(
+                                    "spawn requires a call".to_string(),
+                                    st.line, st.col, 5,
+                                );
+                                err.help = Some(
+                                    "only user functions and function                                      literals can be spawned".to_string());
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                self.check_call(e, f, args, env, statics, "spawn")?;
                 Ok(Ty::None_)
             }
             Kind::ExprStmt { e } => self.check_expr(e, env, statics),
@@ -2218,10 +2611,544 @@ fn child_of<'t>(t: &'t Ty, field: &str) -> Option<&'t Ty> {
         ("b", Ty::Union(_, y)) | ("b", Ty::Inter(_, y)) => Some(y),
         ("base", Ty::Where { base, .. }) => Some(base),
         ("elem", Ty::List(x)) => Some(x),
+        ("elem", Ty::Chan(x)) | ("elem", Ty::Shared(x))
+        | ("elem", Ty::Permit(x)) => Some(x),
         ("key", Ty::Map(k, _)) => Some(k),
         ("val", Ty::Map(_, v)) => Some(v),
         ("ret", Ty::Func(_, r)) => Some(r),
         _ => None,
+    }
+}
+
+fn ty_pos(t: &Ty, line: usize, col: usize) -> (usize, usize) {
+    match t {
+        Ty::Name(_, l, c) => (*l, *c),
+        _ => (line, col),
+    }
+}
+
+fn store_linear_err(word: &str, t: &Ty, line: usize, col: usize) -> StaticError {
+    let (l, c) = ty_pos(t, line, col);
+    let mut e = StaticError::new(
+        format!("linear value cannot be stored in {word}"), l, c, 1);
+    e.help = Some(if word == "a shared block" || word == "a permit" {
+        "a block holds plain values, not capabilities".to_string()
+    } else {
+        format!("move the value instead of storing it in {word}")
+    });
+    e
+}
+
+// ------------------------------------------------------------ RFC 0007, s4:
+// analisis de flujo movido/vivo, independiente del de tipos.
+
+fn mv_err(line: usize, col: usize, name: &str) -> StaticError {
+    StaticError::new(
+        format!("use of moved value '{name}'"), line, col, name.len())
+}
+
+fn mv_use(
+    name: &str,
+    line: usize,
+    col: usize,
+    env: &HashMap<String, Ty>,
+    moved: &HashSet<String>,
+) -> Result<(), StaticError> {
+    if env.contains_key(name) && moved.contains(name) {
+        return Err(mv_err(line, col, name));
+    }
+    Ok(())
+}
+
+fn mv_function(
+    params: &[crate::parser::Param],
+    body: &[Node],
+    cap_env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let mut env: HashMap<String, Ty> = cap_env.clone();
+    for pr in params {
+        if pr.change && is_linear_type(&pr.ty, aliases) {
+            let mut e = StaticError::new(
+                "change parameter cannot have linear type".to_string(),
+                pr.line, pr.col, pr.len,
+            );
+            e.help = Some(
+                "linear values (Shared/Permit) move; they cannot be                  written back".to_string());
+            return Err(e);
+        }
+        env.insert(pr.name.clone(), pr.ty.clone());
+    }
+    mv_block(body, &mut env, &mut HashSet::new(), funcs, aliases)
+}
+
+fn mv_block(
+    stmts: &[Node],
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let snap_env = env.clone();
+    let entry_moved = moved.clone();
+    let mut declared: HashSet<String> = HashSet::new();
+    for st in stmts {
+        mv_stmt(st, env, moved, funcs, aliases, &mut declared)?;
+    }
+    *env = snap_env;
+    for nm in &declared {
+        if entry_moved.contains(nm) {
+            moved.insert(nm.clone());
+        } else {
+            moved.remove(nm);
+        }
+    }
+    Ok(())
+}
+
+fn mv_maybe_move_src(
+    init: &Node,
+    env: &HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    aliases: &Aliases,
+) {
+    if let Kind::Var(nm) = &init.kind {
+        if let Some(t) = env.get(nm) {
+            if is_linear_type(t, aliases) {
+                moved.insert(nm.clone());
+            }
+        }
+    }
+}
+
+fn mv_stmt(
+    st: &Node,
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+    declared: &mut HashSet<String>,
+) -> Result<(), StaticError> {
+    match &st.kind {
+        Kind::VarDecl { name, ty, init, .. } => {
+            mv_expr(init, env, moved, funcs, aliases)?;
+            mv_maybe_move_src(init, env, moved, aliases);
+            env.insert(name.clone(), widen(ty, aliases));
+            declared.insert(name.clone());
+            moved.remove(name);
+            Ok(())
+        }
+        Kind::Assign { name, path, init } => {
+            if path.is_empty() {
+                let is_new = !env.contains_key(name);
+                mv_expr(init, env, moved, funcs, aliases)?;
+                mv_maybe_move_src(init, env, moved, aliases);
+                if is_new {
+                    let ti = init.ty();
+                    env.insert(name.clone(), widen(&ti, aliases));
+                    declared.insert(name.clone());
+                }
+                moved.remove(name);
+                return Ok(());
+            }
+            for step in path {
+                if let TargetStep::Index { idx, .. } = step {
+                    mv_expr(idx, env, moved, funcs, aliases)?;
+                }
+            }
+            mv_use(name, st.line, st.col, env, moved)?;
+            mv_expr(init, env, moved, funcs, aliases)
+        }
+        Kind::ExprStmt { e } => mv_expr(e, env, moved, funcs, aliases),
+        Kind::Spawn { e } => mv_expr(e, env, moved, funcs, aliases),
+        Kind::If { cond, then, els, .. } => {
+            mv_if_like(cond, then, els.as_deref(), env, moved, funcs,
+                       aliases)
+        }
+        Kind::While { cond, body } => {
+            mv_loop(Some(cond), body, env, moved, funcs, aliases)
+        }
+        Kind::Loop { body } => mv_loop(None, body, env, moved, funcs, aliases),
+        Kind::Each { var, seq, body } => {
+            mv_each(var, seq, body, env, moved, funcs, aliases)
+        }
+        Kind::Cases { scrut, arms, other } => {
+            mv_cases(scrut, arms, other, env, moved, funcs, aliases)
+        }
+        Kind::Return { e } => mv_expr(e, env, moved, funcs, aliases),
+        Kind::Stop | Kind::Skip => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn mv_if_like(
+    cond: &Node,
+    then: &[Node],
+    els: Option<&[Node]>,
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    mv_expr(cond, env, moved, funcs, aliases)?;
+    let pre = moved.clone();
+    *moved = pre.clone();
+    mv_block(then, env, moved, funcs, aliases)?;
+    let then_moved = moved.clone();
+    let then_ret = returns_always(then);
+    let merged = if let Some(els) = els {
+        *moved = pre.clone();
+        mv_block(els, env, moved, funcs, aliases)?;
+        let else_moved = moved.clone();
+        let else_ret = returns_always(els);
+        if then_ret && !else_ret {
+            else_moved
+        } else if else_ret && !then_ret {
+            then_moved
+        } else {
+            then_moved.union(&else_moved).cloned().collect()
+        }
+    } else if then_ret {
+        pre
+    } else {
+        pre.union(&then_moved).cloned().collect()
+    };
+    *moved = merged;
+    Ok(())
+}
+
+fn mv_loop(
+    cond: Option<&Node>,
+    body: &[Node],
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let pre = moved.clone();
+    let run = |entry: &HashSet<String>,
+               env: &mut HashMap<String, Ty>,
+               moved: &mut HashSet<String>|
+     -> Result<HashSet<String>, StaticError> {
+        *moved = entry.clone();
+        if let Some(c) = cond {
+            mv_expr(c, env, moved, funcs, aliases)?;
+        }
+        mv_block(body, env, moved, funcs, aliases)?;
+        Ok(moved.clone())
+    };
+    let end1 = run(&pre, env, moved)?;
+    let entry2: HashSet<String> = pre.union(&end1).cloned().collect();
+    let result = if entry2 != pre {
+        let end2 = run(&entry2, env, moved)?;
+        pre.union(&end2).cloned().collect()
+    } else {
+        entry2
+    };
+    *moved = result;
+    Ok(())
+}
+
+fn mv_each(
+    var: &str,
+    seq: &Node,
+    body: &[Node],
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    mv_expr(seq, env, moved, funcs, aliases)?;
+    let sty = resolve(&seq.ty(), aliases);
+    let elem = match &sty {
+        Ty::List(e) => (**e).clone(),
+        Ty::Map(k, _) => (**k).clone(),
+        _ => Ty::Any,
+    };
+    let pre = moved.clone();
+    let run = |entry: &HashSet<String>,
+               env: &mut HashMap<String, Ty>,
+               moved: &mut HashSet<String>|
+     -> Result<HashSet<String>, StaticError> {
+        *moved = entry.clone();
+        let old_ty = env.get(var).cloned();
+        let was_moved = moved.contains(var);
+        env.insert(var.to_string(), widen(&elem, aliases));
+        moved.remove(var);
+        let r = mv_block(body, env, moved, funcs, aliases);
+        match old_ty {
+            Some(t) => {
+                env.insert(var.to_string(), t);
+            }
+            None => {
+                env.remove(var);
+            }
+        }
+        if was_moved {
+            moved.insert(var.to_string());
+        } else {
+            moved.remove(var);
+        }
+        r?;
+        Ok(moved.clone())
+    };
+    let end1 = run(&pre, env, moved)?;
+    let entry2: HashSet<String> = pre.union(&end1).cloned().collect();
+    let result = if entry2 != pre {
+        let end2 = run(&entry2, env, moved)?;
+        pre.union(&end2).cloned().collect()
+    } else {
+        entry2
+    };
+    *moved = result;
+    Ok(())
+}
+
+fn mv_cases(
+    scrut: &Node,
+    arms: &[crate::parser::CaseArm],
+    other: &Option<Vec<Node>>,
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    mv_expr(scrut, env, moved, funcs, aliases)?;
+    let pre = moved.clone();
+    let mut merged = pre.clone();
+    for arm in arms {
+        *moved = pre.clone();
+        mv_block(&arm.body, env, moved, funcs, aliases)?;
+        if !returns_always(&arm.body) {
+            merged = merged.union(moved).cloned().collect();
+        }
+    }
+    if let Some(o) = other {
+        *moved = pre.clone();
+        mv_block(o, env, moved, funcs, aliases)?;
+        if !returns_always(o) {
+            merged = merged.union(moved).cloned().collect();
+        }
+    }
+    *moved = merged;
+    Ok(())
+}
+
+fn mv_children(n: &Node) -> Vec<&Node> {
+    match &n.kind {
+        Kind::Bin { a, b, .. } => vec![a.as_ref(), b.as_ref()],
+        Kind::Un { a } | Kind::Neg { a } => vec![a.as_ref()],
+        Kind::In { a, .. } => vec![a.as_ref()],
+        Kind::Index { a, idx } => vec![a.as_ref(), idx.as_ref()],
+        Kind::Field { a, .. } => vec![a.as_ref()],
+        Kind::Ctor { args, .. } => args.iter().map(|x| &x.v).collect(),
+        Kind::List { elems } => elems.iter().collect(),
+        Kind::Map { pairs } => {
+            pairs.iter().flat_map(|(k, v)| [k, v]).collect()
+        }
+        Kind::Call { f, args } => {
+            let mut v: Vec<&Node> = vec![f.as_ref()];
+            v.extend(args.iter());
+            v
+        }
+        Kind::If { cond, then, els, .. } => {
+            let mut v: Vec<&Node> = vec![cond.as_ref()];
+            v.extend(then.iter());
+            if let Some(e) = els {
+                v.extend(e.iter());
+            }
+            v
+        }
+        Kind::Fnlit { body, .. } => body.iter().collect(),
+        Kind::VarDecl { init, .. } => vec![init.as_ref()],
+        Kind::Assign { path, init, .. } => {
+            let mut v: Vec<&Node> = Vec::new();
+            for step in path {
+                if let TargetStep::Index { idx, .. } = step {
+                    v.push(idx.as_ref());
+                }
+            }
+            v.push(init.as_ref());
+            v
+        }
+        Kind::ExprStmt { e } | Kind::Return { e }
+        | Kind::Spawn { e } => vec![e.as_ref()],
+        Kind::Each { seq, body, .. } => {
+            let mut v: Vec<&Node> = vec![seq.as_ref()];
+            v.extend(body.iter());
+            v
+        }
+        Kind::While { cond, body } => {
+            let mut v: Vec<&Node> = vec![cond.as_ref()];
+            v.extend(body.iter());
+            v
+        }
+        Kind::Loop { body } => body.iter().collect(),
+        Kind::Cases { scrut, arms, other } => {
+            let mut v: Vec<&Node> = vec![scrut.as_ref()];
+            for arm in arms {
+                v.extend(arm.body.iter());
+            }
+            if let Some(o) = other {
+                v.extend(o.iter());
+            }
+            v
+        }
+        _ => vec![],
+    }
+}
+
+fn mv_find_var_node(n: &Node, name: &str) -> Option<(usize, usize)> {
+    if let Kind::Var(nm) = &n.kind {
+        if nm == name {
+            return Some((n.line, n.col));
+        }
+    }
+    for c in mv_children(n) {
+        if let Some(p) = mv_find_var_node(c, name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn mv_fnlit(
+    e: &Node,
+    params: &[crate::parser::Param],
+    body: &[Node],
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let mut caps: HashMap<String, Ty> = HashMap::new();
+    let cap_names = e.captures.borrow().clone().unwrap_or_default();
+    for nm in &cap_names {
+        if let Some(ty) = env.get(nm).cloned() {
+            let (l, c) = body
+                .iter()
+                .find_map(|st| mv_find_var_node(st, nm))
+                .unwrap_or((e.line, e.col));
+            if moved.contains(nm) {
+                return Err(mv_err(l, c, nm));
+            }
+            if is_linear_type(&ty, aliases) {
+                let mut err = StaticError::new(
+                    format!("linear value '{nm}' cannot be captured"),
+                    l, c, nm.len(),
+                );
+                err.help = Some(
+                    "pass it as an argument (it moves) instead of                      capturing it".to_string());
+                return Err(err);
+            }
+            caps.insert(nm.clone(), ty);
+        }
+    }
+    mv_function(params, body, &caps, funcs, aliases)
+}
+
+fn mv_arg(
+    a: &Node,
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+    mv: bool,
+) -> Result<(), StaticError> {
+    if let Kind::Var(nm) = &a.kind {
+        if env.contains_key(nm) {
+            if moved.contains(nm) {
+                return Err(mv_err(a.line, a.col, nm));
+            }
+            if mv {
+                moved.insert(nm.clone());
+            }
+        }
+        return Ok(());
+    }
+    mv_expr(a, env, moved, funcs, aliases)
+}
+
+fn mv_call(
+    f: &Node,
+    args: &[Node],
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let fname: Option<String> = match &f.kind {
+        Kind::Var(nm) => Some(nm.clone()),
+        _ => None,
+    };
+    let mut bname: Option<String> = None;
+    let mut sig_args: Option<Vec<Ty>> = None;
+    if let Some(nm) = &fname {
+        if env.contains_key(nm) {
+            mv_use(nm, f.line, f.col, env, moved)?;
+        } else if let Some(info) = funcs.get(nm) {
+            if let Some(b) = &info.builtin_conc {
+                bname = Some(b.clone());
+            } else if !info.builtin_print {
+                sig_args = Some(
+                    info.params.iter().map(|p| p.ty.clone()).collect());
+            }
+        }
+    } else {
+        mv_expr(f, env, moved, funcs, aliases)?;
+    }
+    if sig_args.is_none() && bname.is_none() {
+        if let Ty::Func(at, _) = resolve(&f.ty(), aliases) {
+            sig_args = Some(at);
+        }
+    }
+    for (i, a) in args.iter().enumerate() {
+        let mut mv = false;
+        if let Some(b) = &bname {
+            if b == "send" && i == 1 {
+                mv = true;
+            } else if (b == "permit" || b == "reclaim") && i == 0 {
+                mv = true;
+            }
+        } else if !a.change_arg.get() {
+            if let Some(at) = &sig_args {
+                if i < at.len() && is_linear_type(&at[i], aliases) {
+                    mv = true;
+                }
+            }
+        }
+        mv_arg(a, env, moved, funcs, aliases, mv)?;
+    }
+    Ok(())
+}
+
+fn mv_expr(
+    e: &Node,
+    env: &mut HashMap<String, Ty>,
+    moved: &mut HashSet<String>,
+    funcs: &HashMap<String, FnInfo>,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    match &e.kind {
+        Kind::Var(nm) => mv_use(nm, e.line, e.col, env, moved),
+        Kind::Lit(_) | Kind::Old(_) => Ok(()),
+        Kind::Fnlit { params, body, .. } => {
+            mv_fnlit(e, params, body, env, moved, funcs, aliases)
+        }
+        Kind::Call { f, args } => {
+            mv_call(f, args, env, moved, funcs, aliases)
+        }
+        Kind::If { cond, then, els, .. } => {
+            mv_if_like(cond, then, els.as_deref(), env, moved, funcs,
+                       aliases)
+        }
+        _ => {
+            for c in mv_children(e) {
+                mv_expr(c, env, moved, funcs, aliases)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2567,8 +3494,8 @@ pub fn run(src: &str) -> Checked {
         atoms_rev,
     };
     for it in &items {
-        if let Item::Decl { ty, .. } = it {
-            if let Err(e) = checker.check_type(ty, &mut statics) {
+        if let Item::Decl { ty, line, col, .. } = it {
+            if let Err(e) = checker.check_type_ctx(ty, &mut statics, *line, *col) {
                 statics.push(e);
             }
         }

@@ -1205,6 +1205,9 @@ impl Asm {
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
         match &e.kind {
+            Kind::Spawn { .. } => {
+                return Err(unsupported(e, "spawn is not compiled yet"));
+            }
             Kind::Lit(l) => match l {
                 Lit::Int(v) => {
                     if (-2147483648..=2147483647).contains(v) {

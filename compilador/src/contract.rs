@@ -466,6 +466,9 @@ fn ty_key(t: &Ty) -> String {
         Ty::Inter(a, b) => format!("I({},{})", ty_key(a), ty_key(b)),
         Ty::Where { var, base, .. } => format!("W{var}({})", ty_key(base)),
         Ty::List(e) => format!("L({})", ty_key(e)),
+        Ty::Chan(e) => format!("C({})", ty_key(e)),
+        Ty::Shared(e) => format!("H({})", ty_key(e)),
+        Ty::Permit(e) => format!("P({})", ty_key(e)),
         Ty::Map(k, v) => format!("M({},{})", ty_key(k), ty_key(v)),
         Ty::Struct(fs) => format!(
             "S({})",
@@ -542,6 +545,9 @@ fn leaf_cats_rec(
         Ty::Where { base, .. } => leaf_cats_rec(base, ctx, eff, &seen2),
         Ty::Name(..) => ["atom".to_string()].into_iter().collect(),
         Ty::None_ => ["none".to_string()].into_iter().collect(),
+        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => {
+            ["other".to_string()].into_iter().collect()
+        }
         Ty::Union(a, b) => {
             let mut s = leaf_cats_rec(a, ctx, eff, &seen2);
             s.extend(leaf_cats_rec(b, ctx, eff, &seen2));
@@ -938,7 +944,7 @@ pub fn lookup_named(callnode: &Node, env: Env2<'_>) -> Option<FnInfo> {
         if let Kind::Var(nm) = &f.kind {
             if !env.0.contains_key(nm) {
                 if let Some(info) = env.1.get(nm) {
-                    if !info.builtin_print {
+                    if !info.builtin_print && info.builtin_conc.is_none() {
                         return Some(info.clone());
                     }
                 }
