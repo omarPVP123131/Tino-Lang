@@ -249,7 +249,12 @@ el certificado tampoco es nuevo \emph{per se}.
 \paragraph{Contratos.}
 Design by contract (Eiffel/Meyer) y lógica de Hoare (1969) son el linaje; la
 combinación ``contratos en firmas + demostración obligatoria + verificación
-obligatoria del binario'' es la apuesta de Tino.
+obligatoria del binario'' es la apuesta de Tino. El RFC 0005 la
+materializa: cláusulas \texttt{requires}/\texttt{ensures} sobre un
+fragmento acotado (intervalos, formas lineales y eliminación de
+Fourier--Motzkin sobre los racionales), demostradas en compilación en
+cada llamada y cada retorno; si no se demuestra, no compila — nunca
+se comprueban en ejecución.
 
 \paragraph{Donde puede estar la novedad (hipótesis de la tesis).}
 \begin{enumerate}
@@ -301,9 +306,9 @@ RFC & Contenido matemático & Resultado esperado \\
 \end{tabular}
 \end{center}
 
-Estado (21 de diciembre de 2026): los RFC 0000--0004 están implementados y
+Estado (21 de diciembre de 2026): los RFC 0000--0005 están implementados y
 con sus pruebas en verde (oráculo compilador–intérprete, prueba de mutación
-y batería de sondas); 0005--0007 están planeados.
+y batería de sondas); 0006--0007 están planeados.
 
 \section{Decisiones de diseño consolidadas}
 
@@ -321,6 +326,10 @@ Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en
         capturar copian; la escritura en sitio solo se permite en la variable
         dueña o en un parámetro \texttt{change} concedido en firma y
         llamada; sin referencias guardables.
+  \item \textbf{Contratos (0005):} demostrables al compilar, nunca en
+        ejecución — cláusulas \texttt{requires}/\texttt{ensures} sobre un
+        fragmento acotado (intervalos, formas lineales, Fourier--Motzkin);
+        una función con contratos solo es llamable por nombre.
 \end{itemize}
 
 \section{Riesgos}

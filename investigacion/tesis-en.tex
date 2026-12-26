@@ -247,7 +247,11 @@ certificate is not new \emph{per se} either.
 \paragraph{Contracts.}
 Design by contract (Eiffel/Meyer) and Hoare logic (1969) are the lineage; the
 combination ``contracts in signatures + mandatory proof + mandatory binary
-verification'' is Tino's bet.
+verification'' is Tino's bet. RFC 0005 materializes it:
+\texttt{requires}/\texttt{ensures} clauses over a bounded fragment
+(intervals, linear forms, and Fourier--Motzkin elimination over the
+rationals), proven at compile time at every call and every return; if
+not proven, it does not compile --- never checked at runtime.
 
 \paragraph{Where the novelty may be (thesis hypothesis).}
 \begin{enumerate}
@@ -299,9 +303,9 @@ RFC & Mathematical content & Expected result \\
 \end{tabular}
 \end{center}
 
-Status (December 21, 2026): RFCs 0000--0004 are implemented with their tests
+Status (December 21, 2026): RFCs 0000--0005 are implemented with their tests
 green (compiler–interpreter oracle, mutation testing, and probe battery);
-0005--0007 are planned.
+0006--0007 are planned.
 
 \section{Consolidated design decisions}
 
@@ -328,6 +332,10 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
         capturing copy; in-site writes are allowed only in the owning variable
         or in a \texttt{change} parameter granted in both signature and call;
         no storable references.
+  \item \textbf{Contracts (0005):} provable at compile time, never at
+        runtime --- \texttt{requires}/\texttt{ensures} clauses over a bounded
+        fragment (intervals, linear forms, Fourier--Motzkin); a function with
+        contracts is callable by name only.
 \end{itemize}
 
 \section{Risks}
