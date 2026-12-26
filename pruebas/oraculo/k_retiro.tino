@@ -1,0 +1,12 @@
+withdraw(change balance: Int, amount: Int): Int
+    requires amount > 0
+    requires amount <= balance
+    ensures result == balance
+    ensures result < old(balance)
+    ensures result >= 0
+    balance = balance - amount
+    return balance
+main()
+    b = 100
+    r = withdraw(change b, 30)
+    print(r, b)

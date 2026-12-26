@@ -1,0 +1,9 @@
+negar(change flag: Bool): Bool
+    requires flag == true
+    ensures result == false
+    flag = not flag
+    return flag
+main()
+    b = true
+    r = negar(change b)
+    print(r, b)

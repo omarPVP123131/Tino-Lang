@@ -1,0 +1,6 @@
+Positivo = x: Int where x > 0
+f(n: Positivo): Int
+    requires n > 0
+    n
+main()
+    print(f(3))

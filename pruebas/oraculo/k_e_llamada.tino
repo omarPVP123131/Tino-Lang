@@ -1,0 +1,7 @@
+f(x: Int): Int
+    requires x > 0
+    x
+g(n: Int): Int
+    f(n)
+main()
+    print(g(3))

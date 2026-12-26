@@ -1,0 +1,3 @@
+main()
+    ensures result == none
+    print(1)

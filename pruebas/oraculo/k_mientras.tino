@@ -1,0 +1,13 @@
+f(x: Int): Int
+    requires x > 0
+    x * 10
+envolver(n: Int): Int
+    requires n >= 0
+    total: Int = 0
+    i: Int = 0
+    while n > 0 and i < 3
+        total = total + f(n)
+        i = i + 1
+    total
+main()
+    print(envolver(5))

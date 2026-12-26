@@ -1,0 +1,5 @@
+f(x: Int): Int
+    requires x / 2 > 0
+    x
+main()
+    print(f(4))

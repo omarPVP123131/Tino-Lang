@@ -1,0 +1,7 @@
+absoluto(x: Int): Int
+    ensures result >= 0
+    if x >= 0
+        return x
+    return 0 - x
+main()
+    print(absoluto(0 - 5), absoluto(7))

@@ -1,0 +1,5 @@
+f(x: Int): Int
+    requires result > 0
+    x
+main()
+    print(f(3))

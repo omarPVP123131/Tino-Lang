@@ -1,0 +1,5 @@
+f(x: Int | none): Int
+    requires x > 0
+    1
+main()
+    print(f(3))

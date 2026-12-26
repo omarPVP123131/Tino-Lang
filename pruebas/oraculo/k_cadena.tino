@@ -1,0 +1,12 @@
+absoluto(x: Int): Int
+    ensures result >= 0
+    if x >= 0
+        return x
+    return 0 - x
+suma_abs(x: Int): Int
+    ensures result >= 0
+    a = absoluto(x)
+    b = absoluto(x)
+    a + b
+main()
+    print(suma_abs(0 - 7))

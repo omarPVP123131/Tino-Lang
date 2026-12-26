@@ -1,0 +1,5 @@
+primero(xs: [Int]): Int
+    requires xs.len > 0
+    xs[0]
+main()
+    print(primero([9, 8]))

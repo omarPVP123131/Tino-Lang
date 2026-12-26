@@ -1,0 +1,6 @@
+largo(s: Text): Int
+    requires s.len >= 0
+    ensures result >= 0
+    s.len
+main()
+    print(largo("hola"))

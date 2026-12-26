@@ -1,0 +1,7 @@
+f(x: Int): Int
+    requires x in 1..10
+    x * 3
+g(n: 1..10): Int
+    f(n)
+main()
+    print(g(4))

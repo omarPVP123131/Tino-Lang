@@ -1,0 +1,7 @@
+positivo(x: Int): Int
+    requires x > 0
+    x
+g(n: 1..1000000): Int
+    positivo(n)
+main()
+    print(g(21))

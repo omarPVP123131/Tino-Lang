@@ -1,0 +1,7 @@
+Color = Rojo | Azul
+es_rojo(c: Color): Bool
+    requires c == Rojo
+    ensures result == true
+    true
+main()
+    print(es_rojo(Rojo))

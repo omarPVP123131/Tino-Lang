@@ -85,6 +85,68 @@ MUTACIONES = [
         ("""f"identifiers must be ASCII, found '{word}'", line, start_col,""",
          """f"bad identifier '{word}'", line, start_col,"""),
     ]),
+    # ---- RFC 0005: contratos demostrables ----
+    ("prueba_de_llamada_omitida", [
+        ('    if contracted_fd is not None and CHECK.get("cs") is not None:',
+         "    if False:  # mut"),
+    ]),
+    ("prueba_de_retorno_omitido", [
+        ('        if _fn and _fn.get("ensures") and CHECK.get("cs") is not None:',
+         "        if False:  # mut"),
+    ]),
+    ("fm_siempre_factible", [
+        ("    return _cp_fm(urows, vars_set)", "    return True  # mut"),
+    ]),
+    ("fm_nunca_factible", [
+        ("    return _cp_fm(urows, vars_set)", "    return False  # mut"),
+    ]),
+    ("fm_sin_cotas_de_atomos", [
+        ("""        if iv[1] is not None:
+            rows.append(({at: 1}, iv[1]))
+        if iv[0] is not None:
+            rows.append(({at: -1}, -iv[0]))""",
+         """        if False:  # mut
+            rows.append(({at: 1}, iv[1]))
+        if False:  # mut
+            rows.append(({at: -1}, -iv[0]))"""),
+    ]),
+    ("change_sin_reset", [
+        ('            cp_reset_var(CHECK["cs"], _nm)', "            pass  # mut"),
+    ]),
+    ("old_es_el_final", [
+        ('        old_f[nm] = {"c": {at: 1}, "k": 0, "e": (0, 0)}',
+         '        old_f[nm] = dict(cs["forms"]).get(nm, {"c": {at: 1}, "k": 0, "e": (0, 0)})  # mut'),
+    ]),
+    ("fragmento_permite_division", [
+        ('            if op in ("/", "%"):', "            if False:  # mut"),
+    ]),
+    ("funcion_contrato_como_valor", [
+        ('            if _fd.get("requires") or _fd.get("ensures"):',
+         "            if False:  # mut"),
+    ]),
+    ("clausula_fuera_de_sitio", [
+        ('            if w in ("requires", "ensures"):',
+         "            if False:  # mut"),
+    ]),
+    ("ensures_implicito_omitido", [
+        ('        if fd.get("ensures") and not returns_always(fd["body"]):',
+         "        if False:  # mut"),
+    ]),
+    ("requires_no_refina_bool", [
+        ("""    for cl in fd.get("requires", []):
+        cp_refine_fin_from(cs, cl, True, aliases)""",
+         "    pass  # mut"),
+    ]),
+    ("result_en_requires_permitido", [
+        ("""                if kind == "requires":
+                    frag_err(node, "'result' is only allowed in 'ensures'")""",
+         """                if False:  # mut
+                    frag_err(node, "'result' is only allowed in 'ensures'")"""),
+    ]),
+    ("mensaje_requires_roto", [
+        ("cannot prove 'requires' of '{fname}' at this call",
+         "cannot prove 'requires' of '{fname}' when calling"),
+    ]),
 ]
 
 
@@ -100,6 +162,9 @@ def construir(src_text, raiz):
     t4 = os.path.join(HERE, "test_0004.py")
     if os.path.exists(t4):
         shutil.copy(t4, os.path.join(raiz, "pruebas", "spec", "test_0004.py"))
+    t5 = os.path.join(HERE, "test_0005.py")
+    if os.path.exists(t5):
+        shutil.copy(t5, os.path.join(raiz, "pruebas", "spec", "test_0005.py"))
     return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
 
 
@@ -107,7 +172,8 @@ def correr_suite(src_text, raiz):
     construir(src_text, raiz)
     spec_dir = os.path.join(raiz, "pruebas", "spec")
     p = subprocess.run(
-        [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004"],
+        [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004",
+         "test_0005"],
         cwd=spec_dir, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stderr
 

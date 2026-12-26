@@ -1,0 +1,7 @@
+f(change xs: [Int]): Int
+    requires xs.len > 0
+    ensures old(xs).len > 0
+    xs[0]
+main()
+    ys = [7, 8]
+    print(f(change ys))

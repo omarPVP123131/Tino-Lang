@@ -1,0 +1,7 @@
+f(x: Int): Int
+    requires x > 0
+    x + 1
+main()
+    doble = (y: 1..100): Int
+                f(y) * 2
+    print(doble(21))

@@ -1,0 +1,5 @@
+mal(x: Int): Int
+    ensures result >= 0
+    return x
+main()
+    print(mal(3))
