@@ -1,6 +1,6 @@
 # RFC 0006 — Certificado de compilación y verificador independiente
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** el formato del certificado que acompaña a cada binario, las pruebas que contiene (objetos de Farkas para las obligaciones del 0005), cómo las fundamenta un verificador independiente escrito contra las reglas y no contra el compilador, cuándo se verifica (`tino run`, `tino verify`, `tino install`) y el mecanismo del lanzador autocontenido que lo consigue en Linux sin tocar el kernel. Cierra el encargo del 0001 §7.2 («Cómo se consigue esa obligación en Linux sin tocar el kernel: se diseña en el RFC 0006») y la pregunta R3 de la tesis. Seguridad en la interfaz: **ningún binario Tino se ejecuta sin que su certificado se haya verificado antes** (0000, tabla «Certificado»).
 
@@ -30,7 +30,7 @@ cabecera    ::= "TINO-CERT-1\n"
                 "target-sha256 " (hex64 | "none") "\n"
                 "entries " n\n                      (n = número de entradas)
 entrada     ::= "entry " id "\n"
-                "site " ("call" | "return") " " nombre " " linea ":" columna "\n"
+                "site " ("call" | "return" | "finproof") " " nombre " " linea ":" columna "\n"
                 "path " contexto (" " decision)* "\n"
                 "goal " fila "\n"
                 ("hyp " origen " " fila "\n")*
@@ -43,16 +43,17 @@ origen      ::= "clause:" nombre
 contexto    ::= nombre_funcion            (la del sitio; ver §3.1)
 decision    ::= "if:" linea ":" ("T" | "F")
               | "while:" linea ":in"
+              | "loop:" linea ":in"
               | "cases:" linea ":" k
               | "fnlit:" linea
 fila        ::= terminos " <= " entero          (Σ término ≤ rhs)
 terminos    ::= "0" | termino (" " termino)*
 termino     ::= entero "*" atomo                  (coeficiente ≠ 0, átomos ordenados por nombre)
-atomo       ::= nombre | "len:" nombre | "old:" nombre | "lenold:" nombre
-              | "result" | "e" digitos
+atomo       ::= nombre | "old:" nombre | "len:" nombre | "result"
+              | "e" digitos | nombre "$" digitos | "o$" digitos
 ```
 
-§1.1 **Filas canónicas.** Toda fila (meta o hipótesis) se escribe en forma canónica: multiplicada por el mínimo entero positivo que la hace entera (los coeficientes del demostrador son racionales en general) y dividida entre el máximo común divisor de coeficientes y término independiente. Los términos van ordenados por nombre de átomo (orden de bytes) y el término vacío se escribe `0`. Los átomos usan los nombres canónicos: el nombre de la variable o parámetro; `len:p` para `old(p)` no: `len:p` es la longitud **final** de `p` y `lenold:p` la de entrada (`old(p).len`); `old:p` para `old(p)`; `result` para el valor devuelto (antes de sustituirlo, §3.3); los átomos ε de cada entrada se numeran `e0`, `e1`, … por orden de primera aparición recorriendo la meta y luego las hipótesis en orden, y dentro de cada forma de izquierda a derecha.
+§1.1 **Filas canónicas.** Toda fila (meta o hipótesis) se escribe en forma canónica: multiplicada por el mínimo entero positivo que la hace entera (los coeficientes del demostrador son racionales en general) y dividida entre el máximo común divisor de coeficientes y término independiente. Los términos van ordenados por nombre de átomo (orden de bytes) y el término vacío se escribe `0`. Los átomos usan los nombres canónicos: el nombre de la variable o parámetro; `len:p` para la longitud asociada a `p` (en contexto de contrato, `p.len` y `old(p).len` comparten este átomo); `old:p` para el valor de entrada de `p`; `result` para el valor devuelto (antes de sustituirlo, §3.3); los opacos con nombre del estado de flujo llevan su versión `<var>$<v>` y los frescos sin nombre se numeran `o$0`, `o$1`, … por primera aparición; los átomos ε de cada entrada se numeran `e0`, `e1`, … por orden de primera aparición recorriendo la meta y luego las hipótesis en orden, y dentro de cada forma de izquierda a derecha.
 
 §1.2 **Entradas y pesos.** Cada entrada corresponde a una llamada con éxito del demostrador a «demostrar una forma ≤ 0» (en el espec, un `cp_prove_le` que devuelve verdadero; también las refutaciones de las que depende un `<>` demostrado, §3.2). La entrada afirma que el sistema {meta} ∪ {hipótesis} es **infactible**, y lo testifica con pesos enteros: el primer peso multiplica a la meta y los demás a las hipótesis en orden; todos ≥ 0, el de la meta > 0, y
 
@@ -61,7 +62,7 @@ atomo       ::= nombre | "len:" nombre | "old:" nombre | "lenold:" nombre
 Σ wᵢ · (rhs de la fila i) < 0
 ```
 
-(el lema de Farkas para sistemas ≤ sobre ℚ: tal combinación es exactamente una contradicción, comprobable sin buscar). Un programa sin contratos —o sin obligaciones— produce un certificado válido con `entries 0`.
+(el lema de Farkas para sistemas ≤ sobre ℚ: tal combinación es exactamente una contradicción, comprobable sin buscar). Un programa sin contratos —o sin obligaciones— produce un certificado válido con `entries 0`. Las entradas `finproof` son auxiliares: su sitio es la posición de la comparación del cuerpo cuya hoja finita decidieron al demostrar la obligación (con la misma forma de líneas), y el verificador las usa solo para decidir esa hoja durante la reproducción (§3.2); no son sitios de obligación ni exigen cobertura por sí mismas. La emisión deduplica entradas exactamente iguales (sitio, ruta, meta, hipótesis y pesos), conservando la primera posición.
 
 §1.3 **Núcleo y destino.** El núcleo del certificado es todo excepto la línea `target-sha256`. El intérprete no produce ELF, así que escribe `target-sha256 none`; el compilador escribe el SHA-256 de los bytes del ELF que emitió. La comparación espec↔compilador del oráculo se hace sobre el núcleo, byte a byte. Un verificador al que se le entrega un destino **exige** la línea con hex y que coincida; con `none` rechaza (§5).
 
@@ -85,24 +86,24 @@ el núcleo es:
 TINO-CERT-1
 source-sha256 <hex de la fuente>
 target-sha256 none
-entries 4
+entries 3
 entry e0
+site return f 4:3
+path f
+goal 0 <= -1
+hyp clause:f -1*old:x <= -1
+hyp interval:old:x 1*old:x <= 9223372036854775807
+hyp interval:old:x -1*old:x <= 9223372036854775808
+weights 1 0 0 0
+entry e1
 site call f 7:10
 path g
-goal 1*y <= 0
-hyp clause:g -1*y <= -1
-weights 1 1
-entry e1
-site return f 4:3
-path f
-goal 0 <= -1
-weights 1
+goal 1*old:y <= 0
+hyp clause:g -1*old:y <= -1
+hyp interval:old:y 1*old:y <= 9223372036854775807
+hyp interval:old:y -1*old:y <= 9223372036854775808
+weights 1 1 0 0
 entry e2
-site return f 4:3
-path f
-goal 0 <= -1
-weights 1
-entry e3
 site call g 9:9
 path main
 goal 0 <= -1
@@ -110,7 +111,7 @@ weights 1
 end
 ```
 
-(La llamada `f(y)` en `g` se demuestra porque el `requires` de `g` da `y ≥ 1` y la meta negada pide `y ≤ 0`: suma `rhs = -1 < 0`. El `ensures result == x` de `f` se demuestra en las dos direcciones con la forma constante `0 ≤ 0` refutada por `0 ≤ -1`.)
+(La llamada `f(y)` en `g` se demuestra porque el `requires` de `g` da `old:y ≥ 1` y la meta negada pide `old:y ≤ 0`: con pesos `1 1 0 0` los átomos se cancelan y el rhs suma `-1 < 0` (las filas `interval:` concurren con peso 0). El `ensures result == x` de `f` se demuestra en las dos direcciones, pero ambas metas se canonican a la misma fila `0 <= -1` y la entrada duplicada se emite una sola vez: por eso hay tres entradas y no cuatro.)
 
 ### 2. Emisión: testigos en el demostrador
 
