@@ -1,6 +1,6 @@
 # RFC 0006 — Certificado de compilación y verificador independiente
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** el formato del certificado que acompaña a cada binario, las pruebas que contiene (objetos de Farkas para las obligaciones del 0005), cómo las fundamenta un verificador independiente escrito contra las reglas y no contra el compilador, cuándo se verifica (`tino run`, `tino verify`, `tino install`) y el mecanismo del lanzador autocontenido que lo consigue en Linux sin tocar el kernel. Cierra el encargo del 0001 §7.2 («Cómo se consigue esa obligación en Linux sin tocar el kernel: se diseña en el RFC 0006») y la pregunta R3 de la tesis. Seguridad en la interfaz: **ningún binario Tino se ejecuta sin que su certificado se haya verificado antes** (0000, tabla «Certificado»).
 
