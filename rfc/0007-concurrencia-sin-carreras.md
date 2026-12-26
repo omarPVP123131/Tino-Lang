@@ -1,6 +1,6 @@
 # RFC 0007 — Concurrencia sin carreras
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** el modelo de concurrencia del lenguaje — tareas lanzadas con `spawn`, canales tipados con transferencia por movimiento (`send`/`recv`), bloques compartidos con permiso de dueño lineal (`Shared`/`Permit`) —, su análisis estático de linealidad y movimiento, el scheduler cooperativo determinista de la primera versión y la evolución declarada a hilos del sistema, y cómo se relacionan con los contratos (0005) y el certificado (0006). Cierra la promesa del 0000 («concurrencia sin carreras desde el inicio») y la del 0001 §6 («compartir solo con permiso comprobable»), y responde en la parte de concurrencia a la hipótesis (b) de la tesis («seguridad de memoria y de concurrencia demostrable»). Seguridad en la interfaz: **ningún dato se comparte sin capacidad única comprobable, y el certificado sigue obligando en cada tarea**.
 
@@ -24,7 +24,9 @@ Una **tarea** es una ejecución concurrente con su propio estado local (variable
 
 ```
 spawn f(argumentos)            -- f es una función definida por el usuario (por nombre)
-spawn (x: Int) { … }(5)        -- un literal de función, con captura por copia (0003 §5)
+spawn (x: Int): none          -- un literal de función, con captura por copia (0003 §5)
+    cuerpo
+(5)
 ```
 
 - `spawn` es palabra de biblioteca con forma especial (§6): no consume reservas (las 16 palabras del 0001 §3 quedan intactas). Si el usuario define su propio `spawn`, la forma sentencia se desactiva.
@@ -90,7 +92,7 @@ El análisis es de propósito local (por función y por tarea): no cruza llamada
 - Al desbloquearse, la tarea despertada va al final de la cola. Así, el entrelazado de `print` y de comunicaciones es **determinista**: el mismo programa produce siempre la misma salida, y el oráculo puede comparar programas concurrentes byte a byte.
 - Una tarea que nunca bloquea ni termina no cede jamás (limitación declarada de lo cooperativo): puede hacer esperar a las demás, no corromperlas.
 
-§5.2 **Runtime (compilador).** Las pilas de tarea se asignan con `mmap` (256 KiB por tarea, liberadas al terminar) y el cambio de contexto es un intercambio de registros guardados en los únicos puntos de bloqueo —no hay preempción que interrumpa a media sentencia—. Los canales son colas circulares con dos colas de espera (emisores y receptores), protegidas por el turno único del scheduler: en v1 no hace falta ningún cerrojo porque solo una tarea corre a la vez. Este es exactamente el punto que cambia con los hilos del sistema (§5.5): la cola necesitará sincronización del runtime, pero ninguna sentencia del lenguaje lo nota.
+§5.2 **Runtime (compilador).** Las pilas de tarea se asignan con `mmap` (8 MiB por tarea, retenidas hasta el fin del proceso: en v1 no se liberan al terminar la tarea) y el cambio de contexto es un intercambio de registros guardados en los únicos puntos de bloqueo —no hay preempción que interrumpa a media sentencia—. Los canales son colas circulares con dos colas de espera (emisores y receptores), protegidas por el turno único del scheduler: en v1 no hace falta ningún cerrojo porque solo una tarea corre a la vez. Este es exactamente el punto que cambia con los hilos del sistema (§5.5): la cola necesitará sincronización del runtime, pero ninguna sentencia del lenguaje lo nota.
 
 §5.3 **Contratos y certificado con concurrencia.** El estado de flujo de cada tarea es local (como el de una función en el 0005): sin memoria compartida mutable que seguir, el replay del 0006 no cambia de modelo. Dos precisiones:
 
