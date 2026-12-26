@@ -394,6 +394,9 @@ fn ty_key(t: &Ty) -> String {
         Ty::Inter(a, b) => format!("I({},{})", ty_key(a), ty_key(b)),
         Ty::Where { var, base, .. } => format!("W{var}({})", ty_key(base)),
         Ty::List(e) => format!("L({})", ty_key(e)),
+        Ty::Chan(e) => format!("C({})", ty_key(e)),
+        Ty::Shared(e) => format!("H({})", ty_key(e)),
+        Ty::Permit(e) => format!("P({})", ty_key(e)),
         Ty::Map(k, v) => format!("M({},{})", ty_key(k), ty_key(v)),
         Ty::Struct(fs) => format!(
             "S({})",
@@ -483,6 +486,9 @@ fn leaf_cats_rec(
             }
         }
         Ty::List(_) => ["list".to_string()].into_iter().collect(),
+        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => {
+            ["other".to_string()].into_iter().collect()
+        }
         Ty::Map(..) => ["map".to_string()].into_iter().collect(),
         Ty::Struct(_) => ["struct".to_string()].into_iter().collect(),
         Ty::Func(..) => ["func".to_string()].into_iter().collect(),

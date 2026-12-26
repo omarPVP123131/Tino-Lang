@@ -16,6 +16,16 @@ const DEPTH_ADDR: u64 = RW_BASE;
 const HEAP_PTR_ADDR: u64 = RW_BASE + 8;
 const HEAP_START: u64 = RW_BASE + 0x1000;
 const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+/// Pila de cada tarea (RFC 0007, seccion 5.2): mmap propio por tarea.
+const TASK_STACK_SIZE: i64 = 8 * 1024 * 1024;
+/// Globales del scheduler en el segmento RW (tras DEPTH y HEAP_PTR).
+const CUR_TASK_ADDR: u64 = RW_BASE + 16;
+const READY_HEAD_ADDR: u64 = RW_BASE + 24;
+const READY_TAIL_ADDR: u64 = RW_BASE + 32;
+const NEXT_TID_ADDR: u64 = RW_BASE + 40;
+const ALIVE_ADDR: u64 = RW_BASE + 48;
+const ALL_HEAD_ADDR: u64 = RW_BASE + 56;
+const SCHED_RSP_ADDR: u64 = RW_BASE + 64;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -41,11 +51,19 @@ enum Reg {
     Rax = 0,
     Rcx = 1,
     Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
     Rsi = 6,
     Rdi = 7,
     R8 = 8,
     R9 = 9,
     R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
 }
 
 fn rex(reg: Reg, rm: Reg) -> u8 {
@@ -80,6 +98,7 @@ struct Asm {
     fails: Vec<Fail>,
     atom_map: HashMap<String, i32>,
     atom_slots: Vec<Option<String>>,
+    user_funcs: std::collections::HashSet<String>,
     str_n: usize,
     lbl_n: usize,
 }
@@ -97,6 +116,7 @@ impl Asm {
             fails: Vec::new(),
             atom_map: HashMap::new(),
             atom_slots: Vec::new(),
+            user_funcs: std::collections::HashSet::new(),
             str_n: 0,
             lbl_n: 0,
         }
@@ -416,6 +436,8 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
         "p_bool" => "q_bool".into(),
         "p_text" => "q_text".into(),
         "p_atom" => "q_atom".into(),
+        "p_chan" => "q_chan".into(),
+        "p_cap" => "q_cap".into(),
         // p_st_* ya termina sin salto de linea
         other => other.to_string(),
     }
@@ -446,6 +468,8 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Base(b) if b == "Int" => "p_int".into(),
         Ty::Base(b) if b == "Bool" => "p_bool".into(),
         Ty::Base(b) if b == "Text" => "p_text".into(),
+        Ty::Chan(_) => "p_chan".into(),
+        Ty::Shared(_) | Ty::Permit(_) => "p_cap".into(),
         _ => "p_int".into(),
     }
 }
@@ -466,6 +490,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
             printable(x, aliases) && printable(y, aliases)
         }
         Ty::Any => true,
+        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
         _ => false,
     }
 }
@@ -629,6 +654,33 @@ pub fn compile(
         bind_expr(e, &mut top_binder);
     }
     let top_frame = top_binder.finish(0);
+    for item in &checked.items {
+        if let crate::parser::Item::Fundef { name, .. } = item {
+            a.user_funcs.insert(name.clone());
+        }
+    }
+    let needs_sched = {
+        let mut used = false;
+        for item in &checked.items {
+            match item {
+                crate::parser::Item::Fundef { body, .. } => {
+                    for st in body {
+                        if node_uses_conc(st, &a.user_funcs) {
+                            used = true;
+                        }
+                    }
+                }
+                crate::parser::Item::Expr(e) => {
+                    if node_uses_conc(e, &a.user_funcs) {
+                        used = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        used
+    };
+    let top_label = a.label();
 
     // ---- literales fnlit a emitir (cuerpos propios) ----
     let mut fnlit_nodes: Vec<*const Node> = Vec::new();
@@ -655,7 +707,30 @@ pub fn compile(
     a.b.push(0x55); // push rbp
     a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
     init_heap(&mut a);
-    if checked.has_main {
+    if needs_sched {
+        init_depth(&mut a);
+        // la tarea inicial: main (o el fragmento superior) como cierre
+        heap_alloc(&mut a, 16);
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = clos
+        a.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
+        if checked.has_main {
+            a.abs.push((a.b.len(), "f_main".to_string()));
+        } else {
+            a.abs.push((a.b.len(), top_label.clone()));
+        }
+        a.b.extend(&[0u8; 8]);
+        a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+        a.b.extend(&[0x48, 0x31, 0xD2]); // xor edx, edx
+        a.b.extend(&[0x48, 0x89, 0x51, 0x08]); // mov [rcx+8], rdx
+        a.mov_rdi_rax(); // rdi = clos
+        a.mov_ri32(Reg::Rsi, 0);
+        a.mov_ri32(Reg::Rdx, 0);
+        a.mov_ri32(Reg::Rcx, 0);
+        a.mov_ri32(Reg::R8, 0);
+        a.mov_ri32(Reg::R9, 0);
+        a.call("r_task_create");
+        a.call("r_sched_run");
+    } else if checked.has_main {
         init_depth(&mut a);
         a.call("f_main");
     } else {
@@ -721,6 +796,9 @@ pub fn compile(
             .ok_or_else(|| internal("marco de fnlit sin asignar"))?;
         a.mark(&format!("fn_{:x}", *ptr as usize));
         prologue(&mut a, frame.frame);
+        // el cierre llega en r10 (convencion de llamada): se guarda en
+        // el slot fijo del marco para las lecturas de capturas
+        a.store_rbp(frame.clos, Reg::R10);
         let node: &Node = unsafe { &**ptr };
         if let Kind::Fnlit { params, .. } = &node.kind {
             copy_args(&mut a, params.len());
@@ -746,6 +824,26 @@ pub fn compile(
         ctx.epilogue = save_ep;
     }
 
+    if needs_sched && !checked.has_main {
+        // el fragmento superior como cuerpo de la tarea inicial
+        a.mark(&top_label);
+        prologue(&mut a, top_frame.frame);
+        for e in &top_exprs {
+            a.emit(e, &top_frame, &mut ctx, aliases)?;
+            a.pop_rax();
+            let t = e.ty();
+            check_printable(&t, aliases, e)?;
+            a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            let pr = printer_for(&t, aliases);
+            a.call(&pr);
+            if pr.starts_with("p_st_") {
+                a.call("nl");
+            }
+        }
+        a.b.push(0xC9); // leave
+        a.b.push(0xC3); // ret
+    }
+
     // ---- bloques de fallo: mensaje + exit 1 (sin reimpresion) ----
     let fails = std::mem::take(&mut a.fails);
     for f in fails {
@@ -762,6 +860,7 @@ pub fn compile(
 
     // ---- ayudantes
     emit_helpers(&mut a, &top_frame);
+    emit_conc_runtime(&mut a);
 
     // ---- impresoras de structs imprimibles (recursivos)
     let mut st_seen: std::collections::HashSet<String> =
@@ -996,6 +1095,7 @@ fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
                 }
             }
         }
+        Kind::Spawn { e } => collect_fnlits(e, out),
         Kind::VarDecl { init, .. } | Kind::Assign { init, .. } => {
             collect_fnlits(init, out)
         }
@@ -1047,6 +1147,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             }
         }
         Kind::ExprStmt { e } => bind_expr(e, b),
+        Kind::Spawn { e } => bind_expr(e, b),
         Kind::If { cond, then, els, .. } => {
             bind_expr(cond, b);
             bind_block(then, b);
@@ -1181,6 +1282,7 @@ fn bind_expr(e: &Node, b: &mut Binder) {
                 bind_block(ob, b);
             }
         }
+        Kind::Spawn { e } => bind_expr(e, b),
         Kind::Return { e } => bind_expr(e, b),
         Kind::Stop | Kind::Skip | Kind::ExprStmt { .. }
         | Kind::VarDecl { .. } | Kind::Assign { .. } => {}
@@ -1413,8 +1515,11 @@ impl Asm {
                 return Err(unsupported(e, "map literals are not compiled yet"));
             }
             Kind::Call { f, args } => {
+                let conc_name = self.conc_builtin_name(f);
                 let is_print = matches!(&f.kind, Kind::Var(nm) if nm == "print");
-                if is_print && !ctx.user_print {
+                if let Some(cn) = &conc_name {
+                    self.emit_conc(cn, e, args, frame, ctx, aliases)?;
+                } else if is_print && !ctx.user_print {
                     for (i, arg) in args.iter().enumerate() {
                         if i > 0 {
                             self.call("sp");
@@ -1690,7 +1795,7 @@ impl Asm {
                 self.b.extend(&[0x4C, 0x8B, 0x01]); // mov r8,[rcx]
                 self.b.extend(&[0x4D, 0x89, 0xC1]); // mov r9, r8
                 self.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
-                self.b.extend(&[0x49, 0x89, 0x09]); // mov [rcx], r9
+                self.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 // r15 = dst, r14 = origen, r13 = n, r12 = i
@@ -1841,6 +1946,18 @@ impl Asm {
                 self.emit(e, frame, ctx, aliases)?;
                 if !want_value {
                     self.pop_rax();
+                }
+            }
+            Kind::Spawn { e } => {
+                let (f, args) = match &e.kind {
+                    Kind::Call { f, args } => (f, args),
+                    _ => return Err(unsupported(st, "spawn requires a call")),
+                };
+                self.emit_spawn(e, f, args, frame, ctx, aliases)?;
+                // el valor de la tarea se descarta (RFC 0007, seccion 1)
+                self.mov_rax_imm32(0);
+                if want_value {
+                    self.push_rax();
                 }
             }
             Kind::If { cond, then, els, .. } => {
@@ -2266,6 +2383,12 @@ impl Asm {
             Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text" => {
                 self.mov_rax_imm32(1)
             }
+            // Chan/Shared/Permit (RFC 0007): el valor nace de su unico
+            // constructor (channel/shared/permit) ya chequeado; como en
+            // Base, la pertenencia se da por construccion
+            Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) | Ty::Func(..) => {
+                self.mov_rax_imm32(1)
+            }
             Ty::Union(x, y) => {
                 let try_b = self.label();
                 self.emit_fits(Reg::R9, x, frame, ctx, aliases)?;
@@ -2344,9 +2467,25 @@ fn struct_field_index(t: &Ty, name: &str, aliases: &Aliases) -> usize {
 }
 
 fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError> {
-    let v = const_eval(e)
-        .map(|v| v.fmt())
-        .ok_or_else(|| unsupported(e, "guard message needs a constant value"))?;
+    let v = match const_eval(e) {
+        Some(v) => v.fmt(),
+        None => {
+            // Chan/Shared/Permit: la pertenencia vale por construccion
+            // (emit_fits devuelve 1), asi que este mensaje nunca se
+            // imprime; basta un texto cualquiera para el bloque de fallo
+            match resolve(g, aliases) {
+                Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) | Ty::Func(..) => {
+                    "?".to_string()
+                }
+                _ => {
+                    return Err(unsupported(
+                        e,
+                        "guard message needs a constant value",
+                    ))
+                }
+            }
+        }
+    };
     Ok(format!(
         "value {v} does not fit {} (line {})",
         crate::types::render(g, aliases, true),
@@ -2451,6 +2590,1040 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
             })
         }
     })
+}
+
+// --------------------------------------------------------------- RFC 0007
+// Runtime de concurrencia: scheduler FIFO cooperativo (tareas con pila
+// propia via mmap, cambio de contexto en los bloqueos) y canales.
+// Convenciones de objetos (heap):
+//   Chan:   [0]=cap [8]=len [16]=head [24]=queue(ptr cap slots)
+//           [32]=send_head [40]=send_tail [48]=recv_head [56]=recv_tail
+//   Cap:    [0]=block(ptr) ; Block: [0]=valor
+//   Task:   [0]=tid [8]=state(0 listo,1 corriendo,2 bloqueado,3 hecho)
+//           [16]=rsp guardado [24]=depth [32]=block_line [40]=result
+//           [48]=pending [56]=wait_next [64]=all_next [72]=stack_base
+//           [80]=clos [88]=nargs [96]=change_mask [112]=spawn_line
+//           [120..]=argumentos en linea
+
+impl Asm {
+    /// mov dst, src (64 bits)
+    fn mov_rr(&mut self, dst: Reg, src: Reg) {
+        self.b.push(rex(src, dst));
+        self.b.push(0x89);
+        self.b.push(0xC0 | (code(src) << 3) | code(dst));
+    }
+    /// add dst, src
+    fn add_rr(&mut self, dst: Reg, src: Reg) {
+        self.b.push(rex(src, dst));
+        self.b.push(0x01);
+        self.b.push(0xC0 | (code(src) << 3) | code(dst));
+    }
+    /// sub dst, src
+    fn sub_rr(&mut self, dst: Reg, src: Reg) {
+        self.b.push(rex(src, dst));
+        self.b.push(0x29);
+        self.b.push(0xC0 | (code(src) << 3) | code(dst));
+    }
+    /// cmp a, b
+    fn cmp_rr(&mut self, a: Reg, b: Reg) {
+        self.b.push(rex(b, a));
+        self.b.push(0x39);
+        self.b.push(0xC0 | (code(b) << 3) | code(a));
+    }
+    /// test a, b
+    fn test_rr(&mut self, a: Reg, b: Reg) {
+        self.b.push(rex(b, a));
+        self.b.push(0x85);
+        self.b.push(0xC0 | (code(b) << 3) | code(a));
+    }
+    /// mov dst, imm32 (signo extendido)
+    fn mov_ri32(&mut self, dst: Reg, v: i32) {
+        self.b.push(rex(Reg::Rax, dst));
+        self.b.push(0xC7);
+        self.b.push(0xC0 | code(dst));
+        self.b.extend(&v.to_le_bytes());
+    }
+    /// movabs dst, imm64
+    fn movabs_r64(&mut self, dst: Reg, v: u64) {
+        self.b.push(rex(Reg::Rax, dst));
+        self.b.push(0xB8 + code(dst));
+        self.b.extend(&v.to_le_bytes());
+    }
+    fn alu_ri32(&mut self, dst: Reg, ext: u8, v: i32) {
+        self.b.push(rex(Reg::Rax, dst));
+        if (-128..=127).contains(&v) {
+            self.b.push(0x83);
+            self.b.push(0xC0 | (ext << 3) | code(dst));
+            self.b.push(v as u8);
+        } else {
+            self.b.push(0x81);
+            self.b.push(0xC0 | (ext << 3) | code(dst));
+            self.b.extend(&v.to_le_bytes());
+        }
+    }
+    /// add dst, imm
+    fn add_ri32(&mut self, dst: Reg, v: i32) {
+        self.alu_ri32(dst, 0, v);
+    }
+    /// and dst, imm
+    fn and_ri32(&mut self, dst: Reg, v: i32) {
+        self.alu_ri32(dst, 4, v);
+    }
+    /// cmp dst, imm
+    fn cmp_ri32(&mut self, dst: Reg, v: i32) {
+        self.alu_ri32(dst, 7, v);
+    }
+    fn modrm_mem(&mut self, reg: Reg, base: Reg, off: i32) {
+        let rm = code(base);
+        let need_sib = rm == 4; // rsp
+        if off == 0 && rm != 5 && !need_sib {
+            self.b.push((code(reg) << 3) | rm);
+        } else if (-128..=127).contains(&off) {
+            self.b.push(0x40 | (code(reg) << 3) | rm);
+            if need_sib {
+                self.b.push(0x24);
+            }
+            self.b.push(off as u8);
+        } else {
+            self.b.push(0x80 | (code(reg) << 3) | rm);
+            if need_sib {
+                self.b.push(0x24);
+            }
+            self.b.extend(&off.to_le_bytes());
+        }
+    }
+    /// mov dst, [base+off]
+    fn load_mem(&mut self, dst: Reg, base: Reg, off: i32) {
+        self.b.push(rex(dst, base));
+        self.b.push(0x8B);
+        self.modrm_mem(dst, base, off);
+    }
+    /// mov [base+off], src
+    fn store_mem(&mut self, base: Reg, src: Reg, off: i32) {
+        self.b.push(rex(src, base));
+        self.b.push(0x89);
+        self.modrm_mem(src, base, off);
+    }
+    /// lea dst, [base+off]
+    fn lea_mem(&mut self, dst: Reg, base: Reg, off: i32) {
+        self.b.push(rex(dst, base));
+        self.b.push(0x8D);
+        self.modrm_mem(dst, base, off);
+    }
+    fn push_reg(&mut self, r: Reg) {
+        if (r as u8) >= 8 {
+            self.b.push(0x41);
+        }
+        self.b.push(0x50 + code(r));
+    }
+    fn pop_reg(&mut self, r: Reg) {
+        if (r as u8) >= 8 {
+            self.b.push(0x41);
+        }
+        self.b.push(0x58 + code(r));
+    }
+    /// Carga una global del segmento RW en dst (usa r10 de scratch).
+    fn load_global(&mut self, dst: Reg, addr: u64) {
+        self.movabs_r64(Reg::R10, addr);
+        self.load_mem(dst, Reg::R10, 0);
+    }
+    /// Guarda src en una global del segmento RW (usa r10 de scratch).
+    fn store_global(&mut self, addr: u64, src: Reg) {
+        self.movabs_r64(Reg::R10, addr);
+        self.store_mem(Reg::R10, src, 0);
+    }
+
+    /// Nombre de builtin de concurrencia si `f` lo denota (palabra de
+    /// biblioteca no sombreada por el usuario ni por una variable local).
+    fn conc_builtin_name(&self, f: &Node) -> Option<String> {
+        let name = match &f.kind {
+            Kind::Var(n) => n.clone(),
+            _ => return None,
+        };
+        if f.slot.get() != -1 || f.cap_idx.get() >= 0 {
+            return None;
+        }
+        if self.user_funcs.contains(&name) || self.atom_map.contains_key(&name) {
+            return None;
+        }
+        match name.as_str() {
+            "channel" | "send" | "recv" | "shared" | "permit" | "reclaim"
+            | "get" | "set" => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Emite una llamada abuiltin de concurrencia; deja el resultado en rax.
+    fn emit_conc(
+        &mut self,
+        name: &str,
+        e: &Node,
+        args: &[Node],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let arity = |want: usize, a: &mut Asm| -> Result<(), StaticError> {
+            if args.len() != want {
+                return Err(internal("conc builtin: arity"));
+            }
+            let _ = a;
+            Ok(())
+        };
+        match name {
+            "channel" => {
+                arity(1, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_rax();
+                let fail = self.new_fail(
+                    &format!("channel capacity (line {})", e.line),
+                    ctx.upto,
+                );
+                self.b.extend(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
+                self.jcc(12, &fail); // jl: capacidad negativa
+                self.mov_rdi_rax();
+                self.call("r_chan_new");
+            }
+            "send" => {
+                arity(2, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.emit(&args[1], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rsi); // valor
+                self.pop_reg(Reg::Rdi); // canal
+                self.mov_ri32(Reg::Rdx, e.line as i32);
+                self.call("r_chan_send");
+            }
+            "recv" => {
+                arity(1, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rdi);
+                self.mov_ri32(Reg::Rsi, e.line as i32);
+                self.call("r_chan_recv");
+            }
+            "shared" => {
+                arity(1, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_rax();
+                if is_aggregate(&args[0].ty(), aliases) {
+                    self.emit_copy(&args[0].ty(), frame, ctx, aliases)?;
+                }
+                self.push_rax(); // valor inicial
+                heap_alloc(self, 8); // bloque
+                self.mov_rr(Reg::Rcx, Reg::Rax);
+                self.pop_rax(); // valor
+                self.store_mem(Reg::Rcx, Reg::Rax, 0);
+                self.mov_rr(Reg::Rax, Reg::Rcx);
+                self.push_rax(); // bloque (en rcx)
+                heap_alloc(self, 8); // capacidad
+                self.mov_rr(Reg::Rcx, Reg::Rax);
+                self.pop_rax(); // bloque
+                self.store_mem(Reg::Rcx, Reg::Rax, 0);
+                self.mov_rr(Reg::Rax, Reg::Rcx);
+            }
+            "permit" | "reclaim" => {
+                arity(1, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_rax(); // la misma capacidad
+            }
+            "get" => {
+                arity(1, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_rax(); // capacidad
+                self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[rax] bloque
+                self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[rax] valor
+                if is_aggregate(&e.ty(), aliases) {
+                    self.emit_copy(&e.ty(), frame, ctx, aliases)?;
+                }
+            }
+            "set" => {
+                arity(2, self)?;
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.emit(&args[1], frame, ctx, aliases)?;
+                if is_aggregate(&args[1].ty(), aliases) {
+                    self.pop_rax();
+                    self.emit_copy(&args[1].ty(), frame, ctx, aliases)?;
+                    self.push_rax();
+                }
+                self.pop_reg(Reg::Rcx); // valor
+                self.pop_rax(); // capacidad
+                self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[rax] bloque
+                self.store_mem(Reg::Rax, Reg::Rcx, 0);
+                self.mov_rax_imm32(0);
+            }
+            _ => return Err(internal("conc builtin desconocido")),
+        }
+        Ok(())
+    }
+
+    /// Emite un `spawn f(args)`: el callee y los argumentos se evaluan en
+    /// el llamador (como en spec) y se crea la tarea con r_task_create.
+    fn emit_spawn(
+        &mut self,
+        call: &Node,
+        f: &Node,
+        args: &[Node],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        self.emit(f, frame, ctx, aliases)?; // cierre en la pila
+        let n = args.len();
+        heap_alloc(self, (8 * n.max(1)) as i64);
+        self.push_rax(); // arreglo de argumentos; pila: [array, clos]
+        for (i, arg) in args.iter().enumerate() {
+            self.emit(arg, frame, ctx, aliases)?;
+            self.pop_rax();
+            if arg.change_sig.get() && is_aggregate(&arg.ty(), aliases) {
+                // firma change sin concesion en spawn: copia (spec cpy)
+                self.emit_copy(&arg.ty(), frame, ctx, aliases)?;
+            }
+            self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]=array
+            let off = (8 * i) as i32;
+            if (-128..=127).contains(&off) {
+                self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
+            } else {
+                self.b.extend(&[0x48, 0x89, 0x81]);
+                self.b.extend(&off.to_le_bytes());
+            }
+        }
+        self.load_mem(Reg::Rdi, Reg::Rsp, 8); // clos
+        self.load_mem(Reg::Rsi, Reg::Rsp, 0); // array
+        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.mov_ri32(Reg::Rdx, n as i32);
+        let mut mask: u64 = 0;
+        for (i, a) in args.iter().enumerate() {
+            if a.change_sig.get() && i < 64 {
+                mask |= 1u64 << i;
+            }
+        }
+        self.movabs_r64(Reg::Rcx, mask);
+        self.mov_ri32(Reg::R8, 1); // depth inicial de la tarea (spec)
+        self.mov_ri32(Reg::R9, call.line as i32);
+        self.call("r_task_create");
+        Ok(())
+    }
+}
+
+/// Nombre de builtin de concurrencia denotado por el nodo `f` en el
+/// escaneo previo al punto de entrada (slots ya asignados por el binder).
+fn conc_call_name(
+    f: &Node,
+    user_funcs: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let name = match &f.kind {
+        Kind::Var(n) => n.clone(),
+        _ => return None,
+    };
+    if f.slot.get() != -1 || f.cap_idx.get() >= 0 {
+        return None;
+    }
+    if user_funcs.contains(&name) {
+        return None;
+    }
+    match name.as_str() {
+        "channel" | "send" | "recv" | "shared" | "permit" | "reclaim"
+        | "get" | "set" => Some(name),
+        _ => None,
+    }
+}
+
+/// ¿El nodo usa spawn o algun builtin de concurrencia? En ese caso el
+/// programa entra por el scheduler (la tarea inicial es main o el
+/// fragmento superior), igual que en el interprete de referencia.
+fn node_uses_conc(
+    e: &Node,
+    user_funcs: &std::collections::HashSet<String>,
+) -> bool {
+    match &e.kind {
+        Kind::Spawn { .. } => true,
+        Kind::Call { f, args } => {
+            if conc_call_name(f, user_funcs).is_some() {
+                return true;
+            }
+            node_uses_conc(f, user_funcs)
+                || args.iter().any(|a| node_uses_conc(a, user_funcs))
+        }
+        Kind::Bin { a, b, .. } => {
+            node_uses_conc(a, user_funcs) || node_uses_conc(b, user_funcs)
+        }
+        Kind::Un { a } | Kind::Neg { a } | Kind::In { a, .. }
+        | Kind::Field { a, .. } | Kind::Return { e: a } => {
+            node_uses_conc(a, user_funcs)
+        }
+        Kind::Index { a, idx } => {
+            node_uses_conc(a, user_funcs) || node_uses_conc(idx, user_funcs)
+        }
+        Kind::Ctor { args, .. } => {
+            args.iter().any(|x| node_uses_conc(&x.v, user_funcs))
+        }
+        Kind::List { elems } => {
+            elems.iter().any(|x| node_uses_conc(x, user_funcs))
+        }
+        Kind::Map { pairs } => pairs
+            .iter()
+            .any(|(k, v)| node_uses_conc(k, user_funcs)
+                 || node_uses_conc(v, user_funcs)),
+        Kind::Fnlit { body, .. } => {
+            body.iter().any(|st| node_uses_conc(st, user_funcs))
+        }
+        Kind::If { cond, then, els, .. } => {
+            node_uses_conc(cond, user_funcs)
+                || then.iter().any(|st| node_uses_conc(st, user_funcs))
+                || els.as_ref().map(|b| {
+                    b.iter().any(|st| node_uses_conc(st, user_funcs))
+                }).unwrap_or(false)
+        }
+        Kind::Each { seq, body, .. } => {
+            node_uses_conc(seq, user_funcs)
+                || body.iter().any(|st| node_uses_conc(st, user_funcs))
+        }
+        Kind::While { cond, body } => {
+            node_uses_conc(cond, user_funcs)
+                || body.iter().any(|st| node_uses_conc(st, user_funcs))
+        }
+        Kind::Loop { body } => {
+            body.iter().any(|st| node_uses_conc(st, user_funcs))
+        }
+        Kind::Cases { scrut, arms, other } => {
+            node_uses_conc(scrut, user_funcs)
+                || arms.iter().any(|arm| {
+                    node_uses_conc(&arm.pat, user_funcs)
+                        || arm.body.iter()
+                            .any(|st| node_uses_conc(st, user_funcs))
+                })
+                || other.as_ref().map(|b| {
+                    b.iter().any(|st| node_uses_conc(st, user_funcs))
+                }).unwrap_or(false)
+        }
+        Kind::VarDecl { init, .. } => node_uses_conc(init, user_funcs),
+        Kind::Assign { init, path, .. } => {
+            node_uses_conc(init, user_funcs)
+                || path.iter().any(|step| {
+                    if let crate::parser::TargetStep::Index { idx, .. } = step {
+                        node_uses_conc(idx, user_funcs)
+                    } else {
+                        false
+                    }
+                })
+        }
+        Kind::ExprStmt { e } => node_uses_conc(e, user_funcs),
+        _ => false,
+    }
+}
+
+/// Runtime de concurrencia (RFC 0007, seccion 5): queda siempre emitido;
+/// solo se entra por el scheduler si el programa usa estas primitivas.
+fn emit_conc_runtime(a: &mut Asm) {
+    use Reg::*;
+
+    // p_chan/p_cap y q_chan/q_cap: "<channel>" / "<shared>" (fmt de spec)
+    for (label, s) in [
+        ("p_chan", "<channel>"),
+        ("q_chan", "<channel>"),
+        ("p_cap", "<shared>"),
+        ("q_cap", "<shared>"),
+    ] {
+        a.mark(label);
+        let lbl = a.str_blob(s.as_bytes().to_vec());
+        a.movabs_rax_label(&lbl);
+        a.mov_rr(Rsi, Rax);
+        a.mov_edx(s.len() as i32);
+        a.mov_edi(1);
+        a.mov_eax(1);
+        a.syscall();
+        if label.starts_with('p') {
+            a.jmp("nl");
+        } else {
+            a.b.push(0xC3); // ret
+        }
+    }
+
+    // r_fail_deadlock: rdi = linea; escribe el error y sale con 1.
+    a.mark("r_fail_deadlock");
+    let pre = a.str_blob(b"error: deadlock (line ".to_vec());
+    let post = a.str_blob(b")\n".to_vec());
+    a.push_reg(Rbx);
+    a.mov_rr(Rbx, Rdi);
+    a.movabs_rax_label(&pre);
+    a.mov_rr(Rsi, Rax);
+    a.mov_edx(22);
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    a.b.extend(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+    a.lea_mem(Rsi, Rsp, 32);
+    a.mov_rr(Rax, Rbx);
+    a.movabs_r64(Rcx, 10);
+    let conv = a.label();
+    a.mark(&conv);
+    a.mov_ri32(Rdx, 0);
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
+    a.add_ri32(Rdx, 0x30);
+    a.add_ri32(Rsi, -1);
+    a.b.extend(&[0x88, 0x16]); // mov [rsi], dl
+    a.test_rr(Rax, Rax);
+    a.jcc(5, &conv); // jne
+    a.lea_mem(Rdx, Rsp, 32);
+    a.sub_rr(Rdx, Rsi);
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
+    a.movabs_rax_label(&post);
+    a.mov_rr(Rsi, Rax);
+    a.mov_edx(2);
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    a.pop_reg(Rbx);
+    a.mov_edi(1);
+    a.mov_eax(60);
+    a.syscall();
+
+    // r_switch: rdi = tarea origen (0 = scheduler), rsi = tarea destino.
+    // Guarda los registros salvados por el callee y el rsp del origen,
+    // carga los del destino y retorna en su pila.
+    a.mark("r_switch");
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.test_rr(Rdi, Rdi);
+    let from_task = a.label();
+    a.jcc(5, &from_task); // jne
+    a.movabs_r64(Rax, SCHED_RSP_ADDR);
+    a.store_mem(Rax, Rsp, 0);
+    let load_to = a.label();
+    a.jmp(&load_to);
+    a.mark(&from_task);
+    a.store_mem(Rdi, Rsp, 16);
+    a.mark(&load_to);
+    a.test_rr(Rsi, Rsi);
+    let to_task = a.label();
+    a.jcc(5, &to_task); // jne
+    a.movabs_r64(Rax, SCHED_RSP_ADDR);
+    a.load_mem(Rsp, Rax, 0);
+    let restore = a.label();
+    a.jmp(&restore);
+    a.mark(&to_task);
+    a.load_mem(Rsp, Rsi, 16);
+    a.mark(&restore);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.b.push(0xC3); // ret
+
+    // r_ready_push: rdi = tarea; la pone al final de la cola FIFO.
+    a.mark("r_ready_push");
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rdi, Rax, 56); // wait_next = 0
+    a.load_global(Rax, READY_TAIL_ADDR);
+    a.test_rr(Rax, Rax);
+    let tail = a.label();
+    a.jcc(5, &tail); // jne: ya hay cola
+    a.store_global(READY_HEAD_ADDR, Rdi);
+    a.store_global(READY_TAIL_ADDR, Rdi);
+    a.b.push(0xC3); // ret
+    a.mark(&tail);
+    a.store_mem(Rax, Rdi, 56);
+    a.store_global(READY_TAIL_ADDR, Rdi);
+    a.b.push(0xC3); // ret
+
+    // r_wake: despierta una tarea bloqueada (va al final de la cola).
+    a.mark("r_wake");
+    a.load_mem(Rax, Rdi, 8);
+    a.cmp_ri32(Rax, 2);
+    let done_w = a.label();
+    a.jcc(5, &done_w); // jne: no estaba bloqueada
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rdi, Rax, 8);
+    a.jmp("r_ready_push");
+    a.mark(&done_w);
+    a.b.push(0xC3); // ret
+
+    // r_sched_block: rsi = linea de bloqueo. Bloquea la tarea actual y
+    // cede el control al scheduler; retorna cuando la tarea despierta.
+    a.mark("r_sched_block");
+    a.push_reg(Rbx);
+    a.load_global(Rbx, CUR_TASK_ADDR);
+    a.load_global(Rax, DEPTH_ADDR);
+    a.store_mem(Rbx, Rax, 24); // depth
+    a.mov_ri32(Rax, 2);
+    a.store_mem(Rbx, Rax, 8); // state = bloqueado
+    a.store_mem(Rbx, Rsi, 32); // block_line
+    a.mov_rr(Rdi, Rbx);
+    a.mov_ri32(Rsi, 0);
+    a.call("r_switch");
+    a.pop_reg(Rbx);
+    a.b.push(0xC3); // ret
+
+    // r_task_done: rdi = tarea; la marca terminada y vuelve al scheduler
+    // (no retorna: la tarea ya no se reanuda).
+    a.mark("r_task_done");
+    a.load_global(Rax, ALIVE_ADDR);
+    a.add_ri32(Rax, -1);
+    a.store_global(ALIVE_ADDR, Rax);
+    a.mov_ri32(Rax, 3);
+    a.store_mem(Rdi, Rax, 8);
+    a.mov_ri32(Rsi, 0);
+    a.jmp("r_switch");
+
+    // r_sched_run: corre la cola FIFO hasta que no quede tarea viva;
+    // si no hay ejecutables pero quedan vivas, es deadlock (spec).
+    a.mark("r_sched_run");
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    let pick = a.label();
+    let have = a.label();
+    let dead = a.label();
+    let done_l = a.label();
+    a.mark(&pick);
+    a.load_global(Rbx, READY_HEAD_ADDR);
+    a.test_rr(Rbx, Rbx);
+    a.jcc(5, &have); // jne
+    a.load_global(Rax, ALIVE_ADDR);
+    a.test_rr(Rax, Rax);
+    a.jcc(5, &dead); // jne: vivas pero sin ejecutables
+    a.jmp(&done_l);
+    a.mark(&have);
+    a.load_mem(Rcx, Rbx, 56);
+    a.store_global(READY_HEAD_ADDR, Rcx);
+    a.test_rr(Rcx, Rcx);
+    let tail_ok = a.label();
+    a.jcc(5, &tail_ok); // jne
+    a.mov_ri32(Rax, 0);
+    a.store_global(READY_TAIL_ADDR, Rax);
+    a.mark(&tail_ok);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rbx, Rax, 56);
+    a.store_global(CUR_TASK_ADDR, Rbx);
+    a.mov_ri32(Rax, 1);
+    a.store_mem(Rbx, Rax, 8); // corriendo
+    a.load_mem(Rax, Rbx, 24);
+    a.store_global(DEPTH_ADDR, Rax);
+    a.mov_rr(R11, Rbx); // el trampolin lee su tarea de r11
+    a.mov_ri32(Rdi, 0);
+    a.mov_rr(Rsi, Rbx);
+    a.call("r_switch");
+    a.jmp(&pick);
+    a.mark(&dead);
+    a.mov_ri32(R12, 0);
+    a.movabs_r64(R13, i64::MAX as u64);
+    a.load_global(Rbx, ALL_HEAD_ADDR);
+    let scan = a.label();
+    let scan_done = a.label();
+    let next = a.label();
+    a.mark(&scan);
+    a.test_rr(Rbx, Rbx);
+    a.jcc(4, &scan_done); // je
+    a.load_mem(Rax, Rbx, 8);
+    a.cmp_ri32(Rax, 3);
+    a.jcc(4, &next); // je: terminada
+    a.load_mem(Rax, Rbx, 0);
+    a.cmp_rr(Rax, R13);
+    a.jcc(13, &next); // jge: no es menor
+    a.mov_rr(R13, Rax);
+    a.mov_rr(R12, Rbx);
+    a.mark(&next);
+    a.load_mem(Rbx, Rbx, 64);
+    a.jmp(&scan);
+    a.mark(&scan_done);
+    a.test_rr(R12, R12);
+    let has_min = a.label();
+    a.jcc(5, &has_min); // jne
+    a.mov_ri32(Rdi, 1);
+    let call_fail = a.label();
+    a.jmp(&call_fail);
+    a.mark(&has_min);
+    a.load_mem(Rdi, R12, 32);
+    a.mark(&call_fail);
+    a.call("r_fail_deadlock");
+    a.mark(&done_l);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.b.push(0xC3); // ret
+
+    // r_task_create: rdi=clos, rsi=array de args, rdx=nargs,
+    // rcx=change_mask, r8=depth inicial, r9=linea de spawn.
+    // Devuelve la tarea en rax, ya puesta en la cola de listos.
+    a.mark("r_task_create");
+    a.push_reg(R9); // linea (slot)
+    a.push_reg(Rdi); // clos (slot)
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.mov_rr(R12, Rsi);
+    a.mov_rr(R13, Rdx);
+    a.mov_rr(R14, Rcx);
+    a.mov_rr(R15, R8);
+    // bytes del objeto tarea: 120 + 8*n, alineado a 16
+    a.mov_rr(Rax, R13);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+    a.add_ri32(Rax, 120);
+    a.add_ri32(Rax, 15);
+    a.and_ri32(Rax, -16);
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0);
+    a.mov_rr(Rbx, Rdx);
+    a.add_rr(Rbx, Rax);
+    a.store_mem(Rcx, Rbx, 0);
+    a.mov_rr(Rbx, Rdx); // rbx = ptr de la tarea
+    // pila propia: mmap(0, TASK_STACK_SIZE, RW, PRIVATE|ANON, -1, 0)
+    a.mov_ri32(Rax, 9);
+    a.mov_ri32(Rdi, 0);
+    a.mov_ri32(Rsi, TASK_STACK_SIZE as i32);
+    a.mov_ri32(Rdx, 3);
+    a.mov_ri32(R10, 0x22);
+    a.mov_ri32(R8, -1);
+    a.mov_ri32(R9, 0);
+    a.syscall();
+    a.mov_rr(Rbp, Rax); // rbp = stack_base
+    // cero del encabezado (120 bytes)
+    a.mov_rr(Rcx, Rbx);
+    a.mov_ri32(Rdx, 120);
+    a.mov_ri32(Rax, 0);
+    let zero_l = a.label();
+    a.mark(&zero_l);
+    a.store_mem(Rcx, Rax, 0);
+    a.add_ri32(Rcx, 8);
+    a.add_ri32(Rdx, -8);
+    a.jcc(5, &zero_l); // jne
+    // tid
+    a.load_global(Rax, NEXT_TID_ADDR);
+    a.store_mem(Rbx, Rax, 0);
+    a.add_ri32(Rax, 1);
+    a.store_global(NEXT_TID_ADDR, Rax);
+    // rsp inicial: stack_base + SIZE - 64 (slots de r_switch + retorno)
+    a.mov_rr(Rax, Rbp);
+    a.add_ri32(Rax, TASK_STACK_SIZE as i32 - 64);
+    a.store_mem(Rbx, Rax, 16);
+    a.mov_rr(Rcx, Rax);
+    a.movabs_rax_label("r_trampoline");
+    a.store_mem(Rcx, Rax, 48); // retorno al trampolin
+    // campos
+    a.store_mem(Rbx, R15, 24); // depth inicial
+    a.store_mem(Rbx, R13, 88); // nargs
+    a.store_mem(Rbx, R14, 96); // change_mask
+    a.store_mem(Rbx, Rbp, 72); // stack_base
+    a.load_mem(Rax, Rsp, 48); // slot clos
+    a.store_mem(Rbx, Rax, 80);
+    a.load_mem(Rax, Rsp, 56); // slot linea
+    a.store_mem(Rbx, Rax, 112);
+    // copia de argumentos en linea
+    a.test_rr(R13, R13);
+    let skip_copy = a.label();
+    a.jcc(4, &skip_copy); // je
+    a.test_rr(R12, R12);
+    a.jcc(4, &skip_copy); // je
+    a.lea_mem(Rdi, Rbx, 120);
+    a.mov_rr(Rsi, R12);
+    a.mov_rr(Rcx, R13);
+    let copy_l = a.label();
+    a.mark(&copy_l);
+    a.load_mem(Rax, Rsi, 0);
+    a.store_mem(Rdi, Rax, 0);
+    a.add_ri32(Rsi, 8);
+    a.add_ri32(Rdi, 8);
+    a.add_ri32(Rcx, -1);
+    a.jcc(5, &copy_l); // jne
+    a.mark(&skip_copy);
+    // a la cola de listos y a la lista de todas
+    a.mov_rr(Rdi, Rbx);
+    a.call("r_ready_push");
+    a.load_global(Rax, ALL_HEAD_ADDR);
+    a.store_mem(Rbx, Rax, 64);
+    a.store_global(ALL_HEAD_ADDR, Rbx);
+    a.load_global(Rax, ALIVE_ADDR);
+    a.add_ri32(Rax, 1);
+    a.store_global(ALIVE_ADDR, Rax);
+    a.mov_rr(Rax, Rbx); // retorno: la tarea
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.pop_reg(Rcx); // slot clos
+    a.pop_reg(Rcx); // slot linea
+    a.b.push(0xC3); // ret
+
+    // r_trampoline: entra con r11 = su tarea (lo deja el scheduler en el
+    // primer cambio). Empuja ceros por cada parametro change (sin
+    // concesion, como en una llamada normal), luego los argumentos en
+    // orden, y llama al codigo del cierre con r10 = cierre.
+    a.mark("r_trampoline");
+    a.mov_rr(R12, R11);
+    a.push_reg(Rbp);
+    a.mov_rr(Rbp, Rsp);
+    for r in [Rbx, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.load_mem(Rax, R12, 96); // change_mask
+    let mask_l = a.label();
+    let mask_done = a.label();
+    let mask_shift = a.label();
+    a.mark(&mask_l);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &mask_done); // je
+    a.mov_rr(Rcx, Rax);
+    a.and_ri32(Rcx, 1);
+    a.jcc(4, &mask_shift); // je: bit apagado
+    a.b.extend(&[0x6A, 0x00]); // push 0 (puntero change sin concesion)
+    a.mark(&mask_shift);
+    a.b.extend(&[0x48, 0xD1, 0xE8]); // shr rax, 1
+    a.jmp(&mask_l);
+    a.mark(&mask_done);
+    a.load_mem(Rcx, R12, 88); // nargs
+    a.lea_mem(Rsi, R12, 120);
+    let args_l = a.label();
+    let call_user = a.label();
+    a.mark(&args_l);
+    a.test_rr(Rcx, Rcx);
+    a.jcc(4, &call_user); // je
+    a.b.extend(&[0xFF, 0x36]); // push [rsi]
+    a.add_ri32(Rsi, 8);
+    a.add_ri32(Rcx, -1);
+    a.jmp(&args_l);
+    a.mark(&call_user);
+    a.load_mem(R10, R12, 80); // clos
+    a.load_mem(Rax, R10, 0); // codigo
+    a.b.extend(&[0xFF, 0xD0]); // call rax
+    a.mov_rr(Rdi, R12);
+    a.jmp("r_task_done");
+
+    // r_chan_new: rdi = cap (>= lo garantiza el llamador) -> chan en rax.
+    a.mark("r_chan_new");
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.mov_rr(Rbx, Rdi);
+    a.mov_rr(Rax, Rbx);
+    a.cmp_ri32(Rax, 1);
+    let q_ok = a.label();
+    a.jcc(7, &q_ok); // jae: cap >= 1
+    a.mov_ri32(Rax, 1);
+    a.mark(&q_ok);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (bytes de la cola)
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0);
+    a.mov_rr(R12, Rdx); // queue
+    a.add_rr(Rdx, Rax);
+    a.store_mem(Rcx, Rdx, 0);
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0);
+    a.mov_rr(R13, Rdx); // chan
+    a.add_ri32(Rdx, 64);
+    a.store_mem(Rcx, Rdx, 0);
+    a.mov_rr(Rcx, R13);
+    a.mov_ri32(Rdx, 64);
+    a.mov_ri32(Rax, 0);
+    let zc_l = a.label();
+    a.mark(&zc_l);
+    a.store_mem(Rcx, Rax, 0);
+    a.add_ri32(Rcx, 8);
+    a.add_ri32(Rdx, -8);
+    a.jcc(5, &zc_l); // jne
+    a.store_mem(R13, Rbx, 0); // cap
+    a.store_mem(R13, R12, 24); // queue
+    a.mov_rr(Rax, R13);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.b.push(0xC3); // ret
+
+    // r_chan_send (espejo de spec): rdi=chan, rsi=valor, rdx=linea.
+    a.mark("r_chan_send");
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.mov_rr(Rbx, Rdi);
+    a.mov_rr(R12, Rsi);
+    a.mov_rr(R13, Rdx);
+    a.load_mem(Rax, Rbx, 48); // recv_head
+    a.test_rr(Rax, Rax);
+    let no_recv = a.label();
+    a.jcc(4, &no_recv); // je
+    a.mov_rr(R14, Rax);
+    a.load_mem(Rcx, R14, 56);
+    a.store_mem(Rbx, Rcx, 48);
+    a.test_rr(Rcx, Rcx);
+    let rp_done = a.label();
+    a.jcc(5, &rp_done); // jne
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rbx, Rax, 56);
+    a.mark(&rp_done);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 56);
+    a.store_mem(R14, R12, 40); // result del receptor
+    a.mov_rr(Rdi, R14);
+    a.call("r_wake");
+    let ret0 = a.label();
+    a.jmp(&ret0);
+    a.mark(&no_recv);
+    a.load_mem(Rax, Rbx, 8); // len
+    a.load_mem(Rcx, Rbx, 0); // cap
+    a.cmp_rr(Rax, Rcx);
+    let enqueue = a.label();
+    a.jcc(2, &enqueue); // jb: len < cap
+    a.load_global(R14, CUR_TASK_ADDR);
+    a.store_mem(R14, R12, 48); // pending
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 56);
+    a.load_mem(Rax, Rbx, 40); // send_tail
+    a.test_rr(Rax, Rax);
+    let st_done = a.label();
+    a.jcc(5, &st_done); // jne
+    a.store_mem(Rbx, R14, 32);
+    a.jmp(&st_done);
+    a.mark(&st_done);
+    // (la cola no vacia: se enlaza desde la cola actual si habia)
+    // Nota: send_tail aun no se actualiza en el camino vacio; se hace
+    // abajo de forma uniforme volviendo a leer la cola.
+    a.load_mem(Rax, Rbx, 40);
+    a.test_rr(Rax, Rax);
+    let st2_done = a.label();
+    a.jcc(4, &st2_done); // je: ya quedo como cabeza (y cola abajo)
+    a.store_mem(Rax, R14, 56);
+    a.mark(&st2_done);
+    a.store_mem(Rbx, R14, 40);
+    a.mov_rr(Rsi, R13);
+    a.call("r_sched_block");
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 48);
+    a.jmp(&ret0);
+    a.mark(&enqueue);
+    a.load_mem(Rdx, Rbx, 16);
+    a.add_rr(Rdx, Rax); // head+len (rax = len)
+    a.mov_rr(Rax, Rdx);
+    a.mov_ri32(Rdx, 0);
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx (rcx = cap): resto en rdx
+    a.load_mem(Rcx, Rbx, 24);
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.add_rr(Rcx, Rdx);
+    a.store_mem(Rcx, R12, 0);
+    a.load_mem(Rax, Rbx, 8);
+    a.add_ri32(Rax, 1);
+    a.store_mem(Rbx, Rax, 8);
+    a.mark(&ret0);
+    a.mov_ri32(Rax, 0);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.b.push(0xC3); // ret
+
+    // r_chan_recv (espejo de spec): rdi=chan, rsi=linea -> valor en rax.
+    a.mark("r_chan_recv");
+    for r in [Rbx, Rbp, R12, R13, R14, R15] {
+        a.push_reg(r);
+    }
+    a.mov_rr(Rbx, Rdi);
+    a.mov_rr(R12, Rsi);
+    a.mov_ri32(R13, 0);
+    let block_l = a.label();
+    let retv = a.label();
+    a.load_mem(Rax, Rbx, 8); // len
+    a.test_rr(Rax, Rax);
+    let nonempty = a.label();
+    a.jcc(5, &nonempty); // jne
+    // vacia: cita directa si cap==0 y hay emisor bloqueado
+    a.load_mem(Rax, Rbx, 0);
+    a.cmp_ri32(Rax, 0);
+    a.jcc(5, &block_l); // jne: cap>0 sin emisores posibles
+    a.load_mem(Rax, Rbx, 32);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &block_l); // je: nadie envia
+    a.mov_rr(R14, Rax);
+    a.load_mem(Rcx, R14, 56);
+    a.store_mem(Rbx, Rcx, 32);
+    a.test_rr(Rcx, Rcx);
+    let sp_done = a.label();
+    a.jcc(5, &sp_done); // jne
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rbx, Rax, 40);
+    a.mark(&sp_done);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 56);
+    a.load_mem(R13, R14, 48); // pending del emisor
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 48);
+    a.mov_rr(Rdi, R14);
+    a.call("r_wake");
+    a.jmp(&retv);
+    a.mark(&nonempty);
+    a.load_mem(Rcx, Rbx, 24);
+    a.load_mem(Rdx, Rbx, 16);
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.add_rr(Rcx, Rdx);
+    a.load_mem(R13, Rcx, 0); // valor a devolver
+    a.load_mem(Rax, Rbx, 16);
+    a.add_ri32(Rax, 1);
+    a.load_mem(Rcx, Rbx, 0);
+    a.mov_ri32(Rdx, 0);
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
+    a.mov_rr(Rax, Rdx);
+    a.store_mem(Rbx, Rax, 16); // head nueva = resto
+    a.load_mem(Rax, Rbx, 8);
+    a.add_ri32(Rax, -1);
+    a.store_mem(Rbx, Rax, 8); // len--
+    a.load_mem(Rax, Rbx, 32);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &retv); // je: nadie bloqueado
+    a.mov_rr(R14, Rax);
+    a.load_mem(Rcx, R14, 56);
+    a.store_mem(Rbx, Rcx, 32);
+    a.test_rr(Rcx, Rcx);
+    let sp2_done = a.label();
+    a.jcc(5, &sp2_done); // jne
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rbx, Rax, 40);
+    a.mark(&sp2_done);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 56);
+    a.load_mem(R15, R14, 48); // pending
+    a.load_mem(Rax, Rbx, 16);
+    a.load_mem(Rcx, Rbx, 8);
+    a.add_rr(Rax, Rcx); // head+len
+    a.load_mem(Rcx, Rbx, 0);
+    a.mov_ri32(Rdx, 0);
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
+    a.load_mem(Rcx, Rbx, 24);
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.add_rr(Rcx, Rdx);
+    a.store_mem(Rcx, R15, 0);
+    a.load_mem(Rax, Rbx, 8);
+    a.add_ri32(Rax, 1);
+    a.store_mem(Rbx, Rax, 8);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 48);
+    a.mov_rr(Rdi, R14);
+    a.call("r_wake");
+    a.jmp(&retv);
+    a.mark(&block_l);
+    a.load_global(R14, CUR_TASK_ADDR);
+    a.mov_ri32(Rax, 0);
+    a.store_mem(R14, Rax, 40);
+    a.store_mem(R14, Rax, 56);
+    a.load_mem(Rax, Rbx, 56); // recv_tail
+    a.test_rr(Rax, Rax);
+    let rt_done = a.label();
+    a.jcc(5, &rt_done); // jne
+    a.store_mem(Rbx, R14, 48);
+    a.jmp(&rt_done);
+    a.mark(&rt_done);
+    a.load_mem(Rax, Rbx, 56);
+    a.test_rr(Rax, Rax);
+    let rt2_done = a.label();
+    a.jcc(4, &rt2_done); // je: recien puesta como cabeza
+    a.store_mem(Rax, R14, 56);
+    a.mark(&rt2_done);
+    a.store_mem(Rbx, R14, 56);
+    a.mov_rr(Rsi, R12);
+    a.call("r_sched_block");
+    a.load_mem(R13, R14, 40); // result que dejo el emisor
+    a.mark(&retv);
+    a.mov_rr(Rax, R13);
+    for r in [R15, R14, R13, R12, Rbp, Rbx] {
+        a.pop_reg(r);
+    }
+    a.b.push(0xC3); // ret
 }
 
 // ------------------------------------------------------------- ayudantes

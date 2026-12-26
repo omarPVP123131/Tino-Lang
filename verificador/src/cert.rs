@@ -148,7 +148,7 @@ pub fn parse_cert(text: &str) -> Result<(String, Option<String>, Vec<Entry>), ()
         let parts: Vec<&str> = lines[i + 1].split(' ').collect();
         if parts.len() != 4
             || parts[0] != "site"
-            || !matches!(parts[1], "call" | "return" | "finproof")
+            || !matches!(parts[1], "call" | "return" | "finproof" | "spawn")
         {
             return Err(());
         }

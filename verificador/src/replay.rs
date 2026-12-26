@@ -445,6 +445,65 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                 if nm == "print" {
                     return Ty::None_;
                 }
+                if !env.contains_key(nm.as_str())
+                    && matches!(
+                        nm.as_str(),
+                        "channel" | "send" | "recv" | "shared" | "permit"
+                            | "reclaim" | "get" | "set"
+                    )
+                {
+                    let cargs: Vec<&Node> = match &node.kind {
+                        Kind::Call { args, .. } => {
+                            args.iter().collect::<Vec<_>>()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let terr = |env: &Env, n: &Node| {
+                        resolve(&typeof_(n, env, v), aliases)
+                    };
+                    return match nm.as_str() {
+                        "channel" => {
+                            Ty::Chan(Box::new(Ty::Any))
+                        }
+                        "send" | "set" => Ty::None_,
+                        "recv" if !cargs.is_empty() => {
+                            let r = terr(env, cargs[0]);
+                            if let Ty::Chan(e) = r {
+                                *e
+                            } else {
+                                Ty::Any
+                            }
+                        }
+                        "shared" if !cargs.is_empty() => Ty::Shared(
+                            Box::new(typeof_(cargs[0], env, v)),
+                        ),
+                        "permit" if !cargs.is_empty() => {
+                            let r = terr(env, cargs[0]);
+                            if let Ty::Shared(e) = r {
+                                Ty::Permit(e)
+                            } else {
+                                Ty::Any
+                            }
+                        }
+                        "reclaim" if !cargs.is_empty() => {
+                            let r = terr(env, cargs[0]);
+                            if let Ty::Permit(e) = r {
+                                Ty::Shared(e)
+                            } else {
+                                Ty::Any
+                            }
+                        }
+                        "get" if !cargs.is_empty() => {
+                            let r = terr(env, cargs[0]);
+                            if let Ty::Shared(e) | Ty::Permit(e) = r {
+                                *e
+                            } else {
+                                Ty::Any
+                            }
+                        }
+                        _ => Ty::Any,
+                    };
+                }
             }
             Ty::Any
         }
@@ -2288,6 +2347,41 @@ pub fn enumerate_sites<'a>(
                 }
                 return;
             }
+            Kind::Spawn { e } => {
+                if let Kind::Call { f, args } = &e.kind {
+                    if let Kind::Var(nm) = &f.kind {
+                        if let Some(fd) = funcs.get(nm) {
+                            if !fd.requires.is_empty() {
+                                let key = (
+                                    "spawn".to_string(),
+                                    nm.clone(),
+                                    f.line,
+                                    f.col,
+                                );
+                                sites.insert(
+                                    key.clone(),
+                                    Site {
+                                        kind: key.0.clone(),
+                                        name: key.1.clone(),
+                                        line: key.2,
+                                        col: key.3,
+                                        ctx: ctx.to_string(),
+                                        node: Some(e),
+                                        fd,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    visit(f, ctx, in_fnlit, sites, funcs);
+                    for a in args {
+                        visit(a, ctx, in_fnlit, sites, funcs);
+                    }
+                } else {
+                    visit(e, ctx, in_fnlit, sites, funcs);
+                }
+                return;
+            }
             Kind::Call { f, .. } => {
                 if let Kind::Var(nm) = &f.kind {
                     if let Some(fd) = funcs.get(nm) {
@@ -2424,7 +2518,7 @@ pub fn build_cmap<'a>(
 ) -> (CmapV, &'a [Node]) {
     let fd = site.fd;
     let mut cmap = CmapV::blank();
-    if site.kind == "call" {
+    if site.kind == "call" || site.kind == "spawn" {
         let callnode = site.node.expect("sitio call sin nido");
         let args = match &callnode.kind {
             Kind::Call { args, .. } => args,
@@ -2553,6 +2647,7 @@ fn is_stmt_kind(n: &Node) -> bool {
             | Kind::Cases { .. }
             | Kind::Stop
             | Kind::Skip
+            | Kind::Spawn { .. }
     )
 }
 
@@ -2855,6 +2950,7 @@ pub fn walk_stmt(
             }
             Ok(())
         }
+        Kind::Spawn { e } => walk_expr(e, cs, env, v, target, dq),
         Kind::ExprStmt { e } => walk_expr(e, cs, env, v, target, dq),
         Kind::Return { e } => {
             walk_expr(e, cs, env, v, target, dq)?;
