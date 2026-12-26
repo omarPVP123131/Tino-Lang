@@ -8,6 +8,7 @@ mod codegen;
 mod contract;
 mod lexer;
 mod parser;
+mod sha256;
 mod types;
 
 use std::process::exit;
@@ -72,6 +73,7 @@ fn main() {
     };
 
     let lines: Vec<&str> = src.split('\n').collect();
+    contract::cert_begin();
     let checked = check::run(&src);
     if !checked.statics.is_empty() {
         for e in &checked.statics {
@@ -88,6 +90,29 @@ fn main() {
             exit(2);
         }
     };
+    let cert_text = match contract::cert_build(&bytes, Some(&image)) {
+        Ok(t) => t,
+        Err((line, col)) => {
+            let err = check::StaticError {
+                msg: "certificate exceeds verifier bounds".to_string(),
+                line: line as usize,
+                col: col as usize,
+                length: 1,
+                note: None,
+                help: Some(
+                    "simplify the contracts so their proofs fit the verifier limits"
+                        .to_string(),
+                ),
+            };
+            eprintln!("{}", check::render(&err, &src_path, &lines));
+            exit(2);
+        }
+    };
+    let cert_path = format!("{out_path}.tinocert");
+    if let Err(e) = std::fs::write(&cert_path, &cert_text) {
+        eprintln!("error: cannot write {cert_path}: {e}");
+        exit(2);
+    }
     if let Err(e) = std::fs::write(&out_path, &image) {
         eprintln!("error: cannot write {out_path}: {e}");
         exit(2);

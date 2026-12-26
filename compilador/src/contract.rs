@@ -7,7 +7,8 @@
 use crate::check::{widen, FnInfo, Scope, StaticError};
 use crate::parser::{Kind, Lit, Node, Param, TargetStep};
 use crate::types::{resolve, subset3, Aliases, Trit, Ty};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type Iv = (Option<i128>, Option<i128>);
 pub const LIM: i128 = 1 << 63;
@@ -215,13 +216,21 @@ fn fsub(a: &Form, b: &Form) -> CpRes<Form> {
 fn form_plus(f: Form, delta: i128) -> Form {
     Form { k: f.k + delta, ..f }
 }
-fn opaque(cs: &mut Cs, iv: Iv) -> Form {
+fn opaque_named(cs: &mut Cs, iv: Iv, varname: Option<&str>) -> Form {
     let at = format!("o{}", cs.counter);
     cs.counter += 1;
     cs.atoms.insert(at.clone(), iv);
+    if let Some(vn) = varname {
+        let ver = cs.opaque_ver.get(vn).copied().unwrap_or(0);
+        cs.opaque_ver.insert(vn.to_string(), ver + 1);
+        cs.opaque_of.insert(at.clone(), (vn.to_string(), ver));
+    }
     let mut c = BTreeMap::new();
     c.insert(at, 1);
     Form { c, k: 0, e: (Some(0), Some(0)) }
+}
+fn opaque(cs: &mut Cs, iv: Iv) -> Form {
+    opaque_named(cs, iv, None)
 }
 fn form_interval(f: &Form, cs: &Cs) -> Iv {
     let mut acc: Iv = (Some(f.k), Some(f.k));
@@ -248,13 +257,16 @@ pub struct Cs {
     pub decl_iv: HashMap<String, Iv>,
     pub fin: HashMap<String, Option<FinSet>>,
     pub decl_fin: HashMap<String, Option<FinSet>>,
-    pub cons: Vec<Form>,
+    pub cons: Vec<(Form, String)>,
     pub len_entry: HashMap<String, Iv>,
     pub entry_atoms: HashMap<String, String>,
     pub atom_param: HashMap<String, String>,
     pub entry_fin: HashMap<String, Option<FinSet>>,
     pub len_atoms: HashMap<String, String>,
     pub lens: HashMap<String, Iv>,
+    pub opaque_of: HashMap<String, (String, i64)>,
+    pub opaque_ver: HashMap<String, i64>,
+    pub path: Vec<String>,
 }
 
 impl Cs {
@@ -1036,7 +1048,7 @@ fn int_form_inner(
                 Some(v) => *v,
                 None => interval_type(node_ty(node).as_ref(), ctx),
             };
-            Ok(opaque(cs, iv))
+            Ok(opaque_named(cs, iv, Some(nm)))
         }
         Kind::Neg { a } => {
             let f = int_form_inner(a, cs, env, ctx)?;
@@ -1271,18 +1283,864 @@ fn fm(
     Ok(rows.iter().all(|(_, r)| r.sign() >= 0))
 }
 
+
+// ------------------------------------------------------------ certificado (RFC 0006)
+
+#[derive(Clone)]
+pub struct CertSite {
+    pub kind: String,
+    pub name: String,
+    pub line: i64,
+    pub col: i64,
+    pub ctx: String,
+    pub path: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct CertEntry {
+    pub site: (String, String, i64, i64),
+    pub ctx: String,
+    pub path: Vec<String>,
+    pub goal: (BTreeMap<String, i128>, i128),
+    pub hyps: Vec<(String, (BTreeMap<String, i128>, i128))>,
+    pub weights: Vec<i128>,
+}
+
+struct CertRec {
+    ctx: Vec<String>,
+    sites: Vec<CertSite>,
+    entries: Vec<CertEntry>,
+    overflow: Option<(i64, i64)>,
+}
+
+thread_local! {
+    static CERT: RefCell<CertRec> = RefCell::new(CertRec {
+        ctx: Vec::new(),
+        sites: Vec::new(),
+        entries: Vec::new(),
+        overflow: None,
+    });
+}
+
+pub fn cert_begin() {
+    CERT.with(|c| {
+        let mut r = c.borrow_mut();
+        r.ctx.clear();
+        r.sites.clear();
+        r.entries.clear();
+        r.overflow = None;
+    });
+}
+
+pub fn cert_ctx_push(name: &str) {
+    CERT.with(|c| c.borrow_mut().ctx.push(name.to_string()));
+}
+
+pub fn cert_ctx_pop() {
+    CERT.with(|c| {
+        c.borrow_mut().ctx.pop();
+    });
+}
+
+pub fn cert_site_push(kind: &str, name: &str, line: i64, col: i64, path: &[String]) {
+    CERT.with(|c| {
+        let mut r = c.borrow_mut();
+        let ctx = r.ctx.last().cloned().unwrap_or_else(|| "top".to_string());
+        r.sites.push(CertSite {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            line,
+            col,
+            ctx,
+            path: path.to_vec(),
+        });
+    });
+}
+
+pub fn cert_site_pop() {
+    CERT.with(|c| {
+        c.borrow_mut().sites.pop();
+    });
+}
+
+fn cert_sites_nonempty() -> bool {
+    CERT.with(|c| !c.borrow().sites.is_empty())
+}
+
+fn cert_cur_site() -> Option<CertSite> {
+    CERT.with(|c| c.borrow().sites.last().cloned())
+}
+
+fn cert_set_overflow(line: i64, col: i64) {
+    CERT.with(|c| {
+        let mut r = c.borrow_mut();
+        if r.overflow.is_none() {
+            r.overflow = Some((line, col));
+        }
+    });
+}
+
+fn cert_add_entry(e: CertEntry) {
+    CERT.with(|c| c.borrow_mut().entries.push(e));
+}
+
+pub fn cert_overflow() -> Option<(i64, i64)> {
+    CERT.with(|c| c.borrow().overflow)
+}
+
+fn cert_finset_of(
+    at: &str,
+    cs: &Cs,
+    fin_extra: &HashMap<String, Option<FinSet>>,
+) -> Option<FinSet> {
+    if let Some(v) = fin_extra.get(at) {
+        if v.is_some() {
+            return v.clone();
+        }
+    }
+    if let Some(rest) = at.strip_prefix("b:") {
+        if let Some(nm) = rest.strip_prefix("old:") {
+            return cs.entry_fin.get(nm).cloned().flatten();
+        }
+        return cs.fin.get(rest).cloned().flatten();
+    }
+    if let Some(nm) = at.strip_prefix("p:") {
+        return cs.entry_fin.get(nm).cloned().flatten();
+    }
+    if let Some((vn, _)) = cs.opaque_of.get(at) {
+        return cs.fin.get(vn).cloned().flatten();
+    }
+    cs.fin.get(at).cloned().flatten()
+}
+
+fn cert_canon(
+    coeffs: &BTreeMap<String, i128>,
+    rhs: i128,
+) -> (BTreeMap<String, i128>, i128) {
+    let items: Vec<(&String, i128)> = coeffs
+        .iter()
+        .filter(|(_, v)| **v != 0)
+        .map(|(a, v)| (a, *v))
+        .collect();
+    let mut g: i128 = 0;
+    for (_, v) in &items {
+        g = gcd128(g, v.abs());
+    }
+    g = gcd128(g, rhs.abs());
+    let mut out = BTreeMap::new();
+    let mut r = rhs;
+    if g > 1 {
+        for (a, v) in &items {
+            out.insert((*a).clone(), *v / g);
+        }
+        r = rhs / g;
+    } else {
+        for (a, v) in &items {
+            out.insert((*a).clone(), *v);
+        }
+    }
+    (out, r)
+}
+
+fn cert_tracked_fm(
+    rows: Vec<(BTreeMap<String, Rat>, Rat)>,
+    vars: &BTreeSet<String>,
+) -> Result<Option<Vec<Rat>>, ()> {
+    let n = rows.len();
+    let mut cur: Vec<(BTreeMap<String, Rat>, Rat, Vec<Rat>)> = Vec::new();
+    for (idx, (c, r)) in rows.into_iter().enumerate() {
+        let mut w = vec![Rat::zero(); n];
+        w[idx] = Rat::from_int(1);
+        cur.push((c, r, w));
+    }
+    for v in vars {
+        let mut pos: Vec<(BTreeMap<String, Rat>, Rat, Vec<Rat>)> = Vec::new();
+        let mut neg: Vec<(BTreeMap<String, Rat>, Rat, Vec<Rat>)> = Vec::new();
+        let mut zero: Vec<(BTreeMap<String, Rat>, Rat, Vec<Rat>)> = Vec::new();
+        for item in cur.into_iter() {
+            let cv = item.0.get(v).copied().unwrap_or(Rat::zero());
+            match cv.sign() {
+                1 => pos.push(item),
+                -1 => neg.push(item),
+                _ => zero.push(item),
+            }
+        }
+        let mut new = zero;
+        for (pc, pr, pw) in &pos {
+            let ap = pc.get(v).copied().unwrap_or(Rat::zero());
+            for (nc, nr, nw) in &neg {
+                let an = nc.get(v).copied().unwrap_or(Rat::zero());
+                let mp = an.neg();
+                let mn = ap;
+                let mut c: BTreeMap<String, Rat> = BTreeMap::new();
+                let mut keys: BTreeSet<String> = BTreeSet::new();
+                for k in pc.keys().chain(nc.keys()) {
+                    keys.insert(k.clone());
+                }
+                keys.remove(v);
+                for key in &keys {
+                    let val = mp
+                        .mul(pc.get(key).copied().unwrap_or(Rat::zero()))
+                        .and_then(|x| {
+                            mn.mul(nc.get(key).copied().unwrap_or(Rat::zero()))
+                                .and_then(|y| x.add(y))
+                        })
+                        .map_err(|_| ())?;
+                    if val.n.abs() > FMCAP || val.d > FMCAP {
+                        return Err(());
+                    }
+                    if !val.is_zero() {
+                        c.insert(key.clone(), val);
+                    }
+                }
+                let rhs = mp
+                    .mul(*pr)
+                    .and_then(|x| mn.mul(*nr).and_then(|y| x.add(y)))
+                    .map_err(|_| ())?;
+                if rhs.n.abs() > FMCAP || rhs.d > FMCAP {
+                    return Err(());
+                }
+                let mut w: Vec<Rat> = Vec::with_capacity(n);
+                for i in 0..n {
+                    let val = mp
+                        .mul(pw[i])
+                        .and_then(|x| mn.mul(nw[i]).and_then(|y| x.add(y)))
+                        .map_err(|_| ())?;
+                    w.push(val);
+                }
+                new.push((c, rhs, w));
+                if new.len() > 2048 {
+                    return Err(());
+                }
+            }
+        }
+        cur = new;
+    }
+    for (c, r, w) in cur {
+        if c.is_empty() && r.sign() < 0 {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+fn cert_form_row(
+    f: &Form,
+    err: &mut Vec<(String, Option<i128>, Option<i128>)>,
+) -> (BTreeMap<String, i128>, i128) {
+    let mut coeffs = f.c.clone();
+    if f.e != (Some(0), Some(0)) {
+        let eid = format!("e{}", err.len());
+        err.push((eid.clone(), f.e.0, f.e.1));
+        *coeffs.entry(eid).or_insert(0) += 1;
+    }
+    (coeffs, -f.k)
+}
+
+fn cert_rename(
+    at: &str,
+    cs: &Cs,
+    eps_ids: &HashSet<String>,
+    eps_map: &mut HashMap<String, usize>,
+    op_map: &mut HashMap<String, usize>,
+) -> String {
+    if eps_ids.contains(at) {
+        let n = eps_map.len();
+        return format!("e{}", *eps_map.entry(at.to_string()).or_insert(n));
+    }
+    if let Some((vn, ver)) = cs.opaque_of.get(at) {
+        return format!("{vn}${ver}");
+    }
+    if let Some(rest) = at.strip_prefix('o') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            let n = op_map.len();
+            return format!("o${}", *op_map.entry(at.to_string()).or_insert(n));
+        }
+    }
+    if let Some(rest) = at.strip_prefix("p:") {
+        return format!("old:{rest}");
+    }
+    if let Some(rest) = at.strip_prefix("b:") {
+        return rest.to_string();
+    }
+    at.to_string()
+}
+
+fn cert_ren_row(
+    row: &(BTreeMap<String, i128>, i128),
+    cs: &Cs,
+    eps_ids: &HashSet<String>,
+    eps_map: &mut HashMap<String, usize>,
+    op_map: &mut HashMap<String, usize>,
+) -> (BTreeMap<String, i128>, i128) {
+    let mut out = BTreeMap::new();
+    for (a, v) in &row.0 {
+        out.insert(cert_rename(a, cs, eps_ids, eps_map, op_map), *v);
+    }
+    (out, row.1)
+}
+
+fn cert_entry(
+    goal_form: &Form,
+    cons: &[(Form, String)],
+    cs: &Cs,
+    fin_extra: &HashMap<String, Option<FinSet>>,
+) -> Option<CertEntry> {
+    let site = cert_cur_site()?;
+    let mut err: Vec<(String, Option<i128>, Option<i128>)> = Vec::new();
+    let mut hyp_forms: Vec<(String, (BTreeMap<String, i128>, i128))> = Vec::new();
+    for (f, origin) in cons {
+        hyp_forms.push((origin.clone(), cert_form_row(f, &mut err)));
+    }
+    let grow = cert_form_row(goal_form, &mut err);
+    let mut vars_set: BTreeSet<String> = BTreeSet::new();
+    for a in grow.0.keys() {
+        vars_set.insert(a.clone());
+    }
+    for (_, (c, _)) in &hyp_forms {
+        for a in c.keys() {
+            vars_set.insert(a.clone());
+        }
+    }
+    let eps_ids: HashSet<String> = err.iter().map(|(e, _, _)| e.clone()).collect();
+    let mut rows: Vec<(String, BTreeMap<String, i128>, i128)> = hyp_forms
+        .iter()
+        .map(|(o, (c, r))| (o.clone(), c.clone(), *r))
+        .collect();
+    for at in &vars_set {
+        if eps_ids.contains(at) {
+            continue;
+        }
+        let iv = cs.atoms.get(at).copied().unwrap_or((None, None));
+        if let Some(hi) = iv.1 {
+            let mut c = BTreeMap::new();
+            c.insert(at.clone(), 1);
+            rows.push((format!("interval:{at}"), c, hi));
+        }
+        if let Some(lo) = iv.0 {
+            let mut c = BTreeMap::new();
+            c.insert(at.clone(), -1);
+            rows.push((format!("interval:{at}"), c, -lo));
+        }
+    }
+    for at in &vars_set {
+        if eps_ids.contains(at) {
+            continue;
+        }
+        let fs = match cert_finset_of(at, cs, fin_extra) {
+            Some(v) if !v.is_empty() => v,
+            _ => continue,
+        };
+        let mut vals: Vec<i128> = Vec::new();
+        let mut okv = true;
+        for v in &fs {
+            match v {
+                FinVal::Bool(b) => vals.push(if *b { 1 } else { 0 }),
+                FinVal::Int(x) => vals.push(*x),
+                _ => {
+                    okv = false;
+                    break;
+                }
+            }
+        }
+        if !okv || vals.is_empty() {
+            continue;
+        }
+        let mx = *vals.iter().max().unwrap();
+        let mn = *vals.iter().min().unwrap();
+        let mut c1 = BTreeMap::new();
+        c1.insert(at.clone(), 1);
+        rows.push((format!("fin:{at}"), c1, mx));
+        let mut c2 = BTreeMap::new();
+        c2.insert(at.clone(), -1);
+        rows.push((format!("fin:{at}"), c2, -mn));
+    }
+    for (eid, elo, ehi) in &err {
+        if let Some(hi) = ehi {
+            let mut c = BTreeMap::new();
+            c.insert(eid.clone(), 1);
+            rows.push((format!("eps:{eid}"), c, *hi));
+        }
+        if let Some(lo) = elo {
+            let mut c = BTreeMap::new();
+            c.insert(eid.clone(), -1);
+            rows.push((format!("eps:{eid}"), c, -*lo));
+        }
+    }
+    let mut seen: HashSet<(Vec<(String, i128)>, i128)> = HashSet::new();
+    let mut hyp_rows: Vec<(String, BTreeMap<String, i128>, i128)> = Vec::new();
+    for (origin, c, r) in rows {
+        let (cc, rr) = cert_canon(&c, r);
+        let key: Vec<(String, i128)> =
+            cc.iter().map(|(a, v)| (a.clone(), *v)).collect();
+        if !seen.insert((key, rr)) {
+            continue;
+        }
+        hyp_rows.push((origin, cc, rr));
+    }
+    let goal_row = cert_canon(&grow.0, grow.1);
+    let mut fm_rows: Vec<(BTreeMap<String, Rat>, Rat)> = hyp_rows
+        .iter()
+        .map(|(_, c, r)| {
+            (
+                c.iter()
+                    .map(|(a, v)| (a.clone(), Rat::from_int(*v)))
+                    .collect(),
+                Rat::from_int(*r),
+            )
+        })
+        .collect();
+    fm_rows.push((
+        goal_row
+            .0
+            .iter()
+            .map(|(a, v)| (a.clone(), Rat::from_int(*v)))
+            .collect(),
+        Rat::from_int(goal_row.1),
+    ));
+    let w = match cert_tracked_fm(fm_rows, &vars_set) {
+        Ok(Some(w)) => w,
+        Ok(None) => return None,
+        Err(()) => {
+            cert_set_overflow(site.line, site.col);
+            return None;
+        }
+    };
+    let mut order_w: Vec<Rat> = Vec::with_capacity(w.len());
+    order_w.push(w[w.len() - 1]);
+    order_w.extend_from_slice(&w[..w.len() - 1]);
+    let mut lcm: i128 = 1;
+    for x in &order_w {
+        lcm = match lcm.checked_mul(x.d / gcd128(lcm, x.d)) {
+            Some(v) => v,
+            None => {
+                cert_set_overflow(site.line, site.col);
+                return None;
+            }
+        };
+    }
+    let mut ints: Vec<i128> = Vec::new();
+    for x in &order_w {
+        match x.mul(Rat::from_int(lcm)) {
+            Ok(r) => ints.push(r.n),
+            Err(_) => {
+                cert_set_overflow(site.line, site.col);
+                return None;
+            }
+        }
+    }
+    let mut g: i128 = 0;
+    for v in &ints {
+        g = gcd128(g, v.abs());
+    }
+    if g > 1 {
+        for v in ints.iter_mut() {
+            *v /= g;
+        }
+    }
+    if ints[0] <= 0 || ints.iter().any(|v| *v < 0) {
+        return None;
+    }
+    let mut eps_map: HashMap<String, usize> = HashMap::new();
+    let mut op_map: HashMap<String, usize> = HashMap::new();
+    let goal_r = cert_ren_row(&goal_row, cs, &eps_ids, &mut eps_map, &mut op_map);
+    let mut hyps_r: Vec<(String, (BTreeMap<String, i128>, i128))> = Vec::new();
+    for (origin, c, r) in &hyp_rows {
+        let mut o2 = origin.clone();
+        for pre in ["interval:", "fin:", "eps:"] {
+            if let Some(rest) = o2.strip_prefix(pre) {
+                let rn = cert_rename(rest, cs, &eps_ids, &mut eps_map, &mut op_map);
+                o2 = format!("{pre}{rn}");
+                break;
+            }
+        }
+        hyps_r.push((
+            o2,
+            cert_ren_row(&(c.clone(), *r), cs, &eps_ids, &mut eps_map, &mut op_map),
+        ));
+    }
+    // comprobación de cotas i128 (espejo de la suma del verificador)
+    let mut accs: HashMap<String, i128> = HashMap::new();
+    let mut acc_r: i128 = 0;
+    let mut bad = false;
+    let mut seq: Vec<&(BTreeMap<String, i128>, i128)> = Vec::new();
+    seq.push(&goal_r);
+    for (_, r) in &hyps_r {
+        seq.push(r);
+    }
+    'outer: for (idx, (c, r)) in seq.iter().enumerate() {
+        let wgt = ints[idx];
+        for (a, v) in c.iter() {
+            let p = match wgt.checked_mul(*v) {
+                Some(x) => x,
+                None => {
+                    bad = true;
+                    break 'outer;
+                }
+            };
+            let acc = accs.entry(a.clone()).or_insert(0);
+            *acc = match acc.checked_add(p) {
+                Some(x) => x,
+                None => {
+                    bad = true;
+                    break 'outer;
+                }
+            };
+        }
+        let pr = match wgt.checked_mul(*r) {
+            Some(x) => x,
+            None => {
+                bad = true;
+                break 'outer;
+            }
+        };
+        acc_r = match acc_r.checked_add(pr) {
+            Some(x) => x,
+            None => {
+                bad = true;
+                break 'outer;
+            }
+        };
+    }
+    if bad {
+        cert_set_overflow(site.line, site.col);
+        return None;
+    }
+    Some(CertEntry {
+        site: (site.kind.clone(), site.name.clone(), site.line, site.col),
+        ctx: site.ctx.clone(),
+        path: site.path.clone(),
+        goal: goal_r,
+        hyps: hyps_r,
+        weights: ints,
+    })
+}
+
+fn cert_hook(
+    goal: &Form,
+    cons: &[(Form, String)],
+    cs: &Cs,
+    fin_extra: &HashMap<String, Option<FinSet>>,
+) {
+    if !cert_sites_nonempty() {
+        return;
+    }
+    if let Some(e) = cert_entry(goal, cons, cs, fin_extra) {
+        cert_add_entry(e);
+    }
+}
+
+fn cert_neg_form(x: &Form) -> Option<Form> {
+    fscale(x, -1).ok().map(|y| form_plus(y, 1))
+}
+
+/// Emite las entradas Farkas de una hoja decidida por conjuntos
+/// finitos (sin FM en el demostrador original).
+fn cert_fin_cmp(
+    fa: Option<Form>,
+    fb: Option<Form>,
+    op: &str,
+    t: bool,
+    cmap: &Cmap,
+    cs: &Cs,
+) {
+    let (fa, fb) = match (fa, fb) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return,
+    };
+    if !cert_sites_nonempty() {
+        return;
+    }
+    let mut fin_extra: HashMap<String, Option<FinSet>> = HashMap::new();
+    for at in fa.c.keys().chain(fb.c.keys()) {
+        if at == "result" {
+            fin_extra.insert(at.clone(), cmap.result_fin.clone());
+        }
+    }
+    let d = match fsub(&fa, &fb) {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    let nd = match fscale(&d, -1) {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    // (es_refutación, forma)
+    let mut goals: Vec<(bool, Option<Form>)> = Vec::new();
+    match op {
+        "<=" => goals.push((false, if t { cert_neg_form(&d) } else { Some(d.clone()) })),
+        "<" => {
+            let d1 = form_plus(d.clone(), 1);
+            goals.push((false, if t { cert_neg_form(&d1) } else { Some(d1) }));
+        }
+        ">=" => goals.push((false, if t { cert_neg_form(&nd) } else { Some(nd.clone()) })),
+        ">" => {
+            let e1 = form_plus(nd.clone(), 1);
+            goals.push((false, if t { cert_neg_form(&e1) } else { Some(e1) }));
+        }
+        "==" => {
+            if t {
+                goals.push((false, cert_neg_form(&d)));
+                goals.push((false, cert_neg_form(&nd)));
+            } else {
+                goals.push((true, Some(d.clone())));
+                goals.push((true, Some(nd.clone())));
+            }
+        }
+        "<>" => {
+            if t {
+                goals.push((true, Some(d.clone())));
+                goals.push((true, Some(nd.clone())));
+            } else {
+                goals.push((false, cert_neg_form(&d)));
+                goals.push((false, cert_neg_form(&nd)));
+            }
+        }
+        _ => return,
+    }
+    for (is_ref, g) in goals {
+        if let Some(gf) = g {
+            if let Some(e) = cert_entry(&gf, &cmap.cons, cs, &fin_extra) {
+                cert_add_entry(e);
+                if is_ref {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn cert_atom_form(at: String) -> Form {
+    let mut c = BTreeMap::new();
+    c.insert(at, 1);
+    Form { c, k: 0, e: (Some(0), Some(0)) }
+}
+
+fn cert_bool_form(node: &Node, cmap: &Cmap, cs: &mut Cs, ctx: &Ctx) -> Option<Form> {
+    match &node.kind {
+        Kind::Lit(Lit::Bool(b)) => fconst(if *b { 1 } else { 0 }).ok(),
+        Kind::Lit(Lit::Int(v)) => fconst(*v as i128).ok(),
+        Kind::Lit(_) => None,
+        Kind::Var(nm) => {
+            if nm == "result" {
+                if let Some(f) = &cmap.result_f {
+                    return Some(f.clone());
+                }
+                return Some(cert_atom_form("result".to_string()));
+            }
+            if let Some(f) = cmap.params_f.get(nm) {
+                return Some(f.clone());
+            }
+            if let Some(f) = cmap.params_bf.get(nm) {
+                return Some(f.clone());
+            }
+            Some(cert_atom_form(format!("b:{nm}")))
+        }
+        Kind::Old(nm) => {
+            if let Some(f) = cmap.old_f.get(nm) {
+                return Some(f.clone());
+            }
+            Some(cert_atom_form(format!("b:old:{nm}")))
+        }
+        Kind::Un { a } => {
+            let f = cert_bool_form(a, cmap, cs, ctx)?;
+            fconst(1).ok().and_then(|one| fsub(&one, &f).ok())
+        }
+        Kind::Neg { a } => {
+            let f = cert_bool_form(a, cmap, cs, ctx)?;
+            fscale(&f, -1).ok()
+        }
+        _ => Some(contract_int_form(node, cmap, cs, ctx)),
+    }
+}
+
+fn cert_bool_expr_form(arg: &Node, cs: &mut Cs, env: Env2<'_>, ctx: &Ctx) -> Option<Form> {
+    match &arg.kind {
+        Kind::Lit(Lit::Bool(b)) => fconst(if *b { 1 } else { 0 }).ok(),
+        Kind::Lit(Lit::Int(v)) => fconst(*v as i128).ok(),
+        Kind::Lit(_) => None,
+        Kind::Var(nm) => {
+            if let Some(f) = cs.forms.get(nm) {
+                return Some(f.clone());
+            }
+            Some(cert_atom_form(format!("b:{nm}")))
+        }
+        Kind::Un { a } => {
+            let f = cert_bool_expr_form(a, cs, env, ctx)?;
+            fconst(1).ok().and_then(|one| fsub(&one, &f).ok())
+        }
+        Kind::Neg { a } => {
+            let f = cert_bool_expr_form(a, cs, env, ctx)?;
+            fscale(&f, -1).ok()
+        }
+        _ => Some(int_form(arg, cs, env, ctx)),
+    }
+}
+
+fn cert_aux_cmap(cs: &Cs) -> Cmap {
+    Cmap {
+        params_f: cs.forms.clone(),
+        params_fin: cs.fin.clone(),
+        params_bf: HashMap::new(),
+        old_f: HashMap::new(),
+        old_fin: cs.entry_fin.clone(),
+        result_f: None,
+        result_fin: None,
+        len_iv: cs.len_entry.clone(),
+        len_form: len_form_map(cs),
+        result_len: (Some(0), None),
+        cons: cs.cons.clone(),
+    }
+}
+
+fn cert_aux_push(node: &Node, cs: &Cs) {
+    let nm = match &node.kind {
+        Kind::Bin { a, .. } => match &a.kind {
+            Kind::Var(v) => v.clone(),
+            _ => "-".to_string(),
+        },
+        Kind::In { a, .. } => match &a.kind {
+            Kind::Var(v) => v.clone(),
+            _ => "-".to_string(),
+        },
+        _ => "-".to_string(),
+    };
+    cert_site_push("finproof", &nm, node.line as i64, node.col as i64, &cs.path);
+}
+
+fn cert_aux_cmp(fa: &Form, fb: &Form, op: &str, t: bool, node: &Node, cs: &Cs, ctx: &Ctx) {
+    let _ = ctx;
+    if cert_sites_nonempty() {
+        return;
+    }
+    cert_aux_push(node, cs);
+    let cmap = cert_aux_cmap(cs);
+    cert_fin_cmp(Some(fa.clone()), Some(fb.clone()), op, t, &cmap, cs);
+    cert_site_pop();
+}
+
+fn cert_aux_in(
+    f: &Form,
+    clo: &Form,
+    chi: &Form,
+    t1: Option<bool>,
+    t2: Option<bool>,
+    node: &Node,
+    cs: &Cs,
+    ctx: &Ctx,
+) {
+    let _ = ctx;
+    if cert_sites_nonempty() {
+        return;
+    }
+    cert_aux_push(node, cs);
+    let cmap = cert_aux_cmap(cs);
+    if let Some(a) = t1 {
+        cert_fin_cmp(Some(f.clone()), Some(clo.clone()), ">=", a, &cmap, cs);
+    }
+    if let Some(b) = t2 {
+        cert_fin_cmp(Some(f.clone()), Some(chi.clone()), "<=", b, &cmap, cs);
+    }
+    cert_site_pop();
+}
+
+fn cert_row_text(row: &(BTreeMap<String, i128>, i128)) -> String {
+    let (c, r) = row;
+    if c.is_empty() {
+        return format!("0 <= {r}");
+    }
+    let terms: Vec<String> =
+        c.iter().map(|(a, v)| format!("{v}*{a}")).collect();
+    format!("{} <= {}", terms.join(" "), r)
+}
+
+pub fn cert_build(src: &[u8], target: Option<&[u8]>) -> Result<String, (i64, i64)> {
+    if let Some(ov) = cert_overflow() {
+        return Err(ov);
+    }
+    let all: Vec<CertEntry> = CERT.with(|c| c.borrow().entries.clone());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut uniq: Vec<CertEntry> = Vec::new();
+    for e in all {
+        let mut k = format!(
+            "{:?}|{}|{}|{}",
+            e.site,
+            e.ctx,
+            e.path.join("\u{1}"),
+            cert_row_text(&e.goal)
+        );
+        for (o, r) in &e.hyps {
+            k.push_str(&format!("|{} {}", o, cert_row_text(r)));
+        }
+        k.push_str(&format!("|ws{:?}", e.weights));
+        if seen.insert(k) {
+            uniq.push(e);
+        }
+    }
+    let mut groups: BTreeMap<(i64, i64, String, String), Vec<usize>> = BTreeMap::new();
+    for (i, e) in uniq.iter().enumerate() {
+        groups
+            .entry((e.site.2, e.site.3, e.site.0.clone(), e.site.1.clone()))
+            .or_default()
+            .push(i);
+    }
+    let tgt = match target {
+        Some(b) => crate::sha256::sha256_hex(b),
+        None => "none".to_string(),
+    };
+    let mut lines: Vec<String> = vec![
+        "TINO-CERT-1".to_string(),
+        format!("source-sha256 {}", crate::sha256::sha256_hex(src)),
+        format!("target-sha256 {tgt}"),
+        format!("entries {}", uniq.len()),
+    ];
+    let mut n = 0usize;
+    for ((ln, col, kind, name), idxs) in &groups {
+        for i in idxs {
+            let e = &uniq[*i];
+            lines.push(format!("entry e{n}"));
+            n += 1;
+            lines.push(format!("site {kind} {name} {ln}:{col}"));
+            let mut p = format!("path {}", e.ctx);
+            for d in &e.path {
+                p.push(' ');
+                p.push_str(d);
+            }
+            lines.push(p);
+            lines.push(format!("goal {}", cert_row_text(&e.goal)));
+            for (o, r) in &e.hyps {
+                lines.push(format!("hyp {o} {}", cert_row_text(r)));
+            }
+            lines.push(format!(
+                "weights {}",
+                e.weights
+                    .iter()
+                    .map(|w| w.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+    }
+    lines.push("end".to_string());
+    Ok(lines.join("\n") + "\n")
+}
+
 /// True: E<=0 demostrado. False: refutado. None: desconocido.
-pub fn prove_le(e_form: &Form, cons: &[Form], cs: &Cs) -> Option<bool> {
+pub fn prove_le(e_form: &Form, cons: &[(Form, String)], cs: &Cs) -> Option<bool> {
+    let plain: Vec<Form> = cons.iter().map(|(f, _)| f.clone()).collect();
+    let fin_extra: HashMap<String, Option<FinSet>> = HashMap::new();
     let work = || -> CpRes<Option<bool>> {
         let neg_e = form_plus(fscale(e_form, -1)?, 1);
-        let mut c1: Vec<Form> = cons.to_vec();
-        c1.push(neg_e);
+        let mut c1: Vec<Form> = plain.clone();
+        c1.push(neg_e.clone());
         if !feasible(&c1, Some(cs))? {
+            cert_hook(&neg_e, cons, cs, &fin_extra);
             return Ok(Some(true));
         }
-        let mut c2: Vec<Form> = cons.to_vec();
+        let mut c2: Vec<Form> = plain.clone();
         c2.push(e_form.clone());
         if !feasible(&c2, Some(cs))? {
+            cert_hook(e_form, cons, cs, &fin_extra);
             return Ok(Some(false));
         }
         Ok(None)
@@ -1297,7 +2155,7 @@ pub fn prove_cmp(
     fa: &Form,
     fb: &Form,
     op: &str,
-    cons: &[Form],
+    cons: &[(Form, String)],
     cs: &Cs,
 ) -> Option<bool> {
     let d = match fsub(fa, fb) {
@@ -1461,7 +2319,11 @@ pub fn bool_body(node: &Node, cs: &mut Cs, env: Env2<'_>, ctx: &Ctx) -> Option<b
             if ca == "int" && cb == "int" {
                 let fa = int_form(a, cs, env, ctx);
                 let fb = int_form(b, cs, env, ctx);
-                return prove_cmp(&fa, &fb, op, &cons, cs);
+                let t = prove_cmp(&fa, &fb, op, &cons, cs);
+                if let Some(tv) = t {
+                    cert_aux_cmp(&fa, &fb, op, tv, node, cs, ctx);
+                }
+                return t;
             }
             if op == "==" || op == "<>" {
                 let fa = finset_body(a, cs, env, ctx)?;
@@ -1484,7 +2346,11 @@ pub fn bool_body(node: &Node, cs: &mut Cs, env: Env2<'_>, ctx: &Ctx) -> Option<b
                 };
                 let t1 = prove_cmp(&f, &clo, ">=", &cons, cs);
                 let t2 = prove_cmp(&f, &chi, "<=", &cons, cs);
-                return and3(t1, t2);
+                let t = and3(t1, t2);
+                if t.is_some() {
+                    cert_aux_in(&f, &clo, &chi, t1, t2, node, cs, ctx);
+                }
+                return t;
             }
             None
         }
@@ -1497,6 +2363,7 @@ pub fn bool_body(node: &Node, cs: &mut Cs, env: Env2<'_>, ctx: &Ctx) -> Option<b
 pub struct Cmap {
     pub params_f: HashMap<String, Form>,
     pub params_fin: HashMap<String, Option<FinSet>>,
+    pub params_bf: HashMap<String, Form>,
     pub old_f: HashMap<String, Form>,
     pub old_fin: HashMap<String, Option<FinSet>>,
     pub result_f: Option<Form>,
@@ -1504,7 +2371,7 @@ pub struct Cmap {
     pub len_iv: HashMap<String, Iv>,
     pub len_form: HashMap<String, Form>,
     pub result_len: Iv,
-    pub cons: Vec<Form>,
+    pub cons: Vec<(Form, String)>,
 }
 
 pub fn contract_int_form(node: &Node, cmap: &Cmap, cs: &mut Cs, ctx: &Ctx) -> Form {
@@ -1641,15 +2508,48 @@ pub fn contract_bool(
         Kind::Lit(_) => None,
         Kind::Var(nm) => {
             if nm == "result" {
-                return trit_of_set(cmap.result_fin.as_ref());
+                let t = trit_of_set(cmap.result_fin.as_ref());
+                if let Some(tv) = t {
+                    cert_fin_cmp(
+                        cert_bool_form(node, cmap, cs, ctx),
+                        fconst(1).ok(),
+                        "==",
+                        tv,
+                        cmap,
+                        cs,
+                    );
+                }
+                return t;
             }
             if let Some(v) = cmap.params_fin.get(nm) {
-                return trit_of_set(v.as_ref());
+                let t = trit_of_set(v.as_ref());
+                if let Some(tv) = t {
+                    cert_fin_cmp(
+                        cert_bool_form(node, cmap, cs, ctx),
+                        fconst(1).ok(),
+                        "==",
+                        tv,
+                        cmap,
+                        cs,
+                    );
+                }
+                return t;
             }
             trit_of_set(contract_finset(node, cmap, cs, ctx).as_ref())
         }
         Kind::Old(nm) => {
-            trit_of_set(cmap.old_fin.get(nm).cloned().flatten().as_ref())
+            let t = trit_of_set(cmap.old_fin.get(nm).cloned().flatten().as_ref());
+            if let Some(tv) = t {
+                cert_fin_cmp(
+                    cert_bool_form(node, cmap, cs, ctx),
+                    fconst(1).ok(),
+                    "==",
+                    tv,
+                    cmap,
+                    cs,
+                );
+            }
+            t
         }
         Kind::Un { a } => flip3(contract_bool(a, cmap, cs, ctx)),
         Kind::Bin { op, a, b } if op == "and" => and3(
@@ -1671,7 +2571,18 @@ pub fn contract_bool(
             if op == "==" || op == "<>" {
                 let fa = contract_finset(a, cmap, cs, ctx)?;
                 let fb = contract_finset(b, cmap, cs, ctx)?;
-                return finset_eq_trit(&fa, &fb, op);
+                let r = finset_eq_trit(&fa, &fb, op);
+                if let Some(rv) = r {
+                    cert_fin_cmp(
+                        cert_bool_form(a, cmap, cs, ctx),
+                        cert_bool_form(b, cmap, cs, ctx),
+                        op,
+                        rv,
+                        cmap,
+                        cs,
+                    );
+                }
+                return r;
             }
             None
         }
@@ -2099,7 +3010,7 @@ pub fn set_var(
         if subset_yes {
             cs.forms.insert(name.to_string(), f);
         } else {
-            let op = opaque(cs, viv);
+            let op = opaque_named(cs, viv, Some(name));
             cs.forms.insert(name.to_string(), op);
         }
         cs.viv.insert(name.to_string(), viv);
@@ -2149,7 +3060,7 @@ pub fn set_var(
 
 pub fn reset_var(cs: &mut Cs, name: &str) {
     if let Some(iv) = cs.decl_iv.get(name).copied() {
-        let op = opaque(cs, iv);
+        let op = opaque_named(cs, iv, Some(name));
         cs.forms.insert(name.to_string(), op);
         cs.viv.insert(name.to_string(), iv);
     }
@@ -2165,7 +3076,7 @@ pub fn set_loop_var(cs: &mut Cs, name: &str, elem_ty: &Ty, ctx: &Ctx) {
     let c = cat(Some(elem_ty), ctx);
     if c == "int" {
         let iv = interval_type(Some(elem_ty), ctx);
-        let op = opaque(cs, iv);
+        let op = opaque_named(cs, iv, Some(name));
         cs.forms.insert(name.to_string(), op);
         cs.viv.insert(name.to_string(), iv);
         cs.decl_iv.insert(name.to_string(), iv);
@@ -2185,6 +3096,13 @@ pub fn merge_many(states: Vec<Cs>, pre: &Cs) -> Cs {
             res.atoms.insert(at.clone(), *iv);
         }
         res.counter = res.counter.max(s.counter);
+        for (k2, v2) in &s.opaque_of {
+            res.opaque_of.insert(k2.clone(), v2.clone());
+        }
+        for (k2, v2) in &s.opaque_ver {
+            let e2 = res.opaque_ver.entry(k2.clone()).or_insert(0);
+            *e2 = (*e2).max(*v2);
+        }
     }
     for nm in pre.forms.keys().cloned().collect::<Vec<_>>() {
         let fl: Vec<Option<Form>> =
@@ -2209,7 +3127,7 @@ pub fn merge_many(states: Vec<Cs>, pre: &Cs) -> Cs {
             }
             let hull = hull
                 .unwrap_or_else(|| pre.viv.get(&nm).copied().unwrap_or((None, None)));
-            let op = opaque(&mut res, hull);
+            let op = opaque_named(&mut res, hull, Some(&nm));
             res.forms.insert(nm.clone(), op);
             res.viv.insert(nm.clone(), hull);
         }
@@ -2249,12 +3167,23 @@ pub fn merge_many(states: Vec<Cs>, pre: &Cs) -> Cs {
     res
 }
 
-pub fn apply_branch(cs: &mut Cs, cond: &Node, pol: bool, env: Env2<'_>, ctx: &Ctx) {
-    let mut add = {
+pub fn apply_branch(
+    cs: &mut Cs,
+    cond: &Node,
+    pol: bool,
+    dec: Option<String>,
+    env: Env2<'_>,
+    ctx: &Ctx,
+) {
+    if let Some(d) = dec {
+        cs.path.push(d);
+    }
+    let origin = format!("branch:{}:{}", cond.line, if pol { "T" } else { "F" });
+    let add = {
         let mut ff = |e: &Node| Some(int_form(e, cs, env, ctx));
         extract_cons(cond, &mut ff, ctx, pol)
     };
-    cs.cons.append(&mut add);
+    cs.cons.extend(add.into_iter().map(|f| (f, origin.clone())));
     refine_viv(cs, &[(cond, pol)], env, ctx);
     refine_fin_from(cs, cond, pol, env, ctx);
 }
@@ -2340,6 +3269,7 @@ fn len_form_map(cs: &Cs) -> HashMap<String, Form> {
 }
 
 pub fn init_fundef_cs(
+    name: &str,
     params: &[Param],
     requires: &[Node],
     env: Env2<'_>,
@@ -2358,11 +3288,17 @@ pub fn init_fundef_cs(
         len_form: len_form_map(&cs),
         result_len: (Some(0), None),
         cons: vec![],
+        params_bf: HashMap::new(),
     };
-    let mut cons: Vec<Form> = Vec::new();
+    let mut cons: Vec<(Form, String)> = Vec::new();
     for cl in requires {
         let mut ff = |e: &Node| Some(contract_int_form(e, &cmap, &mut cs, ctx));
-        cons.extend(extract_cons(cl, &mut ff, ctx, true));
+        let origin = format!("clause:{name}");
+        cons.extend(
+            extract_cons(cl, &mut ff, ctx, true)
+                .into_iter()
+                .map(|f| (f, origin.clone())),
+        );
     }
     cs.cons = cons;
     let exprs: Vec<(&Node, bool)> = requires.iter().map(|c| (c, true)).collect();
@@ -2383,6 +3319,7 @@ pub fn init_fnlit_cs(
     params: &[Param],
     outer_cs: Option<&Cs>,
     outer_t: &HashMap<String, Ty>,
+    line: usize,
     ctx: &Ctx,
 ) -> Cs {
     let mut cs = Cs::new();
@@ -2399,7 +3336,7 @@ pub fn init_fnlit_cs(
                     Some(v) => *v,
                     None => form_interval(of, outer),
                 };
-                let op = opaque(&mut cs, iv);
+                let op = opaque_named(&mut cs, iv, Some(nm));
                 cs.forms.insert(nm.clone(), op);
                 cs.viv.insert(nm.clone(), iv);
                 cs.decl_iv.insert(
@@ -2424,6 +3361,10 @@ pub fn init_fnlit_cs(
             }
         }
     }
+    if let Some(outer) = outer_cs {
+        cs.path = outer.path.clone();
+        cs.path.push(format!("fnlit:{line}"));
+    }
     cs
 }
 
@@ -2438,6 +3379,7 @@ pub fn prove_call(
 ) -> Option<bool> {
     let mut params_f: HashMap<String, Form> = HashMap::new();
     let mut params_fin: HashMap<String, Option<FinSet>> = HashMap::new();
+    let mut params_bf: HashMap<String, Form> = HashMap::new();
     let mut len_iv: HashMap<String, Iv> = HashMap::new();
     for (prm, arg) in fd.params.iter().zip(argnodes.iter()) {
         let nm = &prm.name;
@@ -2449,6 +3391,9 @@ pub fn prove_call(
         params_fin.insert(nm.clone(), fs);
         let li = len_interval(arg, cs);
         len_iv.insert(nm.clone(), li);
+        if let Some(f) = cert_bool_expr_form(arg, cs, env, ctx) {
+            params_bf.insert(nm.clone(), f);
+        }
     }
     let cmap = Cmap {
         params_f,
@@ -2461,6 +3406,7 @@ pub fn prove_call(
         len_form: HashMap::new(),
         result_len: (Some(0), None),
         cons: cs.cons.clone(),
+        params_bf,
     };
     prove_clauses(&fd.requires, &cmap, cs, ctx)
 }
@@ -2497,6 +3443,7 @@ pub fn prove_ensures(
         len_form: len_form_map(cs),
         result_len,
         cons: cs.cons.clone(),
+        params_bf: HashMap::new(),
     };
     prove_clauses(ensures, &cmap, cs, ctx)
 }
@@ -2550,6 +3497,7 @@ pub fn solve_result_bounds(
         len_form: HashMap::new(),
         result_len: (Some(0), None),
         cons: vec![],
+        params_bf: HashMap::new(),
     };
     let (mut lo, mut hi) = iv;
     for clause in ensures {

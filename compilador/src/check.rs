@@ -9,6 +9,21 @@ use crate::types::{
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
+struct CertCtxGuard;
+
+impl CertCtxGuard {
+    fn new(name: &str) -> Self {
+        contract::cert_ctx_push(name);
+        CertCtxGuard
+    }
+}
+
+impl Drop for CertCtxGuard {
+    fn drop(&mut self) {
+        contract::cert_ctx_pop();
+    }
+}
+
 pub struct StaticError {
     pub msg: String,
     pub line: usize,
@@ -830,7 +845,7 @@ impl<'a> Checker<'a> {
             let ctx = self.ctx();
             let pre = env.cs.clone().unwrap();
             let mut cs_then = pre.clone();
-            contract::apply_branch(&mut cs_then, cond, true, (&env.types, &env.funcs), &ctx);
+            contract::apply_branch(&mut cs_then, cond, true, Some(format!("if:{}:T", cond.line)), (&env.types, &env.funcs), &ctx);
             env.cs = Some(cs_then.clone());
             let then_ty = self.check_block(then, env, statics)?;
             let end_then = env.cs_end.clone().unwrap_or_else(|| cs_then.clone());
@@ -838,7 +853,7 @@ impl<'a> Checker<'a> {
             match els {
                 None => {
                     let mut fall = pre.clone();
-                    contract::apply_branch(&mut fall, cond, false, (&env.types, &env.funcs), &ctx);
+                    contract::apply_branch(&mut fall, cond, false, Some(format!("if:{}:F", cond.line)), (&env.types, &env.funcs), &ctx);
                     let states = if then_ret {
                         vec![fall]
                     } else {
@@ -849,7 +864,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(b) => {
                     let mut cs_else = pre.clone();
-                    contract::apply_branch(&mut cs_else, cond, false, (&env.types, &env.funcs), &ctx);
+                    contract::apply_branch(&mut cs_else, cond, false, Some(format!("if:{}:F", cond.line)), (&env.types, &env.funcs), &ctx);
                     env.cs = Some(cs_else.clone());
                     let else_ty = self.check_block(b, env, statics)?;
                     let end_else =
@@ -1042,7 +1057,13 @@ impl<'a> Checker<'a> {
                 let ctx = self.ctx();
                 let proof = {
                     let cs = env.cs.as_mut().unwrap();
-                    contract::prove_call(info, args, cs, (&env.types, &env.funcs), &ctx)
+                    let pth = cs.path.clone();
+                    contract::cert_site_push(
+                        "call", &fname, f.line as i64, f.col as i64, &pth);
+                    let r = contract::prove_call(
+                        info, args, cs, (&env.types, &env.funcs), &ctx);
+                    contract::cert_site_pop();
+                    r
                 };
                 if proof == Some(false) {
                     let mut err = StaticError::new(
@@ -1113,7 +1134,7 @@ impl<'a> Checker<'a> {
         {
             let ctx = self.ctx();
             env.cs = Some(contract::init_fnlit_cs(
-                params, outer_cs.as_ref(), &outer_t, &ctx));
+                params, outer_cs.as_ref(), &outer_t, e.line, &ctx));
         }
         env.fn_ctx = None;
         let mut result = Ok(Ty::None_);
@@ -1402,9 +1423,10 @@ impl<'a> Checker<'a> {
         {
             let ctx = self.ctx();
             let cs0 =
-                contract::init_fundef_cs(params, &req_clauses, (&env.types, &env.funcs), &ctx);
+                contract::init_fundef_cs(name, params, &req_clauses, (&env.types, &env.funcs), &ctx);
             env.cs = Some(cs0);
         }
+        let _cert_guard = CertCtxGuard::new(name);
         env.fn_ctx = Some((name.to_string(), ens_clauses.clone()));
         let ret_ty = self.check_block(body, &mut env, statics)?;
         if !returns_always(body) {
@@ -1441,8 +1463,11 @@ impl<'a> Checker<'a> {
             let ctx = self.ctx();
             let (rf, rfin, rlen) =
                 contract::implicit_result(body, &ret_ty, &mut cs_use, (&env.types, &env.funcs), &ctx);
+            let pth = cs_use.path.clone();
+            contract::cert_site_push("return", name, line as i64, col as i64, &pth);
             let proof = contract::prove_ensures(
                 &ens_clauses, &mut cs_use, &ctx, &rf, &rfin, rlen);
+            contract::cert_site_pop();
             if proof == Some(false) {
                 let mut err = StaticError::new(
                     format!("'ensures' of '{name}' is provably false at \
@@ -1674,6 +1699,7 @@ impl<'a> Checker<'a> {
                     for v in &assigned {
                         contract::reset_var(&mut entry, v);
                     }
+                    entry.path.push(format!("loop:{}:in", st.line));
                     let ctx = self.ctx();
                     contract::set_loop_var(&mut entry, var, &elem, &ctx);
                     env.cs = Some(entry);
@@ -1715,8 +1741,9 @@ impl<'a> Checker<'a> {
                     for v in &assigned {
                         contract::reset_var(&mut entry, v);
                     }
+                    entry.path.push(format!("while:{}:in", st.line));
                     let ctx = self.ctx();
-                    contract::apply_branch(&mut entry, cond, true, (&env.types, &env.funcs), &ctx);
+                    contract::apply_branch(&mut entry, cond, true, None, (&env.types, &env.funcs), &ctx);
                     env.cs = Some(entry);
                 }
                 env.loop_depth += 1;
@@ -1744,6 +1771,7 @@ impl<'a> Checker<'a> {
                     for v in &assigned {
                         contract::reset_var(&mut entry, v);
                     }
+                    entry.path.push(format!("loop:{}:in", st.line));
                     env.cs = Some(entry);
                 }
                 env.loop_depth += 1;
@@ -1817,8 +1845,13 @@ impl<'a> Checker<'a> {
                                  contract::finset_body(e, cs, (&env.types, &env.funcs), &ctx),
                                  contract::len_interval(e, cs))
                             };
-                        contract::prove_ensures(
-                            &ensures, cs, &ctx, &rf, &rfin, rlen)
+                        let pth = cs.path.clone();
+                        contract::cert_site_push(
+                            "return", &fname, st.line as i64, st.col as i64, &pth);
+                        let r = contract::prove_ensures(
+                            &ensures, cs, &ctx, &rf, &rfin, rlen);
+                        contract::cert_site_pop();
+                        r
                     };
                     if proof == Some(false) {
                         let mut err = StaticError::new(
@@ -1966,9 +1999,12 @@ impl<'a> Checker<'a> {
         let pre_cs = env.cs.clone();
         let mut end_states: Vec<(Cs, bool)> = Vec::new();
         let mut res = Ok(());
-        for arm in arms {
+        for (ai, arm) in arms.iter().enumerate() {
             if let Some(pre) = &pre_cs {
                 env.cs = Some(pre.clone());
+                if let Some(cs2) = env.cs.as_mut() {
+                    cs2.path.push(format!("cases:{}:{}", st.line, ai));
+                }
             }
             match self.check_block(&arm.body, env, statics) {
                 Ok(v) => {
@@ -1991,6 +2027,9 @@ impl<'a> Checker<'a> {
             if let Some(o) = other {
                 if let Some(pre) = &pre_cs {
                     env.cs = Some(pre.clone());
+                    if let Some(cs2) = env.cs.as_mut() {
+                        cs2.path.push(format!("cases:{}:{}", st.line, arms.len()));
+                    }
                 }
                 match self.check_block(o, env, statics) {
                     Ok(v) => {
