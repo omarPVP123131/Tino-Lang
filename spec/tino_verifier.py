@@ -101,7 +101,7 @@ def _parse_cert(text):
             raise _Bad()
         parts = lines[i + 1].split(" ")
         if len(parts) != 4 or parts[0] != "site" \
-                or parts[1] not in ("call", "return", "finproof"):
+                or parts[1] not in ("call", "return", "finproof", "spawn"):
             raise _Bad()
         lc = parts[3].split(":")
         if len(lc) != 2:
@@ -1277,7 +1277,7 @@ def _v_walk_block(stmts, cs, env, V, target_id, dq):
 
 
 _STMT_KINDS = {"vardecl", "assign", "exprstmt", "return", "if", "each",
-               "while", "loop", "cases", "stop", "skip"}
+               "while", "loop", "cases", "stop", "skip", "spawn"}
 
 
 def _v_walk_any(obj, cs, env, V, target_id, dq):
@@ -1421,6 +1421,9 @@ def _v_stmt(st, cs, env, V, target_id, dq):
             _v_set_var(cs, name, st["init"], ti, None, True,
                        V.aliases, env, V)
         return
+    if k == "spawn":
+        _v_expr(st["e"], cs, env, V, target_id, dq)
+        return
     if k == "exprstmt":
         _v_expr(st["e"], cs, env, V, target_id, dq)
         return
@@ -1562,6 +1565,25 @@ def _enumerate_sites(items, funcs):
             if kk == "fnlit":
                 for st in obj["body"]:
                     visit(st, ctx, in_fnlit + 1)
+                return
+            if kk == "spawn":
+                e = obj.get("e") or {}
+                if e.get("k") == "call":
+                    f = e.get("f") or {}
+                    if f.get("k") == "var":
+                        fd2 = funcs.get(f["name"])
+                        if fd2 is not None and fd2.get("requires"):
+                            key = ("spawn", f["name"], f.get("line", 1),
+                                   f.get("col", 1))
+                            sites[key] = {"key": key, "kind": "spawn",
+                                          "name": f["name"], "line": key[2],
+                                          "col": key[3], "ctx": ctx,
+                                          "node": e, "fd": fd2}
+                    visit(f, ctx, in_fnlit)
+                    for _a in e.get("args", []):
+                        visit(_a, ctx, in_fnlit)
+                else:
+                    visit(e, ctx, in_fnlit)
                 return
             if kk == "call":
                 f = obj.get("f") or {}
@@ -1839,7 +1861,7 @@ def _v_clauses_value(clauses, cmap, by_goal, V, env_c):
 def _v_build_cmap(site, cs, env, V):
     fd = site["fd"]
     aliases = V.aliases
-    if site["kind"] == "call":
+    if site["kind"] in ("call", "spawn"):
         callnode = site["node"]
         params_f = {}
         params_fin = {}

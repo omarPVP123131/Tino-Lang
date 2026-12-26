@@ -11,6 +11,8 @@ biblioteca estandar de Python. Codigos de salida: 0 ok, 1 fallo en ejecucion,
 2 errores estaticos.
 """
 import sys
+import threading
+from collections import deque
 
 # el limite de 1000 llamadas del RFC 0003 se mide en llamadas de Tino;
 # cada una ocupa varios cuadros de Python, asi que se amplia el propio
@@ -43,6 +45,10 @@ SIZES = [  # (bits, nombre, lo, hi, es_sin_signo) — seccion 9
 ]
 
 NONE_VALUE = object()
+
+CONC_BUILTINS = frozenset(("spawn", "channel", "send", "recv",
+                           "shared", "permit", "reclaim", "get",
+                           "set"))
 
 
 class Atom:
@@ -574,6 +580,24 @@ class Parser:
                     t[2], t[3], len(w),
                     help="contracts cannot appear in a body, and anonymous "
                          "functions cannot have contracts")
+            if w == "spawn" and (self.peek(1)[0] == "id" or
+                                 (self.peek(1)[0] == "op"
+                                  and self.peek(1)[1] == "(")):
+                _sv = self.pos
+                self.next()  # 'spawn'
+                if self.peek()[0] == "id":
+                    e = self.parse_expr()
+                    return _node("spawn", t[2], e=e, col=t[3])
+                try:
+                    e = self.parse_expr()
+                except StaticError:
+                    self.pos = _sv
+                    e = None
+                if e is not None and (
+                        (e["k"] == "call" and e["f"]["k"] == "fnlit")
+                        or e["k"] == "fnlit"):
+                    return _node("spawn", t[2], e=e, col=t[3])
+                self.pos = _sv
             if self.peek(1)[0] == "op" and self.peek(1)[1] == ":":
                 name_tok = self.next()
                 self.next()  # ':'
@@ -844,6 +868,12 @@ class Parser:
                 return _node("never", t[2])
             if t[1] == "Any":
                 return _node("any", t[2])
+            if t[1] in ("Chan", "Shared", "Permit") \
+                    and self.peek()[0] == "op" and self.peek()[1] == "(":
+                self.next()
+                inner = self.parse_type()
+                self.expect_op(")")
+                return _node(t[1].lower(), t[2], elem=inner, col=t[3])
             if t[1] == "none":
                 return _node("none", t[2])
             if self.peek()[0] == "op" and self.peek()[1] == ":":
@@ -1135,6 +1165,8 @@ def render(t, aliases=None, expand_alias=False):
         return f"{render(t['a'], aliases)} & {render(t['b'], aliases)}"
     if k == "none":
         return "none"
+    if k in ("chan", "shared", "permit"):
+        return f"{k.capitalize()}({render(t['elem'], aliases)})"
     if k == "list":
         return f"[{render(t['elem'], aliases)}]"
     if k == "map":
@@ -1247,6 +1279,12 @@ def fit_in(value, t, aliases):
         return (isinstance(value, StructVal) and
                 [f for f, _ in t["fields"]] == list(value.fields.keys()) and
                 all(fit_in(value.fields[f], ft, aliases) for f, ft in t["fields"]))
+    if k == "chan":
+        return isinstance(value, ChanVal) and all(
+            fit_in(x, t["elem"], aliases) for x in list(value.queue))
+    if k in ("shared", "permit"):
+        return isinstance(value, CapVal) and fit_in(
+            value.block.value, t["elem"], aliases)
     return False
 
 
@@ -1355,6 +1393,18 @@ def includes(a, b, aliases, _seen):
            includes(a, b["b"], aliases, _seen) == "yes":
             return "yes"
         return "unknown"
+    if a["k"] == "chan" and b["k"] == "chan":
+        if resolve(a["elem"], aliases)["k"] == "any":
+            return "yes"
+        return includes(a["elem"], b["elem"], aliases, _seen)
+    if a["k"] in ("shared", "permit") and b["k"] == a["k"]:
+        _r1 = includes(a["elem"], b["elem"], aliases, _seen)
+        _r2 = includes(b["elem"], a["elem"], aliases, _seen)
+        if _r1 == "yes" and _r2 == "yes":
+            return "yes"
+        if _r1 == "no" or _r2 == "no":
+            return "no"
+        return "unknown"
     if a["k"] == "list" and b["k"] == "list":
         return includes(a["elem"], b["elem"], aliases, _seen)
     if a["k"] == "map" and b["k"] == "map":
@@ -1457,6 +1507,9 @@ def disjoint(a, b, aliases, _seen):
         return "unknown"
     if ga in ("list", "map") or gb in ("list", "map"):
         return "unknown"
+    if ga in ("chan", "shared", "permit") \
+            or gb in ("chan", "shared", "permit"):
+        return "yes" if ga != gb else "unknown"
     return "unknown"
 
 
@@ -1487,6 +1540,20 @@ def _canon(n):
 
 # ---------------------------------------------------------------- chequeo (seccion 5)
 
+def _type_is_linear(t, aliases):
+    """RFC 0007: Shared/Permit lo son (tambien dentro de uniones/alias)."""
+    t = resolve(t, aliases)
+    k = t["k"]
+    if k in ("shared", "permit"):
+        return True
+    if k == "union":
+        return _type_is_linear(t["a"], aliases) \
+            or _type_is_linear(t["b"], aliases)
+    if k == "where":
+        return _type_is_linear(t["base"], aliases)
+    return False
+
+
 def check_type(t, aliases, statics):
     """Valida un tipo. Los nombres sin definir solo valen como atomos en uniones."""
     k = t["k"]
@@ -1510,6 +1577,42 @@ def check_type(t, aliases, statics):
                                   t["pred"].get("col", 1), 1)
         except StaticError as e:
             raise e
+        return
+    if k in ("chan", "shared", "permit"):
+        check_type(t["elem"], aliases, statics)
+        if k != "chan" and _type_is_linear(t["elem"], aliases):
+            _w = "a shared block" if k == "shared" else "a permit"
+            raise StaticError(
+                f"linear value cannot be stored in {_w}",
+                t["elem"].get("line", 1), t["elem"].get("col", 1), 1,
+                help="a block holds plain values, not capabilities")
+        return
+    if k == "list":
+        check_type(t["elem"], aliases, statics)
+        if _type_is_linear(t["elem"], aliases):
+            raise StaticError(
+                "linear value cannot be stored in a list",
+                t["elem"].get("line", 1), t["elem"].get("col", 1), 1,
+                help="move the value instead of storing it in a list")
+        return
+    if k == "map":
+        check_type(t["key"], aliases, statics)
+        check_type(t["val"], aliases, statics)
+        for _sub in (t["key"], t["val"]):
+            if _type_is_linear(_sub, aliases):
+                raise StaticError(
+                    "linear value cannot be stored in a map",
+                    _sub.get("line", 1), _sub.get("col", 1), 1,
+                    help="move the value instead of storing it in a map")
+        return
+    if k == "struct":
+        for _f, _ft in t["fields"]:
+            check_type(_ft, aliases, statics)
+            if _type_is_linear(_ft, aliases):
+                raise StaticError(
+                    "linear value cannot be stored in a struct",
+                    _ft.get("line", 1), _ft.get("col", 1), 1,
+                    help="move the value instead of storing it in a struct")
         return
     for field in ("a", "b", "base", "elem", "key", "val", "ret"):
         if field in t:
@@ -1559,6 +1662,8 @@ def widen(t, aliases):
     r = resolve(t, aliases)
     if r["k"] == "list":
         return {"k": "list", "elem": widen(r["elem"], aliases)}
+    if r["k"] in ("chan", "shared", "permit"):
+        return {"k": r["k"], "elem": widen(r["elem"], aliases)}
     if r["k"] == "map":
         return {"k": "map", "key": widen(r["key"], aliases),
                 "val": widen(r["val"], aliases)}
@@ -1660,6 +1765,9 @@ def pass_signatures(items, aliases, statics):
         funcs[name] = it
     if "print" not in funcs:
         funcs["print"] = {"builtin": "print"}
+    for _bn in CONC_BUILTINS:
+        if _bn not in funcs:
+            funcs[_bn] = {"builtin": _bn}
     if "main" in funcs:
         fd = funcs["main"]
         if fd["params"]:
@@ -1705,6 +1813,7 @@ def check_fundef(fd, funcs, aliases, statics):
                    "ensures": fd.get("ensures", [])}
     try:
         ret_ty = check_block(fd["body"], aliases, statics)
+        _mv_function(fd["params"], fd["body"], {}, funcs, aliases)
         if not returns_always(fd["body"]):
             r = subset3(ret_ty, CHECK["ret"], aliases)
             node = block_value_node(fd["body"])
@@ -1913,6 +2022,36 @@ def check_stmt(st, aliases, statics):
         CHECK["blocks"][-1].add(name)
         CHECK["locals"].add(name)
         cp_set_var(name, st["init"], ti, None, True, aliases)
+        return t_none()
+    if k == "spawn":
+        _sp_fd = CHECK["funcs"].get("spawn")
+        if _sp_fd is not None and _sp_fd.get("builtin") is None:
+            raise StaticError(
+                "'spawn' is a user-defined function and cannot be used "
+                "as a statement", st["line"], st["col"], 5,
+                help="rename the function or remove the spawn statement")
+        e = st["e"]
+        if e["k"] != "call":
+            raise StaticError(
+                "spawn requires a call", st["line"], st["col"], 5,
+                help="spawn a call by name or a function literal: "
+                     "spawn f(args)")
+        for _a in e["args"]:
+            if _a.get("change_arg"):
+                raise StaticError(
+                    "cannot pass 'change' to a spawned task",
+                    _a.get("line", st["line"]), _a.get("col", st["col"]), 1,
+                    help="a task receives copies; send the result back "
+                         "through a channel")
+        _cf = e["f"]
+        if _cf.get("k") == "var" and _cf["name"] not in CHECK["types"]:
+            _cfd = CHECK["funcs"].get(_cf["name"])
+            if _cfd is not None and _cfd.get("builtin") is not None:
+                raise StaticError(
+                    "spawn requires a call", st["line"], st["col"], 5,
+                    help="only user functions and function literals can "
+                         "be spawned")
+        check_call(e, aliases, statics, site_kind="spawn")
         return t_none()
     if k == "exprstmt":
         return check_expr(st["e"], aliases, CHECK["types"], statics)
@@ -2221,8 +2360,8 @@ def check_cases(st, aliases, statics):
 
 
 def func_type_of(fd):
-    if fd.get("builtin") == "print":
-        return {"k": "func", "builtin": "print", "args": [],
+    if fd.get("builtin") is not None:
+        return {"k": "func", "builtin": fd["builtin"], "args": [],
                 "changes": [], "pnames": [], "ret": t_none()}
     return {"k": "func",
             "args": [pr["type"] for pr in fd["params"]],
@@ -2270,7 +2409,112 @@ def check_if_expr(e, aliases, statics):
     return union_node(then_ty, else_ty)
 
 
-def check_call(e, aliases, statics):
+def _conc_arity(name, e, want):
+    if len(e["args"]) != want:
+        raise StaticError(
+            f"wrong number of arguments for '{name}': expected {want}, "
+            f"found {len(e['args'])}", e["line"], e["col"], 1,
+            note="wrong call signature",
+            help="check the number of arguments")
+
+
+def _conc_chan_arg(a, aliases, statics, who):
+    ta = check_expr(a, aliases, CHECK["types"], statics)
+    r = resolve(ta, aliases)
+    if r["k"] != "chan":
+        raise type_mismatch(a, ta, {"k": "chan", "elem": t_any()}, aliases,
+                            f"'{who}' needs a channel")
+    return ta, r
+
+
+def _conc_cap_arg(a, aliases, statics, who):
+    ta = check_expr(a, aliases, CHECK["types"], statics)
+    r = resolve(ta, aliases)
+    if r["k"] not in ("shared", "permit"):
+        raise type_mismatch(a, ta, {"k": "shared", "elem": t_any()}, aliases,
+                            f"'{who}' needs a shared block or a permit")
+    return ta, r
+
+
+def check_conc_call(name, e, aliases, statics):
+    """Palabras de biblioteca de concurrencia (RFC 0007, seccion 6)."""
+    for _a in e["args"]:
+        if _a.get("change_arg"):
+            raise StaticError(
+                f"'{name}' does not accept 'change' arguments",
+                _a.get("line", e["line"]), _a.get("col", e["col"]), 1)
+    args = e["args"]
+    if name == "channel":
+        _conc_arity(name, e, 1)
+        ta = check_expr(args[0], aliases, CHECK["types"], statics)
+        intt = t_base("Int")
+        r = subset3(ta, intt, aliases)
+        if r == "no":
+            raise type_mismatch(args[0], ta, intt, aliases,
+                                "channel capacity must be Int")
+        if r == "unknown":
+            args[0]["guard"] = intt
+        return {"k": "chan", "elem": t_any()}
+    if name == "send":
+        _conc_arity(name, e, 2)
+        _ta, rc = _conc_chan_arg(args[0], aliases, statics, "send")
+        tv = check_expr(args[1], aliases, CHECK["types"], statics)
+        r = subset3(tv, rc["elem"], aliases)
+        if r == "no":
+            raise type_mismatch(args[1], tv, rc["elem"], aliases,
+                                "sent value does not fit the channel type")
+        if r == "unknown":
+            args[1]["guard"] = rc["elem"]
+        return t_none()
+    if name == "recv":
+        _conc_arity(name, e, 1)
+        _ta, rc = _conc_chan_arg(args[0], aliases, statics, "recv")
+        return rc["elem"]
+    if name == "shared":
+        _conc_arity(name, e, 1)
+        tv = check_expr(args[0], aliases, CHECK["types"], statics)
+        if _type_is_linear(tv, aliases):
+            raise StaticError(
+                "linear value cannot be stored in a shared block",
+                args[0].get("line", e["line"]), args[0].get("col", e["col"]),
+                1, help="a block holds plain values, not capabilities")
+        return {"k": "shared", "elem": tv}
+    if name == "permit":
+        _conc_arity(name, e, 1)
+        ta, r = _conc_cap_arg(args[0], aliases, statics, "permit")
+        if r["k"] != "shared":
+            raise type_mismatch(
+                args[0], ta, {"k": "shared", "elem": t_any()}, aliases,
+                "'permit' needs the owner handle (Shared); a Permit is "
+                "already a capability")
+        return {"k": "permit", "elem": r["elem"]}
+    if name == "reclaim":
+        _conc_arity(name, e, 1)
+        ta, r = _conc_cap_arg(args[0], aliases, statics, "reclaim")
+        if r["k"] != "permit":
+            raise type_mismatch(
+                args[0], ta, {"k": "permit", "elem": t_any()}, aliases,
+                "'reclaim' needs a Permit")
+        return {"k": "shared", "elem": r["elem"]}
+    if name == "get":
+        _conc_arity(name, e, 1)
+        _ta, r = _conc_cap_arg(args[0], aliases, statics, "get")
+        return r["elem"]
+    if name == "set":
+        _conc_arity(name, e, 2)
+        _ta, r = _conc_cap_arg(args[0], aliases, statics, "set")
+        tv = check_expr(args[1], aliases, CHECK["types"], statics)
+        rr = subset3(tv, r["elem"], aliases)
+        if rr == "no":
+            raise type_mismatch(args[1], tv, r["elem"], aliases,
+                                "stored value does not fit the block type")
+        if rr == "unknown":
+            args[1]["guard"] = r["elem"]
+        return t_none()
+    raise AssertionError(name)
+
+
+def check_call(e, aliases, statics, site_kind="call"):
     contracted_fd = None
     tf = None
     if e["f"].get("k") == "var":
@@ -2299,6 +2543,10 @@ def check_call(e, aliases, statics):
                     a.get("col", e["col"]), 1,
                     help="call it first or pass a value")
         return t_none()
+    _bf = rf.get("builtin")
+    if _bf is not None and _bf != "print" and _bf in CONC_BUILTINS \
+            and e["f"].get("k") == "var" and e["f"]["name"] == _bf:
+        return check_conc_call(_bf, e, aliases, statics)
     args_t = rf["args"]
     fname = (e["f"]["name"] if e["f"].get("k") == "var" else "function")
     if len(e["args"]) != len(args_t):
@@ -2353,7 +2601,7 @@ def check_call(e, aliases, statics):
         if r == "unknown":
             a["guard"] = want
     if contracted_fd is not None and CHECK.get("cs") is not None:
-        _cert_site_push("call", fname, e["f"]["line"], e["f"]["col"])
+        _cert_site_push(site_kind, fname, e["f"]["line"], e["f"]["col"])
         try:
             _st = cp_prove_call(contracted_fd, e["args"], CHECK["cs"],
                                 aliases)
@@ -2440,6 +2688,353 @@ def check_fnlit(e, aliases, statics):
         CHECK["cs"] = outer_cs
         CHECK["fn"] = outer_fn
     return func_type_of({"params": e["params"], "ret": e["ret"]})
+
+
+def _mv_err(node, name):
+    return StaticError(f"use of moved value '{name}'", node.get("line", 1),
+                       node.get("col", 1), len(name))
+
+
+def _mv_use(node, env, moved):
+    nm = node["name"]
+    if nm in env and nm in moved:
+        raise _mv_err(node, nm)
+
+
+def _mv_function(params, body, cap_env, funcs, aliases):
+    """RFC 0007, seccion 4: analisis movido/vivo de un cuerpo."""
+    env = dict(cap_env)
+    for pr in params:
+        if pr.get("change") and _type_is_linear(pr["type"], aliases):
+            raise StaticError(
+                "change parameter cannot have linear type",
+                pr.get("line", 1), pr.get("col", 1),
+                pr.get("len", len(pr["name"])),
+                help="linear values (Shared/Permit) move; they cannot "
+                     "be written back")
+        env[pr["name"]] = pr["type"]
+    _mv_block(body, env, set(), funcs, aliases)
+
+
+def _mv_block(stmts, env, moved, funcs, aliases):
+    snap_env = dict(env)
+    entry_moved = set(moved)
+    declared = set()
+    for st in stmts or []:
+        _mv_stmt(st, env, moved, funcs, aliases, declared)
+    env.clear()
+    env.update(snap_env)
+    for nm in declared:
+        if nm in entry_moved:
+            moved.add(nm)
+        else:
+            moved.discard(nm)
+
+
+def _mv_maybe_move_src(init, env, moved, aliases):
+    if init.get("k") == "var":
+        nm = init["name"]
+        if nm in env and _type_is_linear(env[nm], aliases):
+            moved.add(nm)
+
+
+def _mv_path_use(tgt, env, moved, funcs, aliases):
+    cur = tgt
+    while cur.get("k") in ("field", "index"):
+        if cur["k"] == "index":
+            _mv_expr(cur["index"], env, moved, funcs, aliases)
+        cur = cur["obj"]
+    if cur.get("k") == "var":
+        _mv_use(cur, env, moved)
+
+
+def _mv_stmt(st, env, moved, funcs, aliases, declared):
+    k = st["k"]
+    if k == "vardecl":
+        _mv_expr(st["init"], env, moved, funcs, aliases)
+        _mv_maybe_move_src(st["init"], env, moved, aliases)
+        env[st["name"]] = widen(st["type"], aliases)
+        declared.add(st["name"])
+        moved.discard(st["name"])
+        return
+    if k == "assign":
+        tgt = st["target"]
+        if tgt["k"] == "var":
+            nm = tgt["name"]
+            is_new = nm not in env
+            _mv_expr(st["init"], env, moved, funcs, aliases)
+            _mv_maybe_move_src(st["init"], env, moved, aliases)
+            if is_new:
+                ti = st["init"].get("ty")
+                env[nm] = widen(ti, aliases) if ti is not None else t_any()
+                declared.add(nm)
+            moved.discard(nm)
+            return
+        _mv_path_use(tgt, env, moved, funcs, aliases)
+        _mv_expr(st["init"], env, moved, funcs, aliases)
+        return
+    if k == "exprstmt":
+        _mv_expr(st["e"], env, moved, funcs, aliases)
+        return
+    if k == "spawn":
+        _mv_expr(st["e"], env, moved, funcs, aliases)
+        return
+    if k == "if":
+        _mv_if_like(st["cond"], st["then"], st["else_"], env, moved,
+                    funcs, aliases)
+        return
+    if k == "while":
+        _mv_loop(st.get("cond"), st["body"], env, moved, funcs, aliases)
+        return
+    if k == "loop":
+        _mv_loop(None, st["body"], env, moved, funcs, aliases)
+        return
+    if k == "each":
+        _mv_each(st, env, moved, funcs, aliases)
+        return
+    if k == "cases":
+        _mv_cases(st, env, moved, funcs, aliases)
+        return
+    if k == "return":
+        _mv_expr(st["e"], env, moved, funcs, aliases)
+        return
+    if k in ("stop", "skip"):
+        return
+    for key, v in st.items():
+        if key in ("ty", "guard", "type"):
+            continue
+        _mv_any(v, env, moved, funcs, aliases)
+
+
+def _mv_if_like(cond, then_stmts, else_stmts, env, moved, funcs, aliases):
+    _mv_expr(cond, env, moved, funcs, aliases)
+    pre = set(moved)
+    moved.clear()
+    moved.update(pre)
+    _mv_block(then_stmts, env, moved, funcs, aliases)
+    then_moved = set(moved)
+    then_ret = returns_always(then_stmts)
+    if else_stmts is None:
+        merged = set(pre) if then_ret else (pre | then_moved)
+    else:
+        moved.clear()
+        moved.update(pre)
+        _mv_block(else_stmts, env, moved, funcs, aliases)
+        else_moved = set(moved)
+        else_ret = returns_always(else_stmts)
+        if then_ret and not else_ret:
+            merged = else_moved
+        elif else_ret and not then_ret:
+            merged = then_moved
+        else:
+            merged = then_moved | else_moved
+    moved.clear()
+    moved.update(merged)
+
+
+def _mv_loop(cond, body, env, moved, funcs, aliases):
+    pre = set(moved)
+
+    def _pass(entry):
+        moved.clear()
+        moved.update(entry)
+        if cond is not None:
+            _mv_expr(cond, env, moved, funcs, aliases)
+        _mv_block(body, env, moved, funcs, aliases)
+        return set(moved)
+
+    end1 = _pass(pre)
+    entry2 = pre | end1
+    if entry2 != pre:
+        result = pre | _pass(entry2)
+    else:
+        result = entry2
+    moved.clear()
+    moved.update(result)
+
+
+def _mv_each(st, env, moved, funcs, aliases):
+    _mv_expr(st["seq"], env, moved, funcs, aliases)
+    sty = resolve(st["seq"].get("ty") or t_any(), aliases)
+    if sty["k"] == "list":
+        elem = sty["elem"]
+    elif sty["k"] == "map":
+        elem = sty["key"]
+    else:
+        elem = t_any()
+    pre = set(moved)
+    var = st["var"]
+
+    def _pass(entry):
+        moved.clear()
+        moved.update(entry)
+        had = var in env
+        old_ty = env.get(var)
+        was_moved = var in moved
+        env[var] = widen(elem, aliases)
+        moved.discard(var)
+        _mv_block(st["body"], env, moved, funcs, aliases)
+        if had:
+            env[var] = old_ty
+        else:
+            env.pop(var, None)
+        if was_moved:
+            moved.add(var)
+        else:
+            moved.discard(var)
+        return set(moved)
+
+    end1 = _pass(pre)
+    entry2 = pre | end1
+    if entry2 != pre:
+        result = pre | _pass(entry2)
+    else:
+        result = entry2
+    moved.clear()
+    moved.update(result)
+
+
+def _mv_cases(st, env, moved, funcs, aliases):
+    _mv_expr(st["scrut"], env, moved, funcs, aliases)
+    pre = set(moved)
+    ends = []
+    for arm in st["arms"]:
+        moved.clear()
+        moved.update(pre)
+        _mv_block(arm["body"], env, moved, funcs, aliases)
+        ends.append((set(moved), returns_always(arm["body"])))
+    if st.get("other") is not None:
+        moved.clear()
+        moved.update(pre)
+        _mv_block(st["other"], env, moved, funcs, aliases)
+        ends.append((set(moved), returns_always(st["other"])))
+    merged = set(pre)
+    for _end, _ret in ends:
+        if not _ret:
+            merged |= _end
+    moved.clear()
+    moved.update(merged)
+
+
+def _mv_find_var(obj, name):
+    if isinstance(obj, dict):
+        if obj.get("k") == "var" and obj.get("name") == name:
+            return obj
+        for v in obj.values():
+            r = _mv_find_var(v, name)
+            if r is not None:
+                return r
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            r = _mv_find_var(v, name)
+            if r is not None:
+                return r
+    return None
+
+
+def _mv_fnlit(e, env, moved, funcs, aliases):
+    caps = {}
+    for nm in e.get("captures", []):
+        if nm not in env:
+            continue
+        node = _mv_find_var(e["body"], nm) or e
+        if nm in moved:
+            raise _mv_err(node, nm)
+        if _type_is_linear(env[nm], aliases):
+            raise StaticError(
+                f"linear value '{nm}' cannot be captured",
+                node.get("line", 1), node.get("col", 1), len(nm),
+                help="pass it as an argument (it moves) instead of "
+                     "capturing it")
+        caps[nm] = env[nm]
+    _mv_function(e["params"], e["body"], caps, funcs, aliases)
+
+
+def _mv_arg(a, env, moved, funcs, aliases, move_pos):
+    if a.get("k") == "var":
+        nm = a["name"]
+        if nm in env:
+            if nm in moved:
+                raise _mv_err(a, nm)
+            if move_pos:
+                moved.add(nm)
+        return
+    _mv_expr(a, env, moved, funcs, aliases)
+
+
+def _mv_call(e, env, moved, funcs, aliases):
+    f = e["f"]
+    args = e["args"]
+    fname = f["name"] if f.get("k") == "var" else None
+    if fname is not None and fname in env:
+        _mv_use(f, env, moved)
+    elif f.get("k") != "var":
+        _mv_expr(f, env, moved, funcs, aliases)
+    bname = None
+    if fname is not None and fname not in env:
+        _fd = funcs.get(fname)
+        if _fd is not None and _fd.get("builtin") in CONC_BUILTINS:
+            bname = _fd["builtin"]
+    sig = None
+    if bname is None:
+        if fname is not None and fname not in env:
+            _fd = funcs.get(fname)
+            if _fd is not None and _fd.get("builtin") is None:
+                sig = func_type_of(_fd)
+        if sig is None and f.get("ty") is not None:
+            _r = resolve(f["ty"], aliases)
+            if _r["k"] == "func":
+                sig = _r
+    for i, a in enumerate(args):
+        mv = False
+        if bname is not None:
+            if bname == "send" and i == 1:
+                mv = True
+            elif bname in ("permit", "reclaim") and i == 0:
+                mv = True
+        elif sig is not None and not a.get("change_arg") \
+                and i < len(sig["args"]):
+            mv = _type_is_linear(sig["args"][i], aliases)
+        _mv_arg(a, env, moved, funcs, aliases, mv)
+
+
+def _mv_expr(e, env, moved, funcs, aliases):
+    if not isinstance(e, dict):
+        return
+    k = e.get("k")
+    if k == "var":
+        _mv_use(e, env, moved)
+        return
+    if k in ("lit", "old"):
+        return
+    if k == "fnlit":
+        _mv_fnlit(e, env, moved, funcs, aliases)
+        return
+    if k == "call":
+        _mv_call(e, env, moved, funcs, aliases)
+        return
+    if k == "if":
+        _mv_if_like(e["cond"], e["then"], e["else_"], env, moved, funcs,
+                    aliases)
+        return
+    for key, v in e.items():
+        if key in ("ty", "guard", "type"):
+            continue
+        _mv_any(v, env, moved, funcs, aliases)
+
+
+def _mv_any(obj, env, moved, funcs, aliases):
+    if isinstance(obj, dict):
+        if "k" in obj:
+            _mv_expr(obj, env, moved, funcs, aliases)
+            return
+        for key, v in obj.items():
+            if key in ("ty", "guard", "type"):
+                continue
+            _mv_any(v, env, moved, funcs, aliases)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _mv_any(v, env, moved, funcs, aliases)
 
 
 def check_expr(e, aliases, env, statics):
@@ -2606,6 +3201,13 @@ def _check_expr(e, aliases, env, statics):
         if not e["elems"]:
             return {"k": "list", "elem": t_never()}
         types = [check_expr(x, aliases, env, statics) for x in e["elems"]]
+        for x, _t in zip(e["elems"], types):
+            if _type_is_linear(_t, aliases):
+                raise StaticError(
+                    "linear value cannot be stored in a list",
+                    x.get("line", e.get("line", 1)),
+                    x.get("col", e.get("col", 1)), 1,
+                    help="move the value instead of storing it in a list")
         u = types[0]
         for t in types[1:]:
             u = union_node(u, t)
@@ -2620,6 +3222,14 @@ def _check_expr(e, aliases, env, statics):
         for kx, vx in e["pairs"]:
             tk = check_expr(kx, aliases, env, statics)
             tv = check_expr(vx, aliases, env, statics)
+            if _type_is_linear(tk, aliases) \
+                    or _type_is_linear(tv, aliases):
+                _bad = kx if _type_is_linear(tk, aliases) else vx
+                raise StaticError(
+                    "linear value cannot be stored in a map",
+                    _bad.get("line", e.get("line", 1)),
+                    _bad.get("col", e.get("col", 1)), 1,
+                    help="move the value instead of storing it in a map")
             kt = tk if kt is None else union_node(kt, tk)
             vt = tv if vt is None else union_node(vt, tv)
         for kx, vx in e["pairs"]:
@@ -5159,7 +5769,211 @@ def call_function(fd, args, caller_env, line, aliases, arg_nodes=None,
     return v
 
 
+class ChanVal:
+    """Handle de canal (RFC 0007, seccion 2): cola acotada FIFO."""
+    __slots__ = ("cap", "queue", "send_waiters", "recv_waiters")
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.queue = deque()
+        self.send_waiters = deque()
+        self.recv_waiters = deque()
+
+
+class BlockVal:
+    """El bloque mutable tras una capacidad Shared/Permit (seccion 3)."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+class CapVal:
+    """Capacidad viva (handle Shared o Permit) sobre un BlockVal."""
+    __slots__ = ("block",)
+
+    def __init__(self, block):
+        self.block = block
+
+
+class _Task:
+    __slots__ = ("tid", "thread", "run_evt", "sched_evt", "state", "exc",
+                 "depth", "block_line", "result", "pending")
+
+    def __init__(self, tid):
+        self.tid = tid
+        self.thread = None
+        self.run_evt = threading.Event()
+        self.sched_evt = threading.Event()
+        self.state = "ready"
+        self.exc = None
+        self.depth = 0
+        self.block_line = 1
+        self.result = None
+        self.pending = None
+
+
+class _Sched:
+    """Scheduler FIFO cooperativo (RFC 0007, seccion 5.1)."""
+
+    def __init__(self):
+        self.ready = deque()
+        self.tasks = []
+        self.next_id = 0
+
+    def new_task(self, fn):
+        t = _Task(self.next_id)
+        self.next_id += 1
+
+        def _run():
+            t.run_evt.wait()
+            t.run_evt.clear()
+            try:
+                fn()
+            except BaseException as ex:
+                t.exc = ex
+            t.state = "done"
+            t.depth = DEPTH
+            t.sched_evt.set()
+
+        th = threading.Thread(target=_run, daemon=True)
+        t.thread = th
+        th.start()
+        self.tasks.append(t)
+        self.ready.append(t)
+        return t
+
+
+_CUR_SCHED = None
+_CUR_TASK = None
+
+
+def _sched_wake(t):
+    if t.state == "blocked":
+        t.state = "ready"
+        _CUR_SCHED.ready.append(t)
+
+
+def _sched_block(line):
+    global DEPTH
+    t = _CUR_TASK
+    t.depth = DEPTH
+    t.state = "blocked"
+    t.block_line = line
+    t.sched_evt.set()
+    t.run_evt.wait()
+    t.run_evt.clear()
+    DEPTH = t.depth
+    t.state = "run"
+
+
+def _chan_send(ch, v, line):
+    t = _CUR_TASK
+    if ch.recv_waiters:
+        rt = ch.recv_waiters.popleft()
+        rt.result = v
+        _sched_wake(rt)
+        return
+    if len(ch.queue) < ch.cap:
+        ch.queue.append(v)
+        return
+    t.pending = (ch, v)
+    ch.send_waiters.append(t)
+    _sched_block(line)
+    t.pending = None
+
+
+def _chan_recv(ch, line):
+    t = _CUR_TASK
+    if ch.queue:
+        v = ch.queue.popleft()
+        if ch.send_waiters:
+            st = ch.send_waiters.popleft()
+            ch.queue.append(st.pending[1])
+            st.pending = None
+            _sched_wake(st)
+        return v
+    if ch.cap == 0 and ch.send_waiters:
+        st = ch.send_waiters.popleft()
+        v = st.pending[1]
+        st.pending = None
+        _sched_wake(st)
+        return v
+    ch.recv_waiters.append(t)
+    _sched_block(line)
+    v = t.result
+    t.result = None
+    return v
+
+
+def _run_scheduler(main_fn):
+    global _CUR_SCHED, _CUR_TASK, DEPTH
+    try:
+        threading.stack_size(64 * 1024 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+    sched = _Sched()
+    _CUR_SCHED = sched
+    sched.new_task(main_fn)
+    try:
+        while True:
+            alive = [t for t in sched.tasks if t.state != "done"]
+            if not alive:
+                break
+            if not sched.ready:
+                first = min(alive, key=lambda t: t.tid)
+                raise RuntimeFail(f"deadlock (line {first.block_line})")
+            t = sched.ready.popleft()
+            if t.state == "done":
+                continue
+            _CUR_TASK = t
+            t.state = "run"
+            DEPTH = t.depth
+            t.run_evt.set()
+            t.sched_evt.wait()
+            t.sched_evt.clear()
+            t.depth = DEPTH
+            if t.state == "done" and t.exc is not None:
+                raise t.exc
+    finally:
+        _CUR_SCHED = None
+        _CUR_TASK = None
+
+
+def _eval_conc_builtin(name, e, env, aliases):
+    line = e.get("line", 1)
+    vals = [eval_node(a, env, aliases)[0] for a in e["args"]]
+    if name == "channel":
+        if vals[0] < 0:
+            raise RuntimeFail(f"channel capacity (line {line})")
+        return ChanVal(vals[0])
+    if name == "send":
+        _chan_send(vals[0], vals[1], line)
+        return NONE_VALUE
+    if name == "recv":
+        return _chan_recv(vals[0], line)
+    if name == "shared":
+        return CapVal(BlockVal(cpy(vals[0])))
+    if name == "permit":
+        return vals[0]
+    if name == "reclaim":
+        return vals[0]
+    if name == "get":
+        return cpy(vals[0].block.value)
+    if name == "set":
+        vals[0].block.value = cpy(vals[1])
+        return NONE_VALUE
+    raise AssertionError(name)
+
+
 def eval_call(e, env, aliases):
+    _f = e["f"]
+    if _f.get("k") == "var":
+        _nm = _f["name"]
+        if _nm in CONC_BUILTINS and _nm not in env:
+            _fd = FUNCS.get(_nm)
+            if isinstance(_fd, dict) and _fd.get("builtin") == _nm:
+                return _eval_conc_builtin(_nm, e, env, aliases)
     callee, _ = eval_node(e["f"], env, aliases)
     line = e.get("line", 1)
     args = [eval_node(a, env, aliases)[0] for a in e["args"]]
@@ -5294,6 +6108,22 @@ def eval_stmt(st, env, aliases):
         # el gancho de capturas corre DESPUES de guardar: permite la
         # autocaptura del literal recursivo (fact se ve a si mismo)
         _fill_caps(v, env)
+        return NONE_VALUE
+    if k == "spawn":
+        e = st["e"]
+        line = e.get("line", st.get("line", 1))
+        callee, _ = eval_node(e["f"], env, aliases)
+        if isinstance(callee, FunctionRef):
+            fd = FUNCS.get(callee.name)
+            if fd is None:
+                raise RuntimeFail(
+                    f"unknown name '{callee.name}' (line {line})")
+        else:
+            fd = callee
+        args = [eval_node(a, env, aliases)[0] for a in e["args"]]
+        def _spawned(_fd=fd, _args=args, _line=line, _env=env):
+            call_function(_fd, _args, _env, _line, aliases)
+        _CUR_SCHED.new_task(_spawned)
         return NONE_VALUE
     if k == "exprstmt":
         v, _ = eval_node(st["e"], env, aliases)
@@ -5633,6 +6463,10 @@ def fmt(v):
     if isinstance(v, StructVal):
         inner = ", ".join(f"{f}: {fmt(val)}" for f, val in v.fields.items())
         return f"{v.typename}({inner})"
+    if isinstance(v, ChanVal):
+        return "<channel>"
+    if isinstance(v, CapVal):
+        return "<shared>"
     return str(v)
 
 
@@ -5806,16 +6640,16 @@ def run_source(src, filename="program.tino"):
     global DEPTH
     DEPTH = 0
     if has_main:
-        try:
+        def _root_fn():
             call_function(FUNCS["main"], [], {}, funcs["main"].get("line", 1),
                           aliases, count=False)
-        except RuntimeFail as ex:
-            return list(OUTPUT), [], [f"error: {ex.body}"], 1
-        return list(OUTPUT), [], [], 0
+    else:
+        def _root_fn():
+            for e in exprs:
+                v, _ = eval_node(e, {}, aliases)
+                OUTPUT.append(fmt(v))
     try:
-        for e in exprs:
-            v, _ = eval_node(e, {}, aliases)
-            OUTPUT.append(fmt(v))
+        _run_scheduler(_root_fn)
     except RuntimeFail as ex:
         return list(OUTPUT), [], [f"error: {ex.body}"], 1
     return list(OUTPUT), [], [], 0
