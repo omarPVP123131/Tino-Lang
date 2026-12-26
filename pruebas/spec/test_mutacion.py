@@ -147,6 +147,40 @@ MUTACIONES = [
         ("cannot prove 'requires' of '{fname}' at this call",
          "cannot prove 'requires' of '{fname}' when calling"),
     ]),
+    # ---- RFC 0007: movimiento, permisos y scheduler ----
+    ("uso_tras_movimiento_permitido", [
+        ("    if nm in env and nm in moved:", "    if False:  # mut"),
+    ]),
+    ("permit_no_mueve_origen", [
+        ('            elif bname in ("permit", "reclaim") and i == 0:',
+         "            elif False:  # mut"),
+    ]),
+    ("send_no_mueve_valor", [
+        ('            if bname == "send" and i == 1:', "            if False:  # mut"),
+    ]),
+    ("lineal_guardado_en_lista", [
+        ('        if _type_is_linear(t["elem"], aliases):\n            raise StaticError(',
+         "        if False:  # mut\n            raise StaticError("),
+    ]),
+    ("captura_lineal_permitida", [
+        ("        if _type_is_linear(env[nm], aliases):",
+         "        if False:  # mut"),
+    ]),
+    ("scheduler_lifo", [
+        ("            t = sched.ready.popleft()",
+         "            t = sched.ready.pop()  # mut"),
+    ]),
+    ("recv_cero_sin_rendezvous", [
+        ("    if ch.cap == 0 and ch.send_waiters:", "    if False:  # mut"),
+    ]),
+    # Sin mutante de la copia de get: es un mutante equivalente. Todo
+    # destino mutable copia al guardar (variable, change, captura) y
+    # todo destino que aliasa (parametro normal) es inmutable, asi que
+    # suprimir el cpy de get no cambia ninguna salida observable.
+    ("mensaje_movido_roto", [
+        ("f\"use of moved value '{name}'\"",
+         "f\"moved value '{name}' was used\""),
+    ]),
 ]
 
 
@@ -155,6 +189,9 @@ def construir(src_text, raiz):
     os.makedirs(os.path.join(raiz, "pruebas", "spec"))
     with open(os.path.join(raiz, "spec", "tino_spec.py"), "w") as fh:
         fh.write(src_text)
+    # test_0007.py importa el verificador del espec (que importa el espec)
+    shutil.copy(os.path.join(REPO, "spec", "tino_verifier.py"),
+                os.path.join(raiz, "spec", "tino_verifier.py"))
     shutil.copy(SUITE, os.path.join(raiz, "pruebas", "spec", "test_spec.py"))
     t3 = os.path.join(HERE, "test_0003.py")
     if os.path.exists(t3):
@@ -165,6 +202,9 @@ def construir(src_text, raiz):
     t5 = os.path.join(HERE, "test_0005.py")
     if os.path.exists(t5):
         shutil.copy(t5, os.path.join(raiz, "pruebas", "spec", "test_0005.py"))
+    t7 = os.path.join(HERE, "test_0007.py")
+    if os.path.exists(t7):
+        shutil.copy(t7, os.path.join(raiz, "pruebas", "spec", "test_0007.py"))
     return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
 
 
@@ -173,7 +213,7 @@ def correr_suite(src_text, raiz):
     spec_dir = os.path.join(raiz, "pruebas", "spec")
     p = subprocess.run(
         [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004",
-         "test_0005"],
+         "test_0005", "test_0007"],
         cwd=spec_dir, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stderr
 

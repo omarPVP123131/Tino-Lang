@@ -260,6 +260,20 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["3"]))
 
+    def test_get_copia_independiente(self):
+        # get devuelve una copia: mutar el resultado no toca el bloque
+        res, _st, _rt, code = run("""
+main(): none
+    s: Shared([Int]) = shared([1, 2])
+    xs: [Int] = get(s)
+    xs[0] = 99
+    ys: [Int] = get(s)
+    print(ys[0])
+    print(ys[1])
+""")
+        self.assertEqual((code, res), (0, ["1", "2"]))
+
+
     def test_handle_tras_permit_es_movido(self):
         _res, st, _rt, code = run("""
 main(): none
@@ -301,6 +315,18 @@ main(): none
     x: Int = 3
     send(c, x)
     print(x)
+""")
+        self.assertEqual(code, 2)
+        self.assertIn("use of moved value 'x'", st[0])
+
+    def test_uso_tras_mover_en_inicializador(self):
+        _res, st, _rt, code = run("""
+main(): none
+    c: Chan(Int) = channel(1)
+    x: Int = 3
+    send(c, x)
+    y: Int = x
+    print(y)
 """)
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
@@ -401,6 +427,18 @@ main(): none
     s: Shared(Int) = shared(1)
     xs: [Shared(Int)] = [s]
     print(1)
+""")
+        self.assertEqual(code, 2)
+        self.assertIn("linear value cannot be stored in a list", st[0])
+
+    def test_lineal_en_tipo_lista_declarado(self):
+        # el rechazo no depende del literal: el tipo en si es invalido
+        _res, st, _rt, code = run("""
+f(xs: [Shared(Int)]): none
+    print(1)
+
+main(): none
+    print(2)
 """)
         self.assertEqual(code, 2)
         self.assertIn("linear value cannot be stored in a list", st[0])
