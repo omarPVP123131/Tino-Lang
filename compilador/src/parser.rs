@@ -1081,10 +1081,10 @@ impl<'a> Parser<'a> {
                     self.next();
                     let val = self.parse_type()?;
                     self.expect_op("]")?;
-                    return Ok(Ty::Map(Box::new(first), Box::new(val)));
+                    return Ok(Ty::Map(Box::new(first), Box::new(val), t.line, t.col));
                 }
                 self.expect_op("]")?;
-                Ok(Ty::List(Box::new(first)))
+                Ok(Ty::List(Box::new(first), t.line, t.col))
             }
             Tok::Int(v) => {
                 if self.peek(0).is_op("..") {
@@ -1138,9 +1138,9 @@ impl<'a> Parser<'a> {
                     let inner = self.parse_type()?;
                     self.expect_op(")")?;
                     return Ok(match name.as_str() {
-                        "Chan" => Ty::Chan(Box::new(inner)),
-                        "Shared" => Ty::Shared(Box::new(inner)),
-                        _ => Ty::Permit(Box::new(inner)),
+                        "Chan" => Ty::Chan(Box::new(inner), t.line, t.col),
+                        "Shared" => Ty::Shared(Box::new(inner), t.line, t.col),
+                        _ => Ty::Permit(Box::new(inner), t.line, t.col),
                     });
                 }
                 if self.peek(0).is_op(":") {

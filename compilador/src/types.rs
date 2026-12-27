@@ -18,13 +18,15 @@ pub enum Ty {
     Union(Box<Ty>, Box<Ty>),
     Inter(Box<Ty>, Box<Ty>),
     Where { var: String, base: Box<Ty>, pred: Rc<Node> },
-    List(Box<Ty>),
-    Map(Box<Ty>, Box<Ty>),
+    // contenedores con span (linea, columna) del token que los abre:
+    // anclas de error en tipos declarados (T-0011); 0,0 en tipos sinteticos
+    List(Box<Ty>, usize, usize),
+    Map(Box<Ty>, Box<Ty>, usize, usize),
     Struct(Vec<(String, Ty)>),
     Func(Vec<Ty>, Box<Ty>),
-    Chan(Box<Ty>),
-    Shared(Box<Ty>),
-    Permit(Box<Ty>),
+    Chan(Box<Ty>, usize, usize),
+    Shared(Box<Ty>, usize, usize),
+    Permit(Box<Ty>, usize, usize),
 }
 
 impl PartialEq for Ty {
@@ -44,12 +46,12 @@ impl PartialEq for Ty {
                 Where { var: va, base: ba, pred: pa },
                 Where { var: vb, base: bb, pred: pb },
             ) => va == vb && ba == bb && std::rc::Rc::ptr_eq(pa, pb),
-            (List(a), List(b)) => a == b,
-            (Map(a1, a2), Map(b1, b2)) => a1 == b1 && a2 == b2,
+            (List(a, ..), List(b, ..)) => a == b,
+            (Map(a1, a2, ..), Map(b1, b2, ..)) => a1 == b1 && a2 == b2,
             (Struct(fa), Struct(fb)) => fa == fb,
             (Func(pa, ra), Func(pb, rb)) => pa == pb && ra == rb,
-            (Chan(x), Chan(y)) | (Shared(x), Shared(y))
-            | (Permit(x), Permit(y)) => x == y,
+            (Chan(x, ..), Chan(y, ..)) | (Shared(x, ..), Shared(y, ..))
+            | (Permit(x, ..), Permit(y, ..)) => x == y,
             _ => false,
         }
     }
@@ -157,8 +159,8 @@ pub fn render(t: &Ty, aliases: &Aliases, expand_alias: bool) -> String {
             format!("{} & {}", render(a, aliases, false), render(b, aliases, false))
         }
         Ty::None_ => "none".to_string(),
-        Ty::List(e) => format!("[{}]", render(e, aliases, false)),
-        Ty::Map(k, v) => {
+        Ty::List(e, ..) => format!("[{}]", render(e, aliases, false)),
+        Ty::Map(k, v, ..) => {
             format!("[{}: {}]", render(k, aliases, false), render(v, aliases, false))
         }
         Ty::Struct(fields) => {
@@ -168,9 +170,9 @@ pub fn render(t: &Ty, aliases: &Aliases, expand_alias: bool) -> String {
                 .collect();
             format!("({})", inner.join(", "))
         }
-        Ty::Chan(e) => format!("Chan({})", render(e, aliases, false)),
-        Ty::Shared(e) => format!("Shared({})", render(e, aliases, false)),
-        Ty::Permit(e) => format!("Permit({})", render(e, aliases, false)),
+        Ty::Chan(e, ..) => format!("Chan({})", render(e, aliases, false)),
+        Ty::Shared(e, ..) => format!("Shared({})", render(e, aliases, false)),
+        Ty::Permit(e, ..) => format!("Permit({})", render(e, aliases, false)),
         Ty::Func(args, ret) => {
             let inner: Vec<String> =
                 args.iter().map(|a| render(a, aliases, false)).collect();
@@ -392,22 +394,22 @@ fn includes(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
         }
         return Trit::Unknown;
     }
-    if let (Ty::Chan(x), Ty::Chan(y)) = (a, b) {
+    if let (Ty::Chan(x, ..), Ty::Chan(y, ..)) = (a, b) {
         if matches!(resolve(x, aliases), Ty::Any) {
             return Trit::Yes;
         }
         return includes(x, y, aliases);
     }
-    if let (Ty::Shared(x), Ty::Shared(y)) = (a, b) {
+    if let (Ty::Shared(x, ..), Ty::Shared(y, ..)) = (a, b) {
         return invariant_includes(x, y, aliases);
     }
-    if let (Ty::Permit(x), Ty::Permit(y)) = (a, b) {
+    if let (Ty::Permit(x, ..), Ty::Permit(y, ..)) = (a, b) {
         return invariant_includes(x, y, aliases);
     }
-    if let (Ty::List(x), Ty::List(y)) = (a, b) {
+    if let (Ty::List(x, ..), Ty::List(y, ..)) = (a, b) {
         return includes(x, y, aliases);
     }
-    if let (Ty::Map(ak, av), Ty::Map(bk, bv)) = (a, b) {
+    if let (Ty::Map(ak, av, ..), Ty::Map(bk, bv, ..)) = (a, b) {
         if includes(bk, ak, aliases) == Trit::Yes
             && includes(av, bv, aliases) == Trit::Yes
         {
@@ -480,17 +482,17 @@ fn tag(t: &Ty) -> &'static str {
         Ty::Name(..) => "atom",
         other => match other {
             Ty::None_ => "none",
-            Ty::List(_) => "list",
-            Ty::Map(_, _) => "map",
+            Ty::List(_, ..) => "list",
+            Ty::Map(_, _, ..) => "map",
             Ty::Struct(_) => "struct",
             Ty::Func(_, _) => "func",
             Ty::Union(_, _) => "union",
             Ty::Inter(_, _) => "inter",
             Ty::Never => "never",
             Ty::Any => "any",
-            Ty::Chan(_) => "chan",
-            Ty::Shared(_) => "shared",
-            Ty::Permit(_) => "permit",
+            Ty::Chan(_, ..) => "chan",
+            Ty::Shared(_, ..) => "shared",
+            Ty::Permit(_, ..) => "permit",
             Ty::Base(_) | Ty::Range { .. } | Ty::Name(..) | Ty::Where { .. } => {
                 unreachable!()
             }

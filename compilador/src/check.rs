@@ -182,14 +182,14 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     }
     let r = resolve(t, aliases);
     match &r {
-        Ty::List(e) => Ty::List(Box::new(widen(e, aliases))),
-        Ty::Chan(e) => Ty::Chan(Box::new(widen(e, aliases))),
-        Ty::Shared(e) => Ty::Shared(Box::new(widen(e, aliases))),
-        Ty::Permit(e) => Ty::Permit(Box::new(widen(e, aliases))),
-        Ty::Map(k, v) => Ty::Map(
+        Ty::List(e, ..) => Ty::List(Box::new(widen(e, aliases)), 0, 0),
+        Ty::Chan(e, ..) => Ty::Chan(Box::new(widen(e, aliases)), 0, 0),
+        Ty::Shared(e, ..) => Ty::Shared(Box::new(widen(e, aliases)), 0, 0),
+        Ty::Permit(e, ..) => Ty::Permit(Box::new(widen(e, aliases)), 0, 0),
+        Ty::Map(k, v, ..) => Ty::Map(
             Box::new(widen(k, aliases)),
             Box::new(widen(v, aliases)),
-        ),
+         0, 0),
         Ty::Struct(fields) => Ty::Struct(
             fields
                 .iter()
@@ -210,13 +210,13 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
         Ty::Range { .. } | Ty::Never => true,
-        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
+        Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::Name(..) => true, // atomo: resolve no lo despliega
         Ty::Struct(fields) => {
             fields.iter().all(|(_, ft)| printable_arg(ft, aliases))
         }
         Ty::None_ => true,
-        Ty::List(e) => printable_arg(&e, aliases),
+        Ty::List(e, ..) => printable_arg(&e, aliases),
         Ty::Where { base, .. } => printable_arg(&base, aliases),
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,
@@ -237,7 +237,7 @@ fn literal_printable(n: &Node, aliases: &Aliases) -> bool {
 /// RFC 0007: Shared/Permit son lineales (tambien en uniones y alias).
 pub(crate) fn is_linear_type(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
-        Ty::Shared(_) | Ty::Permit(_) => true,
+        Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::Union(a, b) => {
             is_linear_type(&a, aliases) || is_linear_type(&b, aliases)
         }
@@ -313,6 +313,15 @@ fn returns_always(stmts: &[Node]) -> bool {
 
 fn block_value_node(stmts: &[Node]) -> Option<&Node> {
     stmts.last()
+}
+
+/// T-0011: ancla canonica del error de valor de bloque = la expresion
+/// culpable (la guarda sigue yendo al nodo de sentencia).
+fn anchor_node(node: &Node) -> &Node {
+    match &node.kind {
+        Kind::ExprStmt { e } => e,
+        _ => node,
+    }
 }
 
 fn kind_name(k: &Kind) -> &'static str {
@@ -429,11 +438,11 @@ impl<'a> Checker<'a> {
                 }
                 Ok(())
             }
-            Ty::Chan(elem) => {
+            Ty::Chan(elem, ..) => {
                 self.check_type_ctx(elem, statics, line, col)?;
                 Ok(())
             }
-            Ty::Shared(elem) => {
+            Ty::Shared(elem, ..) => {
                 self.check_type_ctx(elem, statics, line, col)?;
                 if is_linear_type(elem, self.aliases) {
                     return Err(store_linear_err(
@@ -441,7 +450,7 @@ impl<'a> Checker<'a> {
                 }
                 Ok(())
             }
-            Ty::Permit(elem) => {
+            Ty::Permit(elem, ..) => {
                 self.check_type_ctx(elem, statics, line, col)?;
                 if is_linear_type(elem, self.aliases) {
                     return Err(store_linear_err(
@@ -449,7 +458,7 @@ impl<'a> Checker<'a> {
                 }
                 Ok(())
             }
-            Ty::List(elem) => {
+            Ty::List(elem, ..) => {
                 self.check_type_ctx(elem, statics, line, col)?;
                 if is_linear_type(elem, self.aliases) {
                     return Err(store_linear_err(
@@ -457,7 +466,7 @@ impl<'a> Checker<'a> {
                 }
                 Ok(())
             }
-            Ty::Map(k, v) => {
+            Ty::Map(k, v, ..) => {
                 self.check_type_ctx(k, statics, line, col)?;
                 self.check_type_ctx(v, statics, line, col)?;
                 if is_linear_type(k, self.aliases) {
@@ -688,7 +697,7 @@ impl<'a> Checker<'a> {
                 let tares = resolve(&ta, self.aliases);
                 let intt = Ty::Base("Int".into());
                 match &tares {
-                    Ty::List(elem) => {
+                    Ty::List(elem, ..) => {
                         let tib = bounds_ty(&ti, self.atom_ids, self.aliases);
                         match subset3(&tib, &intt, self.aliases) {
                             Trit::No => {
@@ -712,7 +721,7 @@ impl<'a> Checker<'a> {
                         }
                         Ok((**elem).clone())
                     }
-                    Ty::Map(k, v) => {
+                    Ty::Map(k, v, ..) => {
                         let tib = bounds_ty(&ti, self.atom_ids, self.aliases);
                         match subset3(&tib, k, self.aliases) {
                             Trit::No => {
@@ -738,7 +747,7 @@ impl<'a> Checker<'a> {
                     _ => Err(type_mismatch(
                         a,
                         &ta,
-                        &Ty::List(Box::new(Ty::Any)),
+                        &Ty::List(Box::new(Ty::Any), 0, 0),
                         self.aliases,
                         Some("only lists and maps can be indexed".to_string()),
                     )),
@@ -748,7 +757,7 @@ impl<'a> Checker<'a> {
                 let ta = self.check_expr(a, env, statics)?;
                 let tares = resolve(&ta, self.aliases);
                 if name == "len" {
-                    let ok = matches!(&tares, Ty::List(_) | Ty::Map(_, _))
+                    let ok = matches!(&tares, Ty::List(_, ..) | Ty::Map(_, _, ..))
                         || matches!(&tares, Ty::Base(b) if b == "Text");
                     if ok {
                         return Ok(Ty::Base("Int".into()));
@@ -756,7 +765,7 @@ impl<'a> Checker<'a> {
                     return Err(type_mismatch(
                         a,
                         &ta,
-                        &Ty::List(Box::new(Ty::Any)),
+                        &Ty::List(Box::new(Ty::Any), 0, 0),
                         self.aliases,
                         Some("'len' needs a list, map or Text".to_string()),
                     ));
@@ -878,7 +887,7 @@ impl<'a> Checker<'a> {
             }
             Kind::List { elems } => {
                 if elems.is_empty() {
-                    return Ok(Ty::List(Box::new(Ty::Never)));
+                    return Ok(Ty::List(Box::new(Ty::Never), 0, 0));
                 }
                 let mut types = Vec::new();
                 for x in elems {
@@ -908,11 +917,11 @@ impl<'a> Checker<'a> {
                         x.guard.replace(Some(u.clone()));
                     }
                 }
-                Ok(Ty::List(Box::new(u)))
+                Ok(Ty::List(Box::new(u), 0, 0))
             }
             Kind::Map { pairs } => {
                 if pairs.is_empty() {
-                    return Ok(Ty::Map(Box::new(Ty::Never), Box::new(Ty::Never)));
+                    return Ok(Ty::Map(Box::new(Ty::Never), Box::new(Ty::Never), 0, 0));
                 }
                 let mut kt: Option<Ty> = None;
                 let mut vt: Option<Ty> = None;
@@ -958,7 +967,7 @@ impl<'a> Checker<'a> {
                         vx.guard.replace(Some(vt.clone()));
                     }
                 }
-                Ok(Ty::Map(Box::new(kt), Box::new(vt)))
+                Ok(Ty::Map(Box::new(kt), Box::new(vt), 0, 0))
             }
         }
     }
@@ -1336,9 +1345,9 @@ impl<'a> Checker<'a> {
         let ta = self.check_expr(a, env, statics)?;
         let r = resolve(&ta, self.aliases);
         match &r {
-            Ty::Chan(_) => Ok(r),
+            Ty::Chan(_, ..) => Ok(r),
             _ => Err(type_mismatch(
-                a, &ta, &Ty::Chan(Box::new(Ty::Any)), self.aliases,
+                a, &ta, &Ty::Chan(Box::new(Ty::Any), 0, 0), self.aliases,
                 Some(format!("'{who}' needs a channel")),
             )),
         }
@@ -1354,9 +1363,9 @@ impl<'a> Checker<'a> {
         let ta = self.check_expr(a, env, statics)?;
         let r = resolve(&ta, self.aliases);
         match &r {
-            Ty::Shared(_) | Ty::Permit(_) => Ok(r),
+            Ty::Shared(_, ..) | Ty::Permit(_, ..) => Ok(r),
             _ => Err(type_mismatch(
-                a, &ta, &Ty::Shared(Box::new(Ty::Any)), self.aliases,
+                a, &ta, &Ty::Shared(Box::new(Ty::Any), 0, 0), self.aliases,
                 Some(format!(
                     "'{who}' needs a shared block or a permit")),
             )),
@@ -1396,13 +1405,13 @@ impl<'a> Checker<'a> {
                     }
                     Trit::Yes => {}
                 }
-                Ok(Ty::Chan(Box::new(Ty::Any)))
+                Ok(Ty::Chan(Box::new(Ty::Any), 0, 0))
             }
             "send" => {
                 self.conc_arity(name, e, args.len(), 2)?;
                 let rc = self.conc_chan_arg(&args[0], env, statics, "send")?;
                 let elem = match &rc {
-                    Ty::Chan(el) => (**el).clone(),
+                    Ty::Chan(el, ..) => (**el).clone(),
                     _ => unreachable!(),
                 };
                 let tv = self.check_expr(&args[1], env, statics)?;
@@ -1425,7 +1434,7 @@ impl<'a> Checker<'a> {
                 self.conc_arity(name, e, args.len(), 1)?;
                 let rc = self.conc_chan_arg(&args[0], env, statics, "recv")?;
                 Ok(match rc {
-                    Ty::Chan(el) => *el,
+                    Ty::Chan(el, ..) => *el,
                     _ => unreachable!(),
                 })
             }
@@ -1443,17 +1452,17 @@ impl<'a> Checker<'a> {
                             .to_string());
                     return Err(err);
                 }
-                Ok(Ty::Shared(Box::new(tv)))
+                Ok(Ty::Shared(Box::new(tv), 0, 0))
             }
             "permit" => {
                 self.conc_arity(name, e, args.len(), 1)?;
                 let ta = self.check_expr(&args[0], env, statics)?;
                 let r = resolve(&ta, self.aliases);
                 match &r {
-                    Ty::Shared(el) => Ok(Ty::Permit(el.clone())),
+                    Ty::Shared(el, ..) => Ok(Ty::Permit(el.clone(), 0, 0)),
                     _ => Err(type_mismatch(
                         &args[0], &ta,
-                        &Ty::Shared(Box::new(Ty::Any)), self.aliases,
+                        &Ty::Shared(Box::new(Ty::Any), 0, 0), self.aliases,
                         Some("'permit' needs the owner handle (Shared); a Permit is already a capability"
                             .to_string()),
                     )),
@@ -1464,10 +1473,10 @@ impl<'a> Checker<'a> {
                 let ta = self.check_expr(&args[0], env, statics)?;
                 let r = resolve(&ta, self.aliases);
                 match &r {
-                    Ty::Permit(el) => Ok(Ty::Shared(el.clone())),
+                    Ty::Permit(el, ..) => Ok(Ty::Shared(el.clone(), 0, 0)),
                     _ => Err(type_mismatch(
                         &args[0], &ta,
-                        &Ty::Permit(Box::new(Ty::Any)), self.aliases,
+                        &Ty::Permit(Box::new(Ty::Any), 0, 0), self.aliases,
                         Some("'reclaim' needs a Permit".to_string()),
                     )),
                 }
@@ -1476,7 +1485,7 @@ impl<'a> Checker<'a> {
                 self.conc_arity(name, e, args.len(), 1)?;
                 let r = self.conc_cap_arg(&args[0], env, statics, "get")?;
                 Ok(match r {
-                    Ty::Shared(el) | Ty::Permit(el) => *el,
+                    Ty::Shared(el, ..) | Ty::Permit(el, ..) => *el,
                     _ => unreachable!(),
                 })
             }
@@ -1484,7 +1493,7 @@ impl<'a> Checker<'a> {
                 self.conc_arity(name, e, args.len(), 2)?;
                 let r = self.conc_cap_arg(&args[0], env, statics, "set")?;
                 let elem = match &r {
-                    Ty::Shared(el) | Ty::Permit(el) => (**el).clone(),
+                    Ty::Shared(el, ..) | Ty::Permit(el, ..) => (**el).clone(),
                     _ => unreachable!(),
                 };
                 let tv = self.check_expr(&args[1], env, statics)?;
@@ -1533,16 +1542,16 @@ impl<'a> Checker<'a> {
                 let ta = self.check_expr(&args[0], env, statics)?;
                 let r = resolve(&ta, self.aliases);
                 let elem = match &r {
-                    Ty::List(el) => (**el).clone(),
+                    Ty::List(el, ..) => (**el).clone(),
                     Ty::Any => {
                         args[0].guard.replace(Some(
-                            Ty::List(Box::new(Ty::Any))));
+                            Ty::List(Box::new(Ty::Any), 0, 0)));
                         Ty::Any
                     }
                     _ => {
                         return Err(type_mismatch(
                             &args[0], &ta,
-                            &Ty::List(Box::new(Ty::Any)),
+                            &Ty::List(Box::new(Ty::Any), 0, 0),
                             self.aliases,
                             Some("'push' needs a list".to_string()),
                         ));
@@ -1567,7 +1576,7 @@ impl<'a> Checker<'a> {
                 } else {
                     Ty::union(elem, tv)
                 };
-                Ok(Ty::List(Box::new(out_elem)))
+                Ok(Ty::List(Box::new(out_elem), 0, 0))
             }
             "read" => {
                 self.conc_arity(name, e, args.len(), 1)?;
@@ -1705,7 +1714,7 @@ impl<'a> Checker<'a> {
                             let node = block_value_node(body)
                                 .unwrap_or(e);
                             return Err(type_mismatch(
-                                node, &ret_ty, &want, self.aliases,
+                                anchor_node(node), &ret_ty, &want, self.aliases,
                                 Some("the function must end with a value of its return type".to_string()),
                             ));
                         }
@@ -2042,7 +2051,7 @@ impl<'a> Checker<'a> {
                         }
                     };
                     return Err(type_mismatch(
-                        node, &ret_ty, &want, self.aliases,
+                        anchor_node(node), &ret_ty, &want, self.aliases,
                         Some("the function must end with a value of its return type".to_string()),
                     ));
                 }
@@ -2334,8 +2343,8 @@ impl<'a> Checker<'a> {
                 let ts = self.check_expr(seq, env, statics)?;
                 let rs = resolve(&ts, self.aliases);
                 let elem = match &rs {
-                    Ty::List(e) => (**e).clone(),
-                    Ty::Map(k, _) => (**k).clone(),
+                    Ty::List(e, ..) => (**e).clone(),
+                    Ty::Map(k, _, ..) => (**k).clone(),
                     _ => {
                         let mut err = StaticError::new(
                             format!("'each' needs a list or a map, found {}",
@@ -2877,20 +2886,31 @@ fn child_of<'t>(t: &'t Ty, field: &str) -> Option<&'t Ty> {
         ("a", Ty::Union(x, _)) | ("a", Ty::Inter(x, _)) => Some(x),
         ("b", Ty::Union(_, y)) | ("b", Ty::Inter(_, y)) => Some(y),
         ("base", Ty::Where { base, .. }) => Some(base),
-        ("elem", Ty::List(x)) => Some(x),
-        ("elem", Ty::Chan(x)) | ("elem", Ty::Shared(x))
-        | ("elem", Ty::Permit(x)) => Some(x),
-        ("key", Ty::Map(k, _)) => Some(k),
-        ("val", Ty::Map(_, v)) => Some(v),
+        ("elem", Ty::List(x, ..)) => Some(x),
+        ("elem", Ty::Chan(x, ..)) | ("elem", Ty::Shared(x, ..))
+        | ("elem", Ty::Permit(x, ..)) => Some(x),
+        ("key", Ty::Map(k, _, ..)) => Some(k),
+        ("val", Ty::Map(_, v, ..)) => Some(v),
         ("ret", Ty::Func(_, r)) => Some(r),
         _ => None,
     }
 }
 
 fn ty_pos(t: &Ty, line: usize, col: usize) -> (usize, usize) {
-    match t {
+    // T-0011: el ancla canonica es el nodo culpable; los contenedores
+    // guardan su span desde el parser (0,0 en tipos sinteticos: ahi
+    // manda el contexto que pasa el llamador).
+    let (l, c) = match t {
         Ty::Name(_, l, c) => (*l, *c),
-        _ => (line, col),
+        Ty::List(_, l, c) | Ty::Chan(_, l, c) | Ty::Shared(_, l, c)
+        | Ty::Permit(_, l, c) => (*l, *c),
+        Ty::Map(_, _, l, c) => (*l, *c),
+        _ => (0, 0),
+    };
+    if l == 0 {
+        (line, col)
+    } else {
+        (l, c)
     }
 }
 
@@ -3129,8 +3149,8 @@ fn mv_each(
     mv_expr(seq, env, moved, funcs, aliases)?;
     let sty = resolve(&seq.ty(), aliases);
     let elem = match &sty {
-        Ty::List(e) => (**e).clone(),
-        Ty::Map(k, _) => (**k).clone(),
+        Ty::List(e, ..) => (**e).clone(),
+        Ty::Map(k, _, ..) => (**k).clone(),
         _ => Ty::Any,
     };
     let pre = moved.clone();
@@ -3573,8 +3593,8 @@ fn collect_atom_ids(items: &[Item], aliases: &Aliases) -> HashMap<String, i64> {
                 walk(b, aliases, ids, next, seen);
             }
             Ty::Where { base, .. } => walk(base, aliases, ids, next, seen),
-            Ty::List(e) => walk(e, aliases, ids, next, seen),
-            Ty::Map(k, v) => {
+            Ty::List(e, ..) => walk(e, aliases, ids, next, seen),
+            Ty::Map(k, v, ..) => {
                 walk(k, aliases, ids, next, seen);
                 walk(v, aliases, ids, next, seen);
             }
@@ -3628,11 +3648,11 @@ fn expand_atom_arms(t: &Ty, atom_ids: &HashMap<String, i64>) -> Ty {
             pred: pred.clone(),
             var: var.clone(),
         },
-        Ty::List(e) => Ty::List(Box::new(expand_atom_arms(e, atom_ids))),
-        Ty::Map(k, v) => Ty::Map(
+        Ty::List(e, ..) => Ty::List(Box::new(expand_atom_arms(e, atom_ids)), 0, 0),
+        Ty::Map(k, v, ..) => Ty::Map(
             Box::new(expand_atom_arms(k, atom_ids)),
             Box::new(expand_atom_arms(v, atom_ids)),
-        ),
+         0, 0),
         Ty::Struct(fields) => Ty::Struct(
             fields
                 .iter()
@@ -3667,8 +3687,8 @@ fn collect_atoms(aliases: &Aliases) -> HashSet<String> {
                 walk(b, aliases, found, seen);
             }
             Ty::Where { base, .. } => walk(base, aliases, found, seen),
-            Ty::List(e) => walk(e, aliases, found, seen),
-            Ty::Map(k, v) => {
+            Ty::List(e, ..) => walk(e, aliases, found, seen),
+            Ty::Map(k, v, ..) => {
                 walk(k, aliases, found, seen);
                 walk(v, aliases, found, seen);
             }
@@ -3951,7 +3971,7 @@ impl<'a> Checker<'a> {
                 TargetStep::Index { idx: node, line: il, col: ic } => {
                     let ti = self.check_expr(node, env, statics)?;
                     match &tares {
-                        Ty::List(elem) => {
+                        Ty::List(elem, ..) => {
                             let intt = Ty::Base("Int".into());
                             match subset3(&ti, &intt, self.aliases) {
                                 Trit::No => {
@@ -3969,7 +3989,7 @@ impl<'a> Checker<'a> {
                             }
                             ty = (**elem).clone();
                         }
-                        Ty::Map(k, v) => {
+                        Ty::Map(k, v, ..) => {
                             match subset3(&ti, k, self.aliases) {
                                 Trit::No => {
                                     return Err(type_mismatch(
@@ -3993,7 +4013,7 @@ impl<'a> Checker<'a> {
                             let _ = (il, ic);
                             return Err(Self::path_dummy_mismatch(
                                 line, prev_col, &base,
-                                &Ty::List(Box::new(Ty::Any)), self.aliases,
+                                &Ty::List(Box::new(Ty::Any), 0, 0), self.aliases,
                                 "only lists and maps can be indexed",
                             ));
                         }

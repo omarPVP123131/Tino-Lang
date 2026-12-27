@@ -499,8 +499,8 @@ fn ty_key(
         Ty::Where { base, .. } => {
             format!("where({})", ty_key(base, aliases, seen))
         }
-        Ty::List(e) => format!("list({})", ty_key(e, aliases, seen)),
-        Ty::Map(k, v) => format!(
+        Ty::List(e, ..) => format!("list({})", ty_key(e, aliases, seen)),
+        Ty::Map(k, v, ..) => format!(
             "map({},{})",
             ty_key(k, aliases, seen),
             ty_key(v, aliases, seen)
@@ -519,9 +519,9 @@ fn ty_key(
                 .collect();
             format!("func({})->{}", inner.join(","), ty_key(ret, aliases, seen))
         }
-        Ty::Chan(e) => format!("chan({})", ty_key(e, aliases, seen)),
-        Ty::Shared(e) => format!("shared({})", ty_key(e, aliases, seen)),
-        Ty::Permit(e) => format!("permit({})", ty_key(e, aliases, seen)),
+        Ty::Chan(e, ..) => format!("chan({})", ty_key(e, aliases, seen)),
+        Ty::Shared(e, ..) => format!("shared({})", ty_key(e, aliases, seen)),
+        Ty::Permit(e, ..) => format!("permit({})", ty_key(e, aliases, seen)),
     }
 }
 
@@ -592,9 +592,9 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Base(b) if b == "Bool" => "p_bool".into(),
         Ty::Base(b) if b == "Text" => "p_text".into(),
         Ty::Base(b) if b == "Bytes" => "p_bytes".into(),
-        Ty::Chan(_) => "p_chan".into(),
-        Ty::Shared(_) | Ty::Permit(_) => "p_cap".into(),
-        Ty::List(e) => format!("p_list_{}", list_tag(&e, aliases)),
+        Ty::Chan(_, ..) => "p_chan".into(),
+        Ty::Shared(_, ..) | Ty::Permit(_, ..) => "p_cap".into(),
+        Ty::List(e, ..) => format!("p_list_{}", list_tag(&e, aliases)),
         Ty::None_ => "p_none".into(),
         _ => "p_int".into(),
     }
@@ -612,8 +612,8 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
         Ty::Where { base, .. } => printable(base, aliases),
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
-        Ty::List(e) => printable(e, aliases),
-        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
+        Ty::List(e, ..) => printable(e, aliases),
+        Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::None_ => true,
         // Union/Any/Mapa/Func/Real: error estatico honesto
         // (espejo de printable_arg en check.rs).
@@ -682,11 +682,11 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
         Ty::Never => "n".into(),
         Ty::Any => "a".into(),
         Ty::None_ => "o".into(),
-        Ty::List(e) => format!("l{}", list_tag(&e, aliases)),
+        Ty::List(e, ..) => format!("l{}", list_tag(&e, aliases)),
         Ty::Struct(_) => "i".into(),
         Ty::Name(..) => "a".into(), // atomo
-        Ty::Chan(_) => "c".into(),
-        Ty::Shared(_) | Ty::Permit(_) => "k".into(),
+        Ty::Chan(_, ..) => "c".into(),
+        Ty::Shared(_, ..) | Ty::Permit(_, ..) => "k".into(),
         Ty::Map(..) => "m".into(),
         Ty::Func(..) => "f".into(),
         Ty::Where { base, .. } => list_tag(&base, aliases),
@@ -697,7 +697,7 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
 /// Registra las impresoras de lista que el tipo necesita (recursivo).
 fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
-        Ty::List(e) => {
+        Ty::List(e, ..) => {
             let name = format!("p_list_{}", list_tag(&e, aliases));
             if a.list_seen.insert(name.clone()) {
                 a.list_printers.push((name, (*e).clone()));
@@ -1398,7 +1398,7 @@ fn emit_write_byte(a: &mut Asm) {
 
 /// ¿El tipo es un agregado que se copia al asignar? (RFC 0004, 3)
 fn is_aggregate(ty: &Ty, aliases: &Aliases) -> bool {
-    matches!(resolve(ty, aliases), Ty::List(_) | Ty::Struct(_))
+    matches!(resolve(ty, aliases), Ty::List(_, ..) | Ty::Struct(_))
 }
 
 /// ¿El valor nace fresco en el sitio (literal/ctor)? Entonces no se copia.
@@ -2203,7 +2203,7 @@ impl Asm {
     ) -> Result<(), StaticError> {
         let rt = resolve(ty, aliases);
         match rt {
-            Ty::List(elem) => {
+            Ty::List(elem, ..) => {
                 // ---- salvar r12-r15 (los usa el bucle) ----
                 self.b.push(0x41); self.b.push(0x54); // push r12
                 self.b.push(0x41); self.b.push(0x55); // push r13
@@ -2738,7 +2738,7 @@ impl Asm {
                 let tb = resolve(&b.ty(), aliases);
                 let especial = |t: &Ty| {
                     matches!(t, Ty::Base(b) if b == "Text" || b == "Bytes")
-                        || matches!(t, Ty::Struct(_) | Ty::List(_))
+                        || matches!(t, Ty::Struct(_) | Ty::List(_, ..))
                 };
                 if especial(&ta) || especial(&tb) {
                     self.emit_eq_values(e, &ta, &tb, aliases)?;
@@ -2941,13 +2941,13 @@ impl Asm {
     ) -> Result<(), StaticError> {
         fn cap_elem(t: &Ty) -> Option<Ty> {
             match t {
-                Ty::Shared(el) | Ty::Permit(el) => Some((**el).clone()),
+                Ty::Shared(el, ..) | Ty::Permit(el, ..) => Some((**el).clone()),
                 _ => None,
             }
         }
         fn chan_elem(t: &Ty) -> Option<Ty> {
             match t {
-                Ty::Chan(el) => Some((**el).clone()),
+                Ty::Chan(el, ..) => Some((**el).clone()),
                 _ => None,
             }
         }
@@ -3101,7 +3101,7 @@ impl Asm {
             // Chan/Shared/Permit (RFC 0007): el valor nace de su unico
             // constructor (channel/shared/permit) ya chequeado; como en
             // Base, la pertenencia se da por construccion
-            Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) | Ty::Func(..) => {
+            Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) | Ty::Func(..) => {
                 self.mov_rax_imm32(1)
             }
             Ty::Union(x, y) => {
@@ -3197,7 +3197,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
         Ty::Name(..) => EqShape::Atom, // resolve no despliega atomos
         Ty::None_ => EqShape::None,
         Ty::Never => EqShape::Never,
-        Ty::List(e) => {
+        Ty::List(e, ..) => {
             EqShape::List(Box::new(eq_shape(&e, aliases, depth + 1)))
         }
         Ty::Struct(fields) => EqShape::Struct(
@@ -3246,8 +3246,8 @@ fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError>
         None => {
             // El fmt del espec para estos handles es fijo.
             match resolve(g, aliases) {
-                Ty::Chan(_) => "<channel>".to_string(),
-                Ty::Shared(_) | Ty::Permit(_) => "<shared>".to_string(),
+                Ty::Chan(_, ..) => "<channel>".to_string(),
+                Ty::Shared(_, ..) | Ty::Permit(_, ..) => "<shared>".to_string(),
                 Ty::Func(..) => "?".to_string(),
                 _ => {
                     return Err(unsupported(

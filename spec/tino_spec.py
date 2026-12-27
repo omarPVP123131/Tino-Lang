@@ -1817,6 +1817,16 @@ def block_value_node(stmts):
     return stmts[-1]
 
 
+def anchor_node(node):
+    """T-0011: ancla canonica del error = la expresion culpable. El nodo
+    de sentencia exprstmt no lleva columna en el espec (vale 1); su
+    expresion interna si. La guarda sigue yendo al nodo de sentencia
+    (eval_block la aplica ahi)."""
+    if node is not None and node.get("k") == "exprstmt":
+        return node["e"]
+    return node
+
+
 def check_cond(node, aliases, statics, note):
     tc = check_expr(node, aliases, CHECK["types"], statics)
     boolt = t_base("Bool")
@@ -1909,7 +1919,7 @@ def check_fundef(fd, funcs, aliases, statics):
             r = subset3(ret_ty, CHECK["ret"], aliases)
             node = block_value_node(fd["body"])
             if r == "no":
-                raise type_mismatch(node, ret_ty, CHECK["ret"], aliases,
+                raise type_mismatch(anchor_node(node), ret_ty, CHECK["ret"], aliases,
                                     "the function must end with a value "
                                     "of its return type")
             if r == "unknown" and node is not None:
@@ -2832,7 +2842,7 @@ def check_fnlit(e, aliases, statics):
             r = subset3(ret_ty, CHECK["ret"], aliases)
             node = block_value_node(e["body"])
             if r == "no":
-                raise type_mismatch(node, ret_ty, CHECK["ret"], aliases,
+                raise type_mismatch(anchor_node(node), ret_ty, CHECK["ret"], aliases,
                                     "the function must end with a value "
                                     "of its return type")
             if r == "unknown" and node is not None:

@@ -496,5 +496,37 @@ class TestPrintTextoTopLevel(RustBase):
         self.assertEqual(tupla_c[1], '"a\\"b"\n')
 
 
+class TestAnclasPosicion(RustBase):
+    """T-0011: el ancla canonica es el nodo culpable (stderr completo)."""
+
+    def _ambos_err(self, archivos):
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    CASOS = {
+        "sentencia_expresion": "main(): none\n    1 + 2\n",
+        "fin_fn_lit": "main(): none\n    f = (): Text\n        1\n"
+        "    print(f())\n",
+        "lineal_en_lista": "main(): none\n"
+        "    xs: [Shared(Int)] = [shared(1)]\n",
+        "lineal_en_shared": "main(): none\n"
+        "    s: Shared(Shared(Int)) = shared(1)\n",
+        "lineal_en_mapa": "main(): none\n"
+        "    m: [Text: Permit(Int)] = [\"a\": permit(shared(1))]\n",
+        "lineal_en_campo": "P = (s: Shared(Int))\nmain(): none\n"
+        "    print(1)\n",
+        "lineal_en_parametro": "f(x: [Shared(Int)]): none\n"
+        "    print(1)\nmain(): none\n    f([shared(1)])\n",
+    }
+
+    def test_anclas_iguales(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                rc_c, err_c, rc_s, err_s = \
+                    self._ambos_err({"main.tino": texto})
+                self.assertEqual((rc_c, err_c), (rc_s, err_s))
+
+
 if __name__ == "__main__":
     unittest.main()

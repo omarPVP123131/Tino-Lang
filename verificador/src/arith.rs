@@ -393,11 +393,11 @@ fn ty_key(t: &Ty) -> String {
         Ty::Union(a, b) => format!("U({},{})", ty_key(a), ty_key(b)),
         Ty::Inter(a, b) => format!("I({},{})", ty_key(a), ty_key(b)),
         Ty::Where { var, base, .. } => format!("W{var}({})", ty_key(base)),
-        Ty::List(e) => format!("L({})", ty_key(e)),
-        Ty::Chan(e) => format!("C({})", ty_key(e)),
-        Ty::Shared(e) => format!("H({})", ty_key(e)),
-        Ty::Permit(e) => format!("P({})", ty_key(e)),
-        Ty::Map(k, v) => format!("M({},{})", ty_key(k), ty_key(v)),
+        Ty::List(e, ..) => format!("L({})", ty_key(e)),
+        Ty::Chan(e, ..) => format!("C({})", ty_key(e)),
+        Ty::Shared(e, ..) => format!("H({})", ty_key(e)),
+        Ty::Permit(e, ..) => format!("P({})", ty_key(e)),
+        Ty::Map(k, v, ..) => format!("M({},{})", ty_key(k), ty_key(v)),
         Ty::Struct(fs) => format!(
             "S({})",
             fs.iter()
@@ -485,8 +485,8 @@ fn leaf_cats_rec(
                 inter
             }
         }
-        Ty::List(_) => ["list".to_string()].into_iter().collect(),
-        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => {
+        Ty::List(_, ..) => ["list".to_string()].into_iter().collect(),
+        Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => {
             ["other".to_string()].into_iter().collect()
         }
         Ty::Map(..) => ["map".to_string()].into_iter().collect(),
@@ -969,11 +969,11 @@ pub fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     }
     let r = resolve(t, aliases);
     match &r {
-        Ty::List(e) => Ty::List(Box::new(widen(e, aliases))),
-        Ty::Map(k, v) => Ty::Map(
+        Ty::List(e, ..) => Ty::List(Box::new(widen(e, aliases)), 0, 0),
+        Ty::Map(k, v, ..) => Ty::Map(
             Box::new(widen(k, aliases)),
             Box::new(widen(v, aliases)),
-        ),
+         0, 0),
         Ty::Struct(fields) => Ty::Struct(
             fields
                 .iter()
@@ -1013,8 +1013,8 @@ pub fn collect_atom_ids(items: &[Item], aliases: &Aliases) -> HashMap<String, i6
                 walk(b, aliases, ids, next, seen);
             }
             Ty::Where { base, .. } => walk(base, aliases, ids, next, seen),
-            Ty::List(e) => walk(e, aliases, ids, next, seen),
-            Ty::Map(k, v) => {
+            Ty::List(e, ..) => walk(e, aliases, ids, next, seen),
+            Ty::Map(k, v, ..) => {
                 walk(k, aliases, ids, next, seen);
                 walk(v, aliases, ids, next, seen);
             }

@@ -432,8 +432,8 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
         Kind::Index { a, .. } => {
             let to = resolve(&typeof_(a, env, v), aliases);
             match &to {
-                Ty::List(e) => (**e).clone(),
-                Ty::Map(_, val) => (**val).clone(),
+                Ty::List(e, ..) => (**e).clone(),
+                Ty::Map(_, val, ..) => (**val).clone(),
                 _ => Ty::Any,
             }
         }
@@ -464,12 +464,12 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                     };
                     return match nm.as_str() {
                         "channel" => {
-                            Ty::Chan(Box::new(Ty::Any))
+                            Ty::Chan(Box::new(Ty::Any), 0, 0)
                         }
                         "send" | "set" => Ty::None_,
                         "recv" if !cargs.is_empty() => {
                             let r = terr(env, cargs[0]);
-                            if let Ty::Chan(e) = r {
+                            if let Ty::Chan(e, ..) = r {
                                 *e
                             } else {
                                 Ty::Any
@@ -477,26 +477,26 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                         }
                         "shared" if !cargs.is_empty() => Ty::Shared(
                             Box::new(typeof_(cargs[0], env, v)),
-                        ),
+                         0, 0),
                         "permit" if !cargs.is_empty() => {
                             let r = terr(env, cargs[0]);
-                            if let Ty::Shared(e) = r {
-                                Ty::Permit(e)
+                            if let Ty::Shared(e, ..) = r {
+                                Ty::Permit(e, 0, 0)
                             } else {
                                 Ty::Any
                             }
                         }
                         "reclaim" if !cargs.is_empty() => {
                             let r = terr(env, cargs[0]);
-                            if let Ty::Permit(e) = r {
-                                Ty::Shared(e)
+                            if let Ty::Permit(e, ..) = r {
+                                Ty::Shared(e, 0, 0)
                             } else {
                                 Ty::Any
                             }
                         }
                         "get" if !cargs.is_empty() => {
                             let r = terr(env, cargs[0]);
-                            if let Ty::Shared(e) | Ty::Permit(e) = r {
+                            if let Ty::Shared(e, ..) | Ty::Permit(e, ..) = r {
                                 *e
                             } else {
                                 Ty::Any
@@ -505,7 +505,7 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                         "push" if !cargs.is_empty() => {
                             let r = terr(env, cargs[0]);
                             let mut elem = match r {
-                                Ty::List(e) => *e,
+                                Ty::List(e, ..) => *e,
                                 _ => Ty::Any,
                             };
                             if cargs.len() > 1 {
@@ -517,7 +517,7 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                                     elem = Ty::union(elem, t1);
                                 }
                             }
-                            Ty::List(Box::new(elem))
+                            Ty::List(Box::new(elem), 0, 0)
                         }
                         "read" => Ty::Base("Bytes".into()),
                         "save" => Ty::None_,
@@ -542,7 +542,7 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
         }
         Kind::List { elems } => {
             if elems.is_empty() {
-                return Ty::List(Box::new(Ty::Any));
+                return Ty::List(Box::new(Ty::Any), 0, 0);
             }
             let mut u: Option<Ty> = None;
             for e in elems {
@@ -552,7 +552,7 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                     Some(prev) => Ty::union(prev, t),
                 });
             }
-            Ty::List(Box::new(u.unwrap()))
+            Ty::List(Box::new(u.unwrap()), 0, 0)
         }
         Kind::Bin { op, a, b } => {
             if matches!(op.as_str(), "and" | "or" | "==" | "<>" | "<" | "<=" | ">" | ">=") {
@@ -2828,8 +2828,8 @@ fn loop_stmt(
             walk_expr(seq, cs, env, v, target, dq)?;
             let rs = resolve(&typeof_(seq, env, v), &v.ctx.aliases);
             elem_ty = Some(match &rs {
-                Ty::List(e) => (**e).clone(),
-                Ty::Map(k2, _) => (**k2).clone(),
+                Ty::List(e, ..) => (**e).clone(),
+                Ty::Map(k2, _, ..) => (**k2).clone(),
                 _ => Ty::Any,
             });
             let _ = var;
