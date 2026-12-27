@@ -23,6 +23,10 @@ fn main() {
         println!("{USAGE}");
         return;
     }
+    if args.len() >= 2 && args[1].starts_with('-') {
+        eprintln!("{USAGE}");
+        exit(2);
+    }
     if args.len() >= 2 {
         match args[1].as_str() {
             "run" => cmd_run(&args[2..]),
@@ -59,12 +63,15 @@ fn cmd_compile(args: &[String]) {
     let (_bytes, _section, image, cert_text) =
         compile_source(&src_path);
     let cert_path = format!("{out_path}.tinocert");
-    if let Err(e) = std::fs::write(&cert_path, &cert_text) {
-        eprintln!("error: cannot write {cert_path}: {e}");
-        exit(2);
-    }
+    // Primero el ejecutable que el usuario nombro; si el certificado
+    // no puede escribirse, no se deja un ejecutable huerfano.
     if let Err(e) = std::fs::write(&out_path, &image) {
         eprintln!("error: cannot write {out_path}: {e}");
+        exit(2);
+    }
+    if let Err(e) = std::fs::write(&cert_path, &cert_text) {
+        eprintln!("error: cannot write {cert_path}: {e}");
+        let _ = std::fs::remove_file(&out_path);
         exit(2);
     }
     #[cfg(unix)]
@@ -212,7 +219,7 @@ fn only_decl_error(line: usize, col: usize) -> check::StaticError {
         length: 1,
         note: None,
         help: Some(
-            "a module file holds only declarations; move the statements              into a function"
+            "a module file holds only declarations; move the statements into a function"
                 .to_string(),
         ),
         file: None,
@@ -336,7 +343,7 @@ impl Loader {
                                 all[valid]
                             )),
                             help: Some(
-                                "Tino source must be UTF-8 encoded                                  (RFC 0002, section 2)"
+                                "Tino source must be UTF-8 encoded (RFC 0002, section 2)"
                                     .to_string(),
                             ),
                             file: Some(idx),
@@ -481,6 +488,10 @@ fn cleanup(pair: &(PathBuf, PathBuf)) {
 /// Compila, verifica y, solo entonces, ejecuta el payload con exec
 /// (RFC 0006 §4): el codigo de salida y las senales son los del payload.
 fn cmd_run(rest: &[String]) -> ! {
+    if matches!(rest.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+        println!("{USAGE}");
+        exit(0);
+    }
     if rest.is_empty() {
         eprintln!("usage: tino run <file.tino> [args...]");
         exit(2);
@@ -537,6 +548,10 @@ fn cmd_run(rest: &[String]) -> ! {
 
 /// Delega en `tino-verify verify ...` y sale con su codigo (0/1).
 fn cmd_verify(rest: &[String]) -> ! {
+    if matches!(rest.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+        println!("{USAGE}");
+        exit(0);
+    }
     if rest.len() != 2 && rest.len() != 3 {
         eprintln!("usage: tino verify <certificate> <source> [target]");
         exit(2);
@@ -569,6 +584,10 @@ fn app_footer(magic: &[u8; 8], payload_off: u64, payload_len: u64,
 /// Compila, verifica y escribe un solo archivo autocontenido:
 /// plantilla `tino-verify` + payload + certificado + fuente + pie.
 fn cmd_install(rest: &[String]) -> ! {
+    if matches!(rest.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+        println!("{USAGE}");
+        exit(0);
+    }
     let mut src_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut i = 0;

@@ -65,6 +65,14 @@ fn main() {
     if !rest.is_empty() && rest[0] == "verify" {
         rest.remove(0);
     }
+    if matches!(rest.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+        println!("usage: tino-verify <cert> <source> [target]");
+        exit(0);
+    }
+    if rest.first().map(|s| s.starts_with('-')).unwrap_or(false) {
+        eprintln!("usage: tino-verify <cert> <source> [target]");
+        exit(2);
+    }
     if rest.len() != 2 && rest.len() != 3 {
         eprintln!("usage: tino-verify <cert> <source> [target]");
         exit(2);

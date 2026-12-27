@@ -543,16 +543,18 @@ pub fn verify(
         // comprueba cada hash; no cree en la lista del certificado.
         let (expanded, modules) = expand_items(source_name, text, embedded)
             .map_err(|_| "malformed certificate".to_string())?;
-        let hashes = match &module_hashes {
-            Some(h) => h,
+        match &module_hashes {
+            None if modules.is_empty() => {}
             None => return Err("malformed certificate".to_string()),
-        };
-        if modules.len() != hashes.len() {
-            return Err("malformed certificate".to_string());
-        }
-        for (mtext, h) in modules.iter().zip(hashes.iter()) {
-            if &tino::sha256::sha256_hex(mtext.as_bytes()) != h {
-                return Err("module hash mismatch".to_string());
+            Some(hashes) => {
+                if modules.len() != hashes.len() {
+                    return Err("malformed certificate".to_string());
+                }
+                for (mtext, h) in modules.iter().zip(hashes.iter()) {
+                    if &tino::sha256::sha256_hex(mtext.as_bytes()) != h {
+                        return Err("module hash mismatch".to_string());
+                    }
+                }
             }
         }
         expanded

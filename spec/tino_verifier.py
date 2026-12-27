@@ -2025,7 +2025,12 @@ def _expand_items(main_display, main_text, loader):
                 load(_disp2, raw2, k2)
         return idx
 
-    load(main_display, main_text, ("__main__", main_display))
+    main_key = ("__main__", main_display)
+    try:
+        main_key, _disp0, _raw0 = loader(main_display, "")
+    except Exception:
+        pass
+    load(main_display, main_text, main_key)
     items_all = []
     for idx in range(len(files)):
         if idx == 0:
@@ -2062,13 +2067,18 @@ def verify(cert_text, source_bytes, target_bytes=None, loader=None,
             if loader is None:
                 return "malformed certificate"
             items, files = _expand_items(source_name, text, loader)
-            if module_hashes is None \
-                    or len(files) - 1 != len(module_hashes):
+            if module_hashes is None:
+                # v1 con `use` que se deduplica al principal (p. ej.
+                # autoimportacion): sin modulos reales, es v1 legitimo.
+                if len(files) != 1:
+                    return "malformed certificate"
+            elif len(files) - 1 != len(module_hashes):
                 return "malformed certificate"
-            for k, h in enumerate(module_hashes, 1):
-                if hashlib.sha256(
-                        files[k][1].encode("utf-8")).hexdigest() != h:
-                    return "module hash mismatch"
+            else:
+                for k, h in enumerate(module_hashes, 1):
+                    if hashlib.sha256(
+                            files[k][1].encode("utf-8")).hexdigest() != h:
+                        return "module hash mismatch"
             aliases, funcs = _collect_items(items)
         else:
             items, aliases, funcs = _parse_source(source_bytes)

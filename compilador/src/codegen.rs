@@ -5,7 +5,7 @@
 
 use crate::check::StaticError;
 use crate::parser::{Kind, Lit, Node};
-use crate::types::{choose_size, resolve, Aliases, Ty};
+use crate::types::{choose_size, resolve, subset3, Aliases, Trit, Ty};
 use std::collections::HashMap;
 
 const BASE: u64 = 0x400000;
@@ -456,15 +456,120 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
     }
 }
 
+/// Clave estructural de un tipo para casar structs por sus campos
+/// (los alias se despliegan; los nombres ya en curso cortan ciclos).
+fn ty_key(
+    t: &Ty,
+    aliases: &Aliases,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    match t {
+        Ty::Name(n, _, _) => {
+            if !aliases.contains_key(n) {
+                return format!("atom:{n}");
+            }
+            if !seen.insert(n.clone()) {
+                return format!("rec:{n}");
+            }
+            let def = aliases[n].clone();
+            let k = ty_key(&def, aliases, seen);
+            seen.remove(n);
+            k
+        }
+        Ty::Base(b) => format!("base:{b}"),
+        Ty::Range { lo, hi, closed } => {
+            format!("range:{lo}:{hi}:{}", *closed as u8)
+        }
+        Ty::Never => "never".into(),
+        Ty::Any => "any".into(),
+        Ty::None_ => "none".into(),
+        Ty::Union(a, b) => format!(
+            "union({},{})",
+            ty_key(a, aliases, seen),
+            ty_key(b, aliases, seen)
+        ),
+        Ty::Inter(a, b) => format!(
+            "inter({},{})",
+            ty_key(a, aliases, seen),
+            ty_key(b, aliases, seen)
+        ),
+        Ty::Where { base, .. } => {
+            format!("where({})", ty_key(base, aliases, seen))
+        }
+        Ty::List(e) => format!("list({})", ty_key(e, aliases, seen)),
+        Ty::Map(k, v) => format!(
+            "map({},{})",
+            ty_key(k, aliases, seen),
+            ty_key(v, aliases, seen)
+        ),
+        Ty::Struct(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(f, ft)| format!("{f}:{}", ty_key(ft, aliases, seen)))
+                .collect();
+            format!("struct({})", inner.join(","))
+        }
+        Ty::Func(args, ret) => {
+            let inner: Vec<String> = args
+                .iter()
+                .map(|a| ty_key(a, aliases, seen))
+                .collect();
+            format!("func({})->{}", inner.join(","), ty_key(ret, aliases, seen))
+        }
+        Ty::Chan(e) => format!("chan({})", ty_key(e, aliases, seen)),
+        Ty::Shared(e) => format!("shared({})", ty_key(e, aliases, seen)),
+        Ty::Permit(e) => format!("permit({})", ty_key(e, aliases, seen)),
+    }
+}
+
+/// El alias que nombra directamente a esa estructura (`R = Q` nombra
+/// a `Q`, el constructor; dos structs con los mismos campos tienen
+/// dos nombres y cada `Name` conserva el suyo).
+fn canonical_struct_name(t: &Ty, aliases: &Aliases) -> Option<String> {
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut cur = t.clone();
+    loop {
+        match cur {
+            Ty::Name(n, _, _) => {
+                if !seen.insert(n.clone()) {
+                    return None;
+                }
+                let def = aliases.get(&n)?.clone();
+                if matches!(def, Ty::Struct(_)) {
+                    return Some(n);
+                }
+                cur = def;
+            }
+            Ty::Struct(fields) => {
+                let target = ty_key(
+                    &Ty::Struct(fields),
+                    aliases,
+                    &mut std::collections::HashSet::new(),
+                );
+                let mut names: Vec<String> =
+                    aliases.keys().cloned().collect();
+                names.sort();
+                return names.into_iter().find(|n| {
+                    let r = resolve(&Ty::Name(n.clone(), 0, 0), aliases);
+                    matches!(&r, Ty::Struct(_))
+                        && ty_key(
+                            &r,
+                            aliases,
+                            &mut std::collections::HashSet::new(),
+                        ) == target
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn printer_for(t: &Ty, aliases: &Aliases) -> String {
     if let Ty::Struct(_) = t {
-        // el checker deja el struct ya resuelto: recuperar el nombre
-        for (k, v) in aliases {
-            if v == t {
-                return format!("p_st_{k}");
-            }
-        }
-        return "p_int".into();
+        return canonical_struct_name(t, aliases)
+            .map(|n| format!("p_st_{n}"))
+            .unwrap_or_else(|| "p_int".into());
     }
     if let Ty::Name(n, _, _) = t {
         if !aliases.contains_key(n) {
@@ -472,7 +577,9 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         }
         let r = resolve(t, aliases);
         if matches!(r, Ty::Struct(_)) {
-            return format!("p_st_{n}");
+            return canonical_struct_name(t, aliases)
+                .map(|name| format!("p_st_{name}"))
+                .unwrap_or_else(|| "p_int".into());
         }
         return printer_for(&r, aliases);
     }
@@ -553,6 +660,11 @@ fn collect_structs(
 
 /// Etiqueta de tipo para impresoras de listas (una por tipo de elemento).
 fn list_tag(t: &Ty, aliases: &Aliases) -> String {
+    if matches!(resolve(t, aliases), Ty::Struct(_)) {
+        if let Some(n) = canonical_struct_name(t, aliases) {
+            return format!("s{n}");
+        }
+    }
     match resolve(t, aliases) {
         Ty::Base(b) => match b.as_str() {
             "Int" | "Real" => "i".into(),
@@ -566,15 +678,7 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
         Ty::Any => "a".into(),
         Ty::None_ => "o".into(),
         Ty::List(e) => format!("l{}", list_tag(&e, aliases)),
-        Ty::Struct(_) => {
-            let r = resolve(t, aliases);
-            for (k, v) in aliases {
-                if *v == r {
-                    return format!("s{k}");
-                }
-            }
-            "i".into()
-        }
+        Ty::Struct(_) => "i".into(),
         Ty::Name(..) => "a".into(), // atomo
         Ty::Chan(_) => "c".into(),
         Ty::Shared(_) | Ty::Permit(_) => "k".into(),
@@ -1672,6 +1776,17 @@ impl Asm {
             Kind::Neg { a } => {
                 self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
+                // -INT64_MIN no cabe en Int64: mismo overflow de runtime
+                // que el espec (como en binop), nunca envoltura silenciosa.
+                let fail = self.new_fail(
+                    &format!(
+                        "overflow: -({}) does not fit Int64 (line {})",
+                        i64::MIN, e.line
+                    ),
+                    ctx.upto,
+                );
+                self.cmp_rax_imm(i64::MIN);
+                self.jcc(4, &fail); // je: INT64_MIN
                 self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
             }
             Kind::In { a, ty } => match e.infold.get() {
@@ -1984,7 +2099,7 @@ impl Asm {
         }
         // guarda del contexto Check (seccion 6): valor en rax
         if let Some(g) = e.guard.borrow().clone() {
-            self.emit_fits(Reg::Rax, &g, frame, ctx, aliases)?;
+            self.emit_guard(e, &g, frame, ctx, aliases)?;
             self.test_rax();
             let fail = self.new_fail(&guard_msg(e, &g, aliases)?, ctx.upto);
             self.jcc(4, &fail); // je: no pertenece
@@ -2650,6 +2765,52 @@ impl Asm {
         ))
     }
 
+    /// Guarda de pertenencia con el valor en rax: como emit_fits, pero
+    /// un handle Shared/Permit no es valido por construccion frente a
+    /// otro handle: manda el tipo del valor guardado en el bloque
+    /// (fit_in del espec). Si el elemento origen esta contenido en el
+    /// destino, pasa; si son disjuntos en ambos sentidos, no pasa; en
+    /// el resto se desreferencia el bloque y se prueba el valor.
+    fn emit_guard(
+        &mut self,
+        e: &Node,
+        g: &Ty,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        fn cap_elem(t: &Ty) -> Option<Ty> {
+            match t {
+                Ty::Shared(el) | Ty::Permit(el) => Some((**el).clone()),
+                _ => None,
+            }
+        }
+        let src_t = resolve(&e.ty(), aliases);
+        let dst_t = resolve(g, aliases);
+        if let (Some(se), Some(ge)) = (cap_elem(&src_t), cap_elem(&dst_t)) {
+            if subset3(&se, &ge, aliases) == Trit::Yes {
+                self.mov_r9_rax();
+                self.mov_rax_imm32(1);
+                return Ok(());
+            }
+            if subset3(&se, &ge, aliases) == Trit::No
+                && subset3(&ge, &se, aliases) == Trit::No
+            {
+                self.mov_r9_rax();
+                self.mov_rax_imm32(0);
+                return Ok(());
+            }
+            self.mov_r9_rax(); // handle original
+            self.push_reg(Reg::R9);
+            self.load_mem(Reg::Rax, Reg::R9, 0); // bloque
+            self.load_mem(Reg::Rax, Reg::Rax, 0); // valor guardado
+            let r = self.emit_fits(Reg::Rax, &ge, frame, ctx, aliases);
+            self.pop_reg(Reg::R9); // restaura el handle en r9
+            return r;
+        }
+        self.emit_fits(Reg::Rax, g, frame, ctx, aliases)
+    }
+
     /// rax = 0/1 segun el valor (en src) pertenece a t. Preserva R9.
     fn emit_fits(
         &mut self,
@@ -2777,13 +2938,11 @@ fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError>
     let v = match const_eval(e) {
         Some(v) => v.fmt(),
         None => {
-            // Chan/Shared/Permit: la pertenencia vale por construccion
-            // (emit_fits devuelve 1), asi que este mensaje nunca se
-            // imprime; basta un texto cualquiera para el bloque de fallo
+            // El fmt del espec para estos handles es fijo.
             match resolve(g, aliases) {
-                Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) | Ty::Func(..) => {
-                    "?".to_string()
-                }
+                Ty::Chan(_) => "<channel>".to_string(),
+                Ty::Shared(_) | Ty::Permit(_) => "<shared>".to_string(),
+                Ty::Func(..) => "?".to_string(),
                 _ => {
                     return Err(unsupported(
                         e,
@@ -2905,7 +3064,9 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
 // Runtime de concurrencia: scheduler FIFO cooperativo (tareas con pila
 // propia via mmap, cambio de contexto en los bloqueos) y canales.
 // Convenciones de objetos (heap):
-//   Chan:   [0]=cap [8]=len [16]=head [24]=queue(ptr cap slots)
+//   Chan:   [0]=cap [8]=len [16]=head [24]=queue(ptr alloc slots)
+//           [32]=send_head [40]=send_tail [48]=recv_head [56]=recv_tail
+//           [64]=alloc (slots reservados; la cola crece perezosa)
 //           [32]=send_head [40]=send_tail [48]=recv_head [56]=recv_tail
 //   Cap:    [0]=block(ptr) ; Block: [0]=valor
 //   Task:   [0]=tid [8]=state(0 listo,1 corriendo,2 bloqueado,3 hecho)
@@ -3806,6 +3967,15 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.jcc(7, &q_ok); // jae: cap >= 1
     a.mov_ri32(Rax, 1);
     a.mark(&q_ok);
+    // Cola perezosa (espejo de la deque del espec): se reservan como
+    // mucho 16 slots al crear; r_chan_send crece el buffer al llenarlo.
+    // Una capacidad enorme no asigna nada hasta que se envia de verdad.
+    a.cmp_ri32(Rax, 16);
+    let q_cap = a.label();
+    a.jcc(2, &q_cap); // jb: cap <= 16
+    a.mov_ri32(Rax, 16);
+    a.mark(&q_cap);
+    a.mov_rr(R14, Rax); // slots reservados
     a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (bytes de la cola)
     a.movabs_r64(Rcx, HEAP_PTR_ADDR);
     a.load_mem(Rdx, Rcx, 0);
@@ -3815,10 +3985,10 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.movabs_r64(Rcx, HEAP_PTR_ADDR);
     a.load_mem(Rdx, Rcx, 0);
     a.mov_rr(R13, Rdx); // chan
-    a.add_ri32(Rdx, 64);
+    a.add_ri32(Rdx, 72);
     a.store_mem(Rcx, Rdx, 0);
     a.mov_rr(Rcx, R13);
-    a.mov_ri32(Rdx, 64);
+    a.mov_ri32(Rdx, 72);
     a.mov_ri32(Rax, 0);
     let zc_l = a.label();
     a.mark(&zc_l);
@@ -3828,6 +3998,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.jcc(5, &zc_l); // jne
     a.store_mem(R13, Rbx, 0); // cap
     a.store_mem(R13, R12, 24); // queue
+    a.store_mem(R13, R14, 64); // slots reservados de la cola
     a.mov_rr(Rax, R13);
     for r in [R15, R14, R13, R12, Rbp, Rbx] {
         a.pop_reg(r);
@@ -3895,11 +4066,66 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.store_mem(R14, Rax, 48);
     a.jmp(&ret0);
     a.mark(&enqueue);
-    a.load_mem(Rdx, Rbx, 16);
-    a.add_rr(Rdx, Rax); // head+len (rax = len)
+    // Si el buffer reservado esta lleno (len == alloc < cap), crecer
+    // al doble (tope cap) y linealizar la cola en el buffer nuevo.
+    // Al entrar: rax = len. r12/r13/rbx se preservan (solo se usan
+    // r14/r15/rbp, que el epilogo restaura).
+    a.load_mem(Rdx, Rbx, 64); // slots reservados
+    a.cmp_rr(Rax, Rdx);
+    let enq_ready = a.label();
+    a.jcc(2, &enq_ready); // jb: len < alloc
+    a.mov_rr(R14, Rdx);
+    a.add_rr(R14, R14); // nuevo alloc = 2*alloc
+    a.load_mem(R8, Rbx, 0); // cap
+    a.cmp_rr(R14, R8);
+    let grow_ok = a.label();
+    a.jcc(2, &grow_ok); // jb: nuevo alloc < cap
+    a.mov_rr(R14, R8); // tope: alloc = cap
+    a.mark(&grow_ok);
+    a.mov_rr(Rax, R14);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (bytes del buffer)
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0);
+    a.mov_rr(R15, Rdx); // buffer nuevo
+    a.add_rr(Rdx, Rax);
+    a.store_mem(Rcx, Rdx, 0);
+    a.mov_ri32(Rbp, 0); // i
+    let grow_loop = a.label();
+    let grow_done = a.label();
+    a.mark(&grow_loop);
+    a.load_mem(Rax, Rbx, 8); // len
+    a.cmp_rr(Rbp, Rax);
+    a.jcc(7, &grow_done); // jae: i >= len
+    a.load_mem(Rdx, Rbx, 16); // head
+    a.add_rr(Rdx, Rbp);
     a.mov_rr(Rax, Rdx);
     a.mov_ri32(Rdx, 0);
-    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx (rcx = cap): resto en rdx
+    a.load_mem(Rcx, Rbx, 64); // alloc viejo
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
+    a.load_mem(Rcx, Rbx, 24); // cola vieja
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.add_rr(Rcx, Rdx);
+    a.load_mem(Rdx, Rcx, 0); // valor
+    a.mov_rr(Rcx, R15);
+    a.mov_rr(Rax, Rbp);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+    a.add_rr(Rcx, Rax);
+    a.store_mem(Rcx, Rdx, 0); // nuevo[i] = valor
+    a.add_ri32(Rbp, 1);
+    a.jmp(&grow_loop);
+    a.mark(&grow_done);
+    a.store_mem(Rbx, R15, 24); // cola nueva
+    a.store_mem(Rbx, R14, 64); // alloc nuevo
+    a.mov_ri32(Rax, 0);
+    a.store_mem(Rbx, Rax, 16); // head = 0 (linealizada)
+    a.mark(&enq_ready);
+    a.load_mem(Rax, Rbx, 8); // len
+    a.load_mem(Rdx, Rbx, 16);
+    a.add_rr(Rdx, Rax); // head+len
+    a.mov_rr(Rax, Rdx);
+    a.mov_ri32(Rdx, 0);
+    a.load_mem(Rcx, Rbx, 64); // alloc (modulo del buffer)
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
     a.load_mem(Rcx, Rbx, 24);
     a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
     a.add_rr(Rcx, Rdx);
@@ -3960,7 +4186,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.load_mem(R13, Rcx, 0); // valor a devolver
     a.load_mem(Rax, Rbx, 16);
     a.add_ri32(Rax, 1);
-    a.load_mem(Rcx, Rbx, 0);
+    a.load_mem(Rcx, Rbx, 64); // alloc: el buffer manda, no cap
     a.mov_ri32(Rdx, 0);
     a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
     a.mov_rr(Rax, Rdx);
@@ -3986,7 +4212,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.load_mem(Rax, Rbx, 16);
     a.load_mem(Rcx, Rbx, 8);
     a.add_rr(Rax, Rcx); // head+len
-    a.load_mem(Rcx, Rbx, 0);
+    a.load_mem(Rcx, Rbx, 64); // alloc
     a.mov_ri32(Rdx, 0);
     a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
     a.load_mem(Rcx, Rbx, 24);

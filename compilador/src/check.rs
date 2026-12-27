@@ -161,6 +161,15 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     if is_intish(t, aliases) {
         return Ty::Base("Int".into());
     }
+    // Un alias de struct conserva su nombre: es la etiqueta que el
+    // impresor necesita (dos structs con los mismos campos no son el
+    // mismo tipo a efectos de impresion). resolve() lo despliega
+    // donde haga falta la estructura.
+    if let Ty::Name(..) = t {
+        if matches!(resolve(t, aliases), Ty::Struct(_)) {
+            return t.clone();
+        }
+    }
     let r = resolve(t, aliases);
     match &r {
         Ty::List(e) => Ty::List(Box::new(widen(e, aliases))),
@@ -852,7 +861,9 @@ impl<'a> Checker<'a> {
                         return Err(err);
                     }
                 }
-                Ok(tdef)
+                // El tipo del constructor es su nombre, no la estructura
+                // desplegada: la etiqueta de impresion es nominal.
+                Ok(Ty::Name(name.clone(), e.line, e.col))
             }
             Kind::List { elems } => {
                 if elems.is_empty() {
@@ -1432,7 +1443,7 @@ impl<'a> Checker<'a> {
                     _ => Err(type_mismatch(
                         &args[0], &ta,
                         &Ty::Shared(Box::new(Ty::Any)), self.aliases,
-                        Some("'permit' needs the owner handle (Shared);                               a Permit is already a capability"
+                        Some("'permit' needs the owner handle (Shared); a Permit is already a capability"
                             .to_string()),
                     )),
                 }
@@ -2021,7 +2032,7 @@ impl<'a> Checker<'a> {
                     };
                     return Err(type_mismatch(
                         node, &ret_ty, &want, self.aliases,
-                        Some("the function must end with a value of its                              return type".to_string()),
+                        Some("the function must end with a value of its return type".to_string()),
                     ));
                 }
                 Trit::Unknown => {
@@ -2252,7 +2263,7 @@ impl<'a> Checker<'a> {
                     if info.builtin_conc.is_none()
                         && info.builtin_lib.is_none() && !info.builtin_print {
                         let mut err = StaticError::new(
-                            "'spawn' is a user-defined function and cannot                              be used as a statement".to_string(),
+                            "'spawn' is a user-defined function and cannot be used as a statement".to_string(),
                             st.line, st.col, 5,
                         );
                         err.help = Some(
@@ -2269,7 +2280,7 @@ impl<'a> Checker<'a> {
                             st.line, st.col, 5,
                         );
                         err.help = Some(
-                            "spawn a call by name or a function literal:                              spawn f(args)".to_string());
+                            "spawn a call by name or a function literal: spawn f(args)".to_string());
                         return Err(err);
                     }
                 };
@@ -2281,7 +2292,7 @@ impl<'a> Checker<'a> {
                             a.line, a.col, 1,
                         );
                         err.help = Some(
-                            "a task receives copies; send the result back                              through a channel".to_string());
+                            "a task receives copies; send the result back through a channel".to_string());
                         return Err(err);
                     }
                 }
@@ -2297,7 +2308,7 @@ impl<'a> Checker<'a> {
                                     st.line, st.col, 5,
                                 );
                                 err.help = Some(
-                                    "only user functions and function                                      literals can be spawned".to_string());
+                                    "only user functions and function literals can be spawned".to_string());
                                 return Err(err);
                             }
                         }
@@ -2920,7 +2931,7 @@ fn mv_function(
                 pr.line, pr.col, pr.len,
             );
             e.help = Some(
-                "linear values (Shared/Permit) move; they cannot be                  written back".to_string());
+                "linear values (Shared/Permit) move; they cannot be written back".to_string());
             return Err(e);
         }
         env.insert(pr.name.clone(), pr.ty.clone());

@@ -85,5 +85,95 @@ class TestProfundidadParser(unittest.TestCase):
         self.assertEqual(outs, ["1"])
 
 
+def correr_todo(src):
+    """(salidas, estaticos, runtime, codigo) via run_source."""
+    return ts.run_source(src, "prog.tino")
+
+
+SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                    "spec", "tino_spec.py")
+
+
+class TestSombraBloque(unittest.TestCase):
+    """T-0017: sombrear en un bloque anidado no se fuga al exterior
+    (RFC 0003, seccion 3); el espec restauraba mal el entorno."""
+
+    def test_sombra_restaura(self):
+        outs, _st, _rt, code = correr_todo(
+            "main(): none\n    x: Int = 1\n    if true\n"
+            "        x: Int = 2\n        print(x)\n    print(x)\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(outs, ["2", "1"])
+
+    def test_sombra_en_bucle_no_se_fuga(self):
+        outs, _st, _rt, code = correr_todo(
+            "main(): none\n    x: Int = 1\n    i: Int = 0\n"
+            "    while i < 2\n        x: Int = 9\n        print(x)\n"
+            "        i = i + 1\n    print(x)\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(outs, ["9", "9", "1"])
+
+
+class TestNegacionOverflow(unittest.TestCase):
+    """T-0012: -INT64_MIN es overflow de runtime, no un bigint."""
+
+    def test_neg_intmin(self):
+        _outs, _st, rt, code = correr_todo(
+            "main(): none\n    m: Int = -9223372036854775807 - 1\n"
+            "    print(-m)\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            rt, ["error: overflow: -(-9223372036854775808) "
+                 "does not fit Int64 (line 3)"])
+
+
+class TestCliEspec(unittest.TestCase):
+    """T-0016: la CLI del espec nunca muestra un traceback."""
+
+    def _cli(self, *args):
+        import subprocess
+        q = subprocess.run([sys.executable, SPEC, *args],
+                           capture_output=True, timeout=30)
+        return (q.returncode,
+                q.stdout.decode("utf-8", "replace"),
+                q.stderr.decode("utf-8", "replace"))
+
+    def test_help(self):
+        for flag in ["--help", "-h", "help"]:
+            with self.subTest(flag=flag):
+                rc, out, err = self._cli(flag)
+                self.assertEqual(rc, 0)
+                self.assertTrue(out.startswith("usage: tino_spec.py"), out)
+                self.assertEqual(err, "")
+
+    def test_rutas_imposibles_sin_traceback(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            for args in [["no-existe.tino"], ["-"], ["--version"], [td],
+                         ["a.tino", "b.tino"]]:
+                with self.subTest(args=args):
+                    rc, out, err = self._cli(*args)
+                    self.assertEqual(rc, 2, (rc, out, err))
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(out, "")
+
+    def test_autoimportacion_deduplica(self):
+        """T-0018: `use` del propio archivo es el mismo modulo."""
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "main.tino")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write('use "main.tino"\nmain(): none\n    print(1)\n')
+            cert = os.path.join(td, "c.cert")
+            q = subprocess.run([sys.executable, SPEC, p,
+                                "--emit-cert", cert],
+                               capture_output=True, timeout=30)
+            self.assertEqual(q.returncode, 0, q.stderr)
+            self.assertEqual(q.stdout, b"1\n")
+            with open(cert, encoding="utf-8") as fh:
+                self.assertEqual(fh.readline().strip(), "TINO-CERT-1")
+
+
 if __name__ == "__main__":
     unittest.main()

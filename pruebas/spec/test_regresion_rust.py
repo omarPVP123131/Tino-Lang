@@ -88,6 +88,17 @@ class TestDiagnosticosCompletos(RustBase):
         self.assertEqual(err_c, err_s)
         self.assertIn("= help: call it first or pass a value", err_c)
 
+    def test_permit_sobre_permit_sin_espacios_extra(self):
+        """T-0020: el help de `permit` no trae una racha de espacios."""
+        rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
+            "main(): none\n    s: Shared(Int) = shared(1)\n"
+            "    p: Permit(Int) = permit(s)\n"
+            "    q: Permit(Int) = permit(p)\n    print(get(q))\n"})
+        self.assertEqual((rc_c, rc_s), (2, 2))
+        self.assertEqual(err_c, err_s)
+        self.assertIn("= note: 'permit' needs the owner handle "
+                      "(Shared); a Permit is already a capability", err_c)
+
     def test_captura_lineal(self):
         rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
             "main(): none\n    s: Shared(Int) = shared(1)\n"
@@ -176,6 +187,154 @@ class TestAyuda(RustBase):
         rc, _out, err = run([self.tino])
         self.assertEqual(rc, 2)
         self.assertTrue(err.startswith("usage: tino"), err[:200])
+
+
+class TestNegOverflowIdentico(RustBase):
+    """T-0012: -INT64_MIN es overflow de runtime en ambos."""
+
+    def test_neg_intmin(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    m: Int = -9223372036854775807 - 1\n"
+            "    print(-m)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[0], 1)
+
+
+class TestStructAnidado(RustBase):
+    """T-0015: imprimir un struct via variable, dos structs con los
+    mismos campos, y un campo tipeado por alias."""
+
+    CASOS = {
+        "var_campo_struct1": "Q=(v: Int)\nP=(q: Q, nombre: Text)\n"
+        "main(): none\n    p: P = P(q: Q(v: 9), nombre: \"n\")\n"
+        "    print(p)\n",
+        "var_campo_struct2": "Q=(v: Int, w: Int)\nP=(q: Q)\n"
+        "main(): none\n    p: P = P(q: Q(v: 9, w: 2))\n    print(p)\n",
+        "lista_de_struct_var": "Q=(v: Int)\nP=(q: Q)\n"
+        "main(): none\n    ps: [P] = [P(q: Q(v: 9))]\n    print(ps)\n",
+        "structs_gemelos": "P=(x: Int, y: Int)\nO=(x: Int, y: Int)\n"
+        "main(): none\n    print(P(x: 1, y: 2))\n    print(O(x: 3, y: 4))\n"
+        "    a: P = P(x: 5, y: 6)\n    b: O = O(x: 7, y: 8)\n"
+        "    print(a)\n    print(b)\n",
+        "campo_por_alias": "Q=(v: Int)\nR = Q\nP=(q: R)\n"
+        "main(): none\n    print(P(q: Q(v: 3)))\n"
+        "    p: P = P(q: Q(v: 4))\n    print(p)\n",
+    }
+
+    def test_estructuras_imprimen_igual(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestSharedGuardas(RustBase):
+    """T-0014: un Shared/Permit mal tipeado falla en runtime con el
+    mensaje del espec; nunca imprime basura ni segfaulta."""
+
+    CASOS = {
+        "decl_text_a_int": "main(): none\n"
+        "    s: Shared(Text) = shared(\"a\")\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+        "decl_int_a_text": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Text) = s\n    print(get(t))\n",
+        "asignacion": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Text) = shared(\"x\")\n    t = s\n    print(get(t))\n",
+        "argumento": "f(x: Shared(Text)): none\n    print(get(x))\n"
+        "main(): none\n    f(shared(1))\n",
+        "retorno": "f(): Shared(Text)\n    return shared(1)\n"
+        "main(): none\n    print(get(f()))\n",
+        "permit_mal": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    p: Permit(Text) = permit(s)\n    print(get(p))\n",
+        "rango_fuera": "main(): none\n"
+        "    s: Shared(0..10) = shared(20)\n    print(get(s))\n",
+        "int_a_rango": "main(): none\n"
+        "    s: Shared(Int) = shared(20)\n"
+        "    t: Shared(0..10) = s\n    print(get(t))\n",
+        "rango_a_int_ok": "main(): none\n"
+        "    s: Shared(0..10) = shared(5)\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+        "mismo_tipo_ok": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+    }
+
+    def test_guardas_identicas(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestCanalEnorme(RustBase):
+    """T-0013: la capacidad no asigna de golpe; la cola crece."""
+
+    def test_capacidad_enorme_solo_imprime(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    print(channel(999999999))\n"
+            "    c = channel(9223372036854775807)\n    print(c)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[1], "<channel>\n<channel>\n")
+
+    def test_cola_crece_y_envuelve(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    c: Chan(Int) = channel(100)\n"
+            "    i: Int = 0\n    while i < 40\n"
+            "        send(c, i + 0)\n        i = i + 1\n"
+            "    print(recv(c))\n    print(recv(c))\n"
+            "    send(c, 99)\n    print(recv(c))\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+    def test_emisor_bloqueado_al_despertar(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 1)\n    send(c, 2)\n    send(c, 3)\n"
+            "main(): none\n    c: Chan(Int) = channel(2)\n"
+            "    spawn emisor(c)\n"
+            "    print(recv(c))\n    print(recv(c))\n    print(recv(c))\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+
+class TestCliEscritura(RustBase):
+    """T-0019: flags desconocidos son uso, no rutas; la salida que
+    se nombra es la que falla, sin dejar artefactos huerfanos."""
+
+    def test_flags_desconocidos(self):
+        for flag in ["--version", "-V", "--nope"]:
+            with self.subTest(flag=flag):
+                rc, out, err = run([self.tino, flag])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("usage: tino"), err[:200])
+
+    def test_ayuda_subcomandos(self):
+        for sub in ["run", "verify", "install"]:
+            with self.subTest(subcomando=sub):
+                rc, out, _err = run([self.tino, sub, "--help"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(out.startswith("usage: tino"), out[:200])
+
+    def test_padre_ausente_nombra_al_ejecutable(self):
+        src = self.escribir("ok.tino", "main(): none\n    print(1)\n")
+        exe = os.path.join(self.tmp, "no-existe", "prog")
+        rc, _out, err = run([self.tino, src, "-o", exe])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write " + exe, err)
+        self.assertFalse(os.path.exists(exe + ".tinocert"))
+
+    def test_certificado_imposible_no_deja_ejecutable(self):
+        src = self.escribir("ok.tino", "main(): none\n    print(1)\n")
+        exe = os.path.join(self.tmp, "prog")
+        os.mkdir(exe + ".tinocert")
+        rc, _out, err = run([self.tino, src, "-o", exe])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write " + exe + ".tinocert", err)
+        self.assertFalse(os.path.exists(exe))
 
 
 if __name__ == "__main__":

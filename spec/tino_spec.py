@@ -6194,14 +6194,30 @@ def eval_call(e, env, aliases):
 
 
 def eval_block(stmts, env, aliases):
-    v = NONE_VALUE
+    # RFC 0003, seccion 3: una declaracion en un bloque anidado sombrea
+    # la exterior solo durante ese bloque; al salir se restaura el valor
+    # previo (o desaparece si no habia). Las asignaciones a variables
+    # ya declaradas fuera si persisten.
+    declared = []
     for st in stmts:
-        v = eval_stmt(st, env, aliases)
-        if "guard" in st and not fit_in(v, st["guard"], aliases):
-            raise RuntimeFail(
-                f"value {fmt(v)} does not fit "
-                f"{render(st['guard'], aliases, True)} "
-                f"(line {st.get('line', 1)})")
+        if st.get("k") == "vardecl" and st["name"] not in \
+                [name for name, _prev in declared]:
+            declared.append((st["name"], env.get(st["name"], _MISSING)))
+    v = NONE_VALUE
+    try:
+        for st in stmts:
+            v = eval_stmt(st, env, aliases)
+            if "guard" in st and not fit_in(v, st["guard"], aliases):
+                raise RuntimeFail(
+                    f"value {fmt(v)} does not fit "
+                    f"{render(st['guard'], aliases, True)} "
+                    f"(line {st.get('line', 1)})")
+    finally:
+        for name, prev in reversed(declared):
+            if prev is _MISSING:
+                env.pop(name, None)
+            else:
+                env[name] = prev
     return v
 
 
@@ -6448,6 +6464,11 @@ def _eval_inner(e, env, aliases):
         return (not v), None
     if k == "neg":
         v, _ = eval_node(e["a"], env, aliases)
+        if isinstance(v, int) and not isinstance(v, bool) \
+                and v == -(2 ** 63):
+            raise RuntimeFail(
+                f"overflow: -({v}) does not fit Int64 "
+                f"(line {e.get('line', 1)})")
         return (-v), None
     if k == "bin":
         return eval_bin(e, env, aliases)
@@ -6804,7 +6825,15 @@ def _expand(main_display, main_src, fetch):
                 load(disp2, raw2, k2)
         return idx
 
-    load(main_display, main_src, ("__main__", main_display))
+    main_key = ("__main__", main_display)
+    try:
+        # La clave del principal debe ser la canonica del cargador:
+        # si el principal se importa a si mismo, es el mismo modulo
+        # (RFC 0008: deduplicacion por ruta canonica) y no una copia.
+        main_key, _disp0, _raw0 = fetch(main_display, "")
+    except Exception:
+        pass
+    load(main_display, main_src, main_key)
     items_all = []
     for idx, (disp, text) in enumerate(files):
         for it in parsed[idx]:
@@ -6970,32 +6999,40 @@ def run_source(src, filename="program.tino", fetch=None):
 
 
 def main(argv):
+    usage = ("usage: tino_spec.py [--emit-cert PATH] [--verify PATH] "
+             "<file.tino>")
     emit_cert = None
     verify_path = None
     files = []
     i = 1
     while i < len(argv):
         a = argv[i]
-        if a == "--emit-cert" and i + 1 < len(argv):
+        if a in ("-h", "--help", "help"):
+            print(usage)
+            return 0
+        elif a == "--emit-cert" and i + 1 < len(argv):
             emit_cert = argv[i + 1]
             i += 2
         elif a == "--verify" and i + 1 < len(argv):
             verify_path = argv[i + 1]
             i += 2
-        elif a.startswith("--"):
-            print("usage: tino_spec.py [--emit-cert PATH] [--verify PATH] "
-                  "<file.tino>", file=sys.stderr)
+        elif a.startswith("-"):
+            print(usage, file=sys.stderr)
             return 2
         else:
             files.append(a)
             i += 1
     if len(files) != 1:
-        print("usage: tino_spec.py [--emit-cert PATH] [--verify PATH] "
-              "<file.tino>", file=sys.stderr)
+        print(usage, file=sys.stderr)
         return 2
     path = files[0]
-    with open(path, "rb") as fh:
-        src = fh.read()
+    try:
+        with open(path, "rb") as fh:
+            src = fh.read()
+    except OSError as ex:
+        print(f"error: cannot read {path}: {ex.strerror or ex}",
+              file=sys.stderr)
+        return 2
     if verify_path is not None:
         import tino_verifier
         try:
@@ -7023,8 +7060,13 @@ def main(argv):
     for line in results:
         print(line)
     if emit_cert is not None and code != 2 and _CERT_TEXT is not None:
-        with open(emit_cert, "w", encoding="utf-8") as fh:
-            fh.write(_CERT_TEXT)
+        try:
+            with open(emit_cert, "w", encoding="utf-8") as fh:
+                fh.write(_CERT_TEXT)
+        except OSError as ex:
+            print(f"error: cannot write {emit_cert}: {ex.strerror or ex}",
+                  file=sys.stderr)
+            return 2
     return code
 
 
