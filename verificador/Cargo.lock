@@ -3,21 +3,6 @@
 version = 4
 
 [[package]]
-name = "tino"
-version = "0.1.0"
-dependencies = [
- "tino-check",
- "tino-syntax",
-]
-
-[[package]]
-name = "tino-check"
-version = "0.1.0"
-dependencies = [
- "tino-syntax",
-]
-
-[[package]]
 name = "tino-syntax"
 version = "0.1.0"
 
@@ -25,5 +10,5 @@ version = "0.1.0"
 name = "tino-verify"
 version = "0.1.0"
 dependencies = [
- "tino",
+ "tino-syntax",
 ]

@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Verificador independiente de certificados Tino (RFC 0006)"
 
-# Solo el frente (lexer/parser/tipos/sha256) se toma de la biblioteca
-# del compilador; jamas el chequeador, el demostrador ni el evaluador.
+# Solo el frente (tino-syntax: diagnostico, lexer, parser, tipos,
+# sha256); jamas el chequeador, el demostrador ni el generador.
 [dependencies]
-tino = { path = "../compilador" }
+tino-syntax = { path = "../compilador/crates/tino-syntax" }
 
 [profile.dev]
 debug = false

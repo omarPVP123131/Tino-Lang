@@ -5,8 +5,8 @@
 //! demostrador: aqui no hay eliminacion de Fourier-Motzkin.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tino::parser::{Item, Kind, Lit, Node};
-use tino::types::{resolve, Aliases, Ty};
+use tino_syntax::parser::{Item, Kind, Lit, Node};
+use tino_syntax::types::{resolve, Aliases, Ty};
 
 pub type Iv = (Option<i128>, Option<i128>);
 pub const LIM: i128 = 1 << 63;

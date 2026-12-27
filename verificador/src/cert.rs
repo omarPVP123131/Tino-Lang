@@ -4,8 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tino::parser::Item;
-use tino::types::{Aliases, Ty};
+use tino_syntax::parser::Item;
+use tino_syntax::types::{Aliases, Ty};
 use crate::arith::{collect_atom_ids, CtxV};
 use crate::replay::{
     build_cmap, clauses_value, collect_goals, enumerate_sites, replay, Env,
@@ -417,7 +417,7 @@ impl<'a> Expander<'a> {
     ) -> Result<(), ()> {
         self.files.push((display.clone(), text.clone()));
         self.parsed
-            .push(tino::parser::parse(&text).map_err(|_| ())?);
+            .push(tino_syntax::parser::parse(&text).map_err(|_| ())?);
         self.seen.insert(key);
         let uses: Vec<String> = self.parsed[self.files.len() - 1]
             .iter()
@@ -519,12 +519,12 @@ pub fn verify(
 ) -> Result<(), String> {
     let (src_hash, tgt_hash, entries, module_hashes) = parse_cert(cert_text)
         .map_err(|_| "malformed certificate".to_string())?;
-    if tino::sha256::sha256_hex(source) != src_hash {
+    if tino_syntax::sha256::sha256_hex(source) != src_hash {
         return Err("source hash mismatch".to_string());
     }
     if let Some(t) = target {
         let ok = match &tgt_hash {
-            Some(h) => tino::sha256::sha256_hex(t) == *h,
+            Some(h) => tino_syntax::sha256::sha256_hex(t) == *h,
             None => false,
         };
         if !ok {
@@ -533,7 +533,7 @@ pub fn verify(
     }
     let text = std::str::from_utf8(source)
         .map_err(|_| "malformed certificate".to_string())?;
-    let main_items = tino::parser::parse(text)
+    let main_items = tino_syntax::parser::parse(text)
         .map_err(|_| "malformed certificate".to_string())?;
     let uses_main = main_items
         .iter()
@@ -551,7 +551,7 @@ pub fn verify(
                     return Err("malformed certificate".to_string());
                 }
                 for (mtext, h) in modules.iter().zip(hashes.iter()) {
-                    if &tino::sha256::sha256_hex(mtext.as_bytes()) != h {
+                    if &tino_syntax::sha256::sha256_hex(mtext.as_bytes()) != h {
                         return Err("module hash mismatch".to_string());
                     }
                 }

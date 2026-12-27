@@ -8,8 +8,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use tino::parser::{Item, Kind, Lit, Node, Param, TargetStep};
-use tino::types::{choose_size, interval, resolve, subset3, Trit, Ty};
+use tino_syntax::parser::{Item, Kind, Lit, Node, Param, TargetStep};
+use tino_syntax::types::{choose_size, interval, resolve, subset3, Trit, Ty};
 use crate::arith::*;
 use crate::cert::{arith_ok, entry_grounded, rowkey, Entry, Row, RowKey};
 

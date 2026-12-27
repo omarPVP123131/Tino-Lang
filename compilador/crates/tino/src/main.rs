@@ -4,8 +4,9 @@
 //! the output is a static x86-64 Linux ELF written by hand.
 //! Comments in Spanish, identifiers in English (P8).
 
-use tino::parser::Item;
-use tino::{check, codegen, contract};
+use tino_syntax::parser::Item;
+use tino_check::{check, contract};
+use tino_codegen::codegen;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -150,7 +151,7 @@ fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
     if loader.files.len() > 1 {
         let hashes: Vec<String> = loader.files[1..]
             .iter()
-            .map(|f| tino::sha256::sha256_hex(f.text.as_bytes()))
+            .map(|f| tino_syntax::sha256::sha256_hex(f.text.as_bytes()))
             .collect();
         contract::cert_set_modules(hashes);
     }
@@ -277,7 +278,7 @@ impl Loader {
         });
         self.index.insert(key, idx);
         let items =
-            tino::parser::parse(&text).map_err(|e| (e, idx))?;
+            tino_syntax::parser::parse(&text).map_err(|e| (e, idx))?;
         self.files[idx].items = items;
         let uses: Vec<(String, usize, usize)> = self.files[idx]
             .items
