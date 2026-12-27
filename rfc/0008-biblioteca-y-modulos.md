@@ -1,6 +1,6 @@
 # RFC 0008 — Biblioteca estándar y módulos
 
-- **Estado:** aprobado
+- **Estado:** implementado
 - **Fecha:** 2026-12-21
 - **Decide:** los módulos con `use "ruta.tino"` (carga de varios archivos, expansión por declaraciones, colisiones, ciclos), el conjunto inicial de la biblioteca estándar más allá de `print` (`push`, `read`, `save`, `text`) como palabras de biblioteca sombreadas por el usuario, y cómo el certificado liga las fuentes de todos los módulos (formato `TINO-CERT-2` solo cuando hay módulos; los programas de un solo archivo no cambian ni un byte). Recoge lo diferido por el 0000 (paso 8 del plan: «biblioteca, bibliotecas de C, plataformas»), el 0001 §3 («los nombres de la biblioteca (`print`, `push`…, 0008)»), la regla de lectura del 0002 (defecto 4 del 0001: `read` en `Text` valida, en `Bytes` conserva), las fronteras del 0003 («biblioteca más allá de `print`, módulos `use` → 0008») y el fuera de alcance del 0005. Seguridad en la interfaz: **ningún archivo se carga sin path verificable, y el certificado sigue ligando todo lo que se ejecutó**. Sin gestor de paquetes y sin red (decisión consolidada de la tesis).
 
@@ -24,7 +24,7 @@ En el primer nivel de un programa puede aparecer:
 use "utilidades.tino"
 ```
 
-- La ruta es un literal `Text`, **relativa al directorio del archivo que importa** (no al directorio de trabajo). Se normaliza léxicamente (sin seguir enlaces que cambien la identidad: la identidad de un módulo es su ruta canónica normalizada).
+- La ruta es un literal `Text`, **relativa al directorio del archivo que importa** (no al directorio de trabajo). La identidad de un módulo es su ruta canónica (enlaces resueltos): dos rutas que designan el mismo archivo —tras `..` o por un enlace simbólico— son el mismo módulo y se cargan una sola vez.
 - `use` solo vale en el primer nivel. Dentro de una función o un bloque es error estático.
 - **Qué se importa:** las declaraciones de primer nivel del módulo destino —definiciones de función, alias de tipo y declaraciones de struct— y, transitivamente, las de los módulos que él importa. Las funciones importadas son funciones normales: llamables por nombre, con sus contratos obligando (0005) y lanzables con `spawn` (0007).
 - **Qué no puede tener un módulo:** sentencias de primer nivel ejecutables (un módulo no es un programa: si el archivo destino tiene expresiones sueltas de primer nivel o un `main`, importarlo es error estático). El programa principal es el único con `main`.
@@ -73,7 +73,7 @@ site <kind> <name> <linea>:<columna>
   Las entradas de sitio **no cambian de formato** respecto del v1: como toda colisión de nombres es error estático (§1), el nombre de cada sitio (<kind> + <name>) ya identifica una única función del programa expandido, y con ella su archivo; el índice de módulo en la entrada sería redundante. El resto del formato (ruta, meta, hipótesis, pesos) tampoco cambia.
 - **El verificador carga los mismos módulos:** dado el archivo principal, resuelve los `use` relativas a él, en el mismo orden determinista, y exige que cada SHA-256 coincida con la cabecera; un módulo ausente o alterado rechaza el certificado. El verificador sigue sin creer nada del productor: lee los archivos que la fuente nombra, no los que el certificado declare (la lista del certificado se comprueba contra la carga real).
 - **El orden de carga es observable solo en el certificado.** La expansión por declaraciones no depende del orden (las colisiones son error en cualquier orden); el índice de módulo es una etiqueta determinista, no una semántica.
-- **`tino install` con módulos:** el archivo autocontenido incrusta las fuentes de todos los módulos (junto a la plantilla verificadora, el payload y el certificado v2 cerrados por el pie de siempre); el lanzador verifica desde memoria sin tocar el disco. Instalar deja de suponer «un solo archivo fuente» en el pie: el formato interno del instalado crece una tabla de módulos, sin tocar el lenguaje.
+- **`tino install` con módulos:** el archivo autocontenido incrusta las fuentes de todos los módulos (junto a la plantilla verificadora, el payload y el certificado v2, con el pie `TINOAPP2` y la sección de fuentes por archivo: ruta y texto); el lanzador verifica desde memoria sin tocar el disco. Instalar deja de suponer «un solo archivo fuente» en el pie: el formato interno del instalado crece una tabla de módulos, sin tocar el lenguaje.
 
 ### 4. Errores
 
