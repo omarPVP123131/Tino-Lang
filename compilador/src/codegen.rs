@@ -4308,7 +4308,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.push(0xC3); // ret
 
     // p_bytes / q_bytes: rdi = Bytes; formato b"..." del interprete
-    // (escapes de cert fmt: comilla y barra; 32..126 crudo; \xNN).
+    // (fmt del espec: 32..126 crudo salvo comilla y barra; \xNN).
     // p_ agrega el salto de linea; q_ no. Cursor en rbx, fin en r12,
     // tabla hex en r13, bandera en r14d.
     a.mark("p_bytes");
@@ -4340,7 +4340,6 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     emit_write_byte(a);
     let by_loop = a.label();
     let by_fin = a.label();
-    let by_esc = a.label();
     let by_hex = a.label();
     a.mark(&by_loop);
     a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
@@ -4348,20 +4347,13 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0x0F, 0xB6, 0x0B]); // movzx ecx, byte [rbx]
     a.b.extend(&[0x48, 0xFF, 0xC3]); // inc rbx
     a.b.extend(&[0x80, 0xF9, 0x22]); // cmp cl, '"'
-    a.jcc(4, &by_esc); // je
+    a.jcc(4, &by_hex); // je: se escapa como \x22 (fmt del espec)
     a.b.extend(&[0x80, 0xF9, 0x5C]); // cmp cl, '\'
-    a.jcc(4, &by_esc); // je
+    a.jcc(4, &by_hex); // je: se escapa como \x5c
     a.b.extend(&[0x80, 0xF9, 0x20]); // cmp cl, 0x20
     a.jcc(2, &by_hex); // jb
     a.b.extend(&[0x80, 0xF9, 0x7E]); // cmp cl, 0x7E
     a.jcc(7, &by_hex); // ja
-    emit_write_byte(a);
-    a.jmp(&by_loop);
-    a.mark(&by_esc);
-    a.b.extend(&[0x41, 0x89, 0xC8]); // mov r8d, ecx
-    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
-    emit_write_byte(a);
-    a.b.extend(&[0x44, 0x89, 0xC1]); // mov ecx, r8d
     emit_write_byte(a);
     a.jmp(&by_loop);
     a.mark(&by_hex);

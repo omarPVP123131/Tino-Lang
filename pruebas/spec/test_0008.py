@@ -325,6 +325,15 @@ class TestBiblioteca(FileBase):
 """)
         self.assertEqual((code, res), (0, ["3", "321"]))
 
+    def test_push_pura_no_aliasa(self):
+        res, _st, _rt, code = self.run_inline("""main(): none
+    xs: [Int] = [1]
+    ys: [Int] = push(xs, 2)
+    print(xs.len)
+    print(ys.len)
+""")
+        self.assertEqual((code, res), (0, ["1", "2"]))
+
     def test_push_en_bucle(self):
         res, _st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = []

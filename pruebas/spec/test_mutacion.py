@@ -181,6 +181,36 @@ MUTACIONES = [
         ("f\"use of moved value '{name}'\"",
          "f\"moved value '{name}' was used\""),
     ]),
+    # ---- RFC 0008: modulos y biblioteca ----
+    ("push_aliasa_la_lista", [
+        ("        return xs + [vals[1]]",
+         "        xs.append(vals[1])\n        return xs  # mut"),
+    ]),
+    ("text_con_reemplazo", [
+        ('            return vals[0].decode("utf-8")',
+         '            return vals[0].decode("utf-8", "replace")  # mut'),
+    ]),
+    ("save_sin_truncar", [
+        ('            with open(vals[0], "wb") as fh:',
+         '            with open(vals[0], "ab") as fh:  # mut'),
+    ]),
+    ("modulos_sin_deduplicar", [
+        ("            if k2 not in index:",
+         "            if True:  # mut"),
+    ]),
+    ("modulo_con_sentencias_aceptado", [
+        ('                if it["k"] not in ("fundef", "decl") or (',
+         "                if False or (  # mut"),
+    ]),
+    ("certificado_siempre_v1", [
+        ("    if _CERT_MODULES:",
+         "    if False:  # mut"),
+    ]),
+    ("hash_de_modulo_vacio", [
+        ('                    hashlib.sha256(t.encode("utf-8")).hexdigest()',
+         '                    hashlib.sha256(b"").hexdigest()  # mut'),
+    ]),
+
 ]
 
 
@@ -205,6 +235,9 @@ def construir(src_text, raiz):
     t7 = os.path.join(HERE, "test_0007.py")
     if os.path.exists(t7):
         shutil.copy(t7, os.path.join(raiz, "pruebas", "spec", "test_0007.py"))
+    t8 = os.path.join(HERE, "test_0008.py")
+    if os.path.exists(t8):
+        shutil.copy(t8, os.path.join(raiz, "pruebas", "spec", "test_0008.py"))
     return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
 
 
@@ -213,7 +246,7 @@ def correr_suite(src_text, raiz):
     spec_dir = os.path.join(raiz, "pruebas", "spec")
     p = subprocess.run(
         [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004",
-         "test_0005", "test_0007"],
+         "test_0005", "test_0007", "test_0008"],
         cwd=spec_dir, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stderr
 
