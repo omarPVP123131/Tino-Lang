@@ -574,5 +574,40 @@ class TestGuardasLista(RustBase):
         self.assertEqual((rc_c, err_c), (rc_s, err_s))
 
 
+class TestMultiplesErrores(RustBase):
+    """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
+
+    def _ambos_err(self, archivos):
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    CASOS = {
+        "tres_del_ticket": "main(): none\n    print(uno)\n"
+        "    print(dos)\n    x: Int = \"a\"\n    print(x)\n",
+        "asignacion_implicita": "main(): none\n    a = desconocido\n"
+        "    b: Int = \"x\"\n    print(a)\n    print(b)\n",
+        "dos_funciones": "f(): none\n    print(uno)\ng(): none\n"
+        "    print(dos)\nmain(): none\n    print(1)\n",
+        "bloque_anidado": "main(): none\n    if true\n"
+        "        print(uno)\n        print(dos)\n    print(tres)\n",
+        "fragmento": "uno\n1 + true\ndos\n",
+        "error_unico_sin_cascada": "main(): none\n    print(uno)\n"
+        "    print(1)\n",
+    }
+
+    def test_todos_los_errores(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                rc_c, err_c, rc_s, err_s = \
+                    self._ambos_err({"main.tino": texto})
+                self.assertEqual((rc_c, err_c), (rc_s, err_s))
+
+    def test_tres_mensajes_exactos(self):
+        _rc_c, err_c, _rc_s, _err_s = self._ambos_err(
+            {"main.tino": self.CASOS["tres_del_ticket"]})
+        self.assertEqual(err_c.count("error:"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

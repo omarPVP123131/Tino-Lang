@@ -1953,6 +1953,33 @@ def check_fundef(fd, funcs, aliases, statics):
         ck_restore(snap)
 
 
+def _recover_stmt(st, aliases):
+    """T-0024: tras un error de sentencia, deja el entorno usable para
+    seguir chequeando el resto del bloque sin cascadas: la variable
+    declarada (o asignada en implicita) queda con su tipo declarado
+    (vardecl) o Never (asignacion implicita: subconjunto de todo, no
+    cascada ni en chequeos ni en impresiones)."""
+    k = st["k"]
+    if k == "vardecl":
+        name = st["name"]
+        if name not in CHECK["types"] and name not in CHECK["blocks"][-1]:
+            CHECK["types"][name] = widen(st["type"], aliases)
+            CHECK["mut"][name] = {"change": False, "loop": False,
+                                  "param": False}
+            CHECK["blocks"][-1].add(name)
+            CHECK["locals"].add(name)
+    elif k == "assign":
+        tgt = st["target"]
+        if tgt["k"] == "var":
+            name = tgt["name"]
+            if name not in CHECK["types"] and name not in CHECK["blocks"][-1]:
+                CHECK["types"][name] = t_never()
+                CHECK["mut"][name] = {"change": False, "loop": False,
+                                      "param": False}
+                CHECK["blocks"][-1].add(name)
+                CHECK["locals"].add(name)
+
+
 def check_block(stmts, aliases, statics):
     snap_t = CHECK["types"]
     snap_m = CHECK["mut"]
@@ -1962,9 +1989,17 @@ def check_block(stmts, aliases, statics):
     CHECK["mut"] = dict(snap_m)
     CHECK["blocks"].append(set())
     last_ty = t_none()
+    degraded = False
     try:
         for st in stmts:
-            last_ty = check_stmt(st, aliases, statics)
+            try:
+                last_ty = check_stmt(st, aliases, statics)
+            except StaticError as e:
+                # T-0024 (RFC 0002 §8): todos los errores de la corrida;
+                # se anota y se sigue con la sentencia siguiente.
+                statics.append(e)
+                degraded = True
+                _recover_stmt(st, aliases)
     finally:
         if snap_cs is not None:
             CHECK["cs_end"] = cp_copy_cs(CHECK["cs"])
@@ -1972,7 +2007,7 @@ def check_block(stmts, aliases, statics):
         CHECK["blocks"].pop()
         CHECK["types"] = snap_t
         CHECK["mut"] = snap_m
-    return last_ty
+    return t_never() if degraded else last_ty
 
 
 def path_target_type(tgt, root_ty, aliases):
@@ -6925,8 +6960,10 @@ def run_source(src, filename="program.tino", fetch=None):
     top_exprs = [it for it in items
                  if it["k"] not in ("decl", "fundef")]
     funcs = {}
+    sig_ok = False
     try:
         funcs = pass_signatures(items, aliases, statics)
+        sig_ok = True
     except StaticError as e:
         statics.append(e)
     has_main = "main" in funcs
@@ -6937,8 +6974,9 @@ def run_source(src, filename="program.tino", fetch=None):
             first.get("line", 1), first.get("col", 1), 1,
             help="move the expressions into 'main'"))
 
-    # pase 5: cuerpos de las funciones
-    if not statics:
+    # pase 5: cuerpos de las funciones (T-0024: cada cuerpo se chequea
+    # aunque haya errores previos; el catch es por funcion)
+    if sig_ok:
         for fd in fundefs:
             try:
                 check_fundef(fd, funcs, aliases, statics)
@@ -6947,7 +6985,7 @@ def run_source(src, filename="program.tino", fetch=None):
 
     # pase 6: expresiones del fragmento (solo sin 'main')
     exprs = []
-    if not statics and not has_main:
+    if sig_ok and not has_main:
         CHECK["funcs"] = funcs
         CHECK["types"] = {}
         CHECK["mut"] = {}

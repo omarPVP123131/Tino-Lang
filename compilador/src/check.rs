@@ -2116,13 +2116,16 @@ impl<'a> Checker<'a> {
         let snap_cs = env.cs.clone();
         env.push_block();
         let mut last_ty = Ty::None_;
-        let mut res = Ok(());
+        let mut degraded = false;
         for st in stmts {
             match self.check_stmt(st, env, statics) {
                 Ok(t) => last_ty = t,
                 Err(err) => {
-                    res = Err(err);
-                    break;
+                    // T-0024 (RFC 0002 §8): todos los errores de la
+                    // corrida; se anota y se sigue con la siguiente.
+                    statics.push(err);
+                    degraded = true;
+                    self.recover_stmt(st, env);
                 }
             }
         }
@@ -2134,8 +2137,30 @@ impl<'a> Checker<'a> {
             env.cs_end = env.cs.clone();
             env.cs = snap_cs;
         }
-        res?;
-        Ok(last_ty)
+        Ok(if degraded { Ty::Never } else { last_ty })
+    }
+
+    /// T-0024: tras un error de sentencia, el entorno queda usable
+    /// para seguir sin cascadas (espejo de _recover_stmt del espec).
+    fn recover_stmt(&self, st: &Node, env: &mut Scope) {
+        match &st.kind {
+            Kind::VarDecl { name, ty, .. } => {
+                if !env.types.contains_key(name)
+                    && !env.in_current_block(name)
+                {
+                    env.declare(name, widen(ty, self.aliases), Mut::default());
+                }
+            }
+            Kind::Assign { name, path, .. } => {
+                if path.is_empty()
+                    && !env.types.contains_key(name)
+                    && !env.in_current_block(name)
+                {
+                    env.declare(name, Ty::Never, Mut::default());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn check_stmt(
@@ -3844,8 +3869,9 @@ fn run_items(
         statics.push(err);
     }
 
-    // pase 5: cuerpos de las funciones
-    if statics.is_empty() {
+    // pase 5: cuerpos de las funciones (T-0024: con firmas validas se
+    // chequean siempre; el catch es por funcion)
+    {
         if let Some(funcs) = &funcs {
             for (idx, it) in items.iter().enumerate() {
                 if let Item::Fundef {
@@ -3871,7 +3897,7 @@ fn run_items(
 
     // pase 6: expresiones del fragmento (solo sin 'main')
     let mut exprs: Vec<Node> = Vec::new();
-    if statics.is_empty() && !has_main {
+    if funcs.is_some() && !has_main {
         let mut env = Scope::empty();
         env.push_block();
         env.cs = Some(Cs::new());
