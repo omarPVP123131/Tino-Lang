@@ -574,6 +574,53 @@ class TestGuardasLista(RustBase):
         self.assertEqual((rc_c, err_c), (rc_s, err_s))
 
 
+
+class TestMapasT0003(RustBase):
+    """T-0003: mapas en el compilador (paridad con el interprete)."""
+
+    def test_print_y_acceso(self):
+        src = self.escribir("m1.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1, "b": 2]\n'
+            '    print(m)\n'
+            '    print(m["a"])\n'
+            '    print(m["z"])\n'
+            '    print(m.len)\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '["a": 1, "b": 2]\n1\nnone\n2\n'), err)
+
+    def test_copia_y_reubicacion(self):
+        src = self.escribir("m2.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1]\n'
+            '    n = m\n'
+            '    m["b"] = 2\n'
+            '    m["c"] = 3\n'
+            '    print(m)\n'
+            '    print(n)\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '["a": 1, "b": 2, "c": 3]\n["a": 1]\n'), err)
+
+    def test_each_e_igualdad(self):
+        src = self.escribir("m3.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1, "b": 2]\n'
+            '    each k in m\n'
+            '        print(k)\n'
+            '    print(m == ["b": 2, "a": 1])\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '"a"\n"b"\ntrue\n'), err)
+
+    def test_campo_de_llave_ausente(self):
+        src = self.escribir("m4.tino", (
+            'P = (x: Int)\n'
+            'main(): none\n'
+            '    m: [Text: P] = ["a": P(x: 1)]\n'
+            '    m["z"].x = 9\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual(rc, 1, err)
+        self.assertIn("field access needs a struct (line 4)", err)
+
 class TestMultiplesErrores(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 

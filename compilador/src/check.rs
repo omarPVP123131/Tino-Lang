@@ -217,7 +217,15 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         }
         Ty::None_ => true,
         Ty::List(e, ..) => printable_arg(&e, aliases),
+        Ty::Map(k, v, ..) => {
+            printable_arg(&k, aliases) && printable_arg(&v, aliases)
+        }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
+        // `T or none` se imprime despachando por el centinela
+        Ty::Union(a, b) => {
+            (matches!(b.as_ref(), Ty::None_) && printable_arg(&a, aliases))
+                || (matches!(a.as_ref(), Ty::None_) && printable_arg(&b, aliases))
+        }
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,
     }
@@ -3995,7 +4003,7 @@ impl<'a> Checker<'a> {
                         "field access needs a struct",
                     ));
                 }
-                TargetStep::Index { idx: node, line: il, col: ic } => {
+                TargetStep::Index { idx: node, line: il, col: ic, is_map } => {
                     let ti = self.check_expr(node, env, statics)?;
                     match &tares {
                         Ty::List(elem, ..) => {
@@ -4017,6 +4025,7 @@ impl<'a> Checker<'a> {
                             ty = (**elem).clone();
                         }
                         Ty::Map(k, v, ..) => {
+                            is_map.set(true);
                             match subset3(&ti, k, self.aliases) {
                                 Trit::No => {
                                     return Err(type_mismatch(

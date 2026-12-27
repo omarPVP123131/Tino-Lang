@@ -61,7 +61,13 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub enum TargetStep {
     Field { name: String, idx: Cell<i32>, line: usize, col: usize },
-    Index { idx: Box<Node>, line: usize, col: usize },
+    Index {
+        idx: Box<Node>,
+        line: usize,
+        col: usize,
+        /// marcado por check: el contenedor es un mapa (codegen)
+        is_map: std::cell::Cell<bool>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -766,6 +772,7 @@ impl<'a> Parser<'a> {
                             idx: Box::new(idx),
                             line: bt.line,
                             col: bt.col,
+                            is_map: std::cell::Cell::new(false),
                         });
                     } else {
                         break;
