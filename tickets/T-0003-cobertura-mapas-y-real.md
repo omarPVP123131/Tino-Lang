@@ -56,3 +56,5 @@ rc 2 honesto.
 
 Pruebas: `test_regresion_rust.py::TestRealT0003` (diez programas
 de paridad espec↔compilado); suite completa verde.
+
+Cerrado en `e6ea448`.
