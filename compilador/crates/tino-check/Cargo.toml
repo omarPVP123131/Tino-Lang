@@ -1,0 +1,8 @@
+[package]
+name = "tino-check"
+version = "0.1.0"
+edition = "2021"
+description = "Chequeador y demostrador de contratos/certificados Tino"
+
+[dependencies]
+tino-syntax = { path = "../tino-syntax" }

@@ -1,10 +1,10 @@
 //! Chequeo del RFC 0002 — reglas Lit/Var/Sub/Check/Error con todos los
 //! errores por corrida (seccion 8) y mensajes identicos a spec/tino_spec.py.
 
-use crate::parser::{Item, Kind, Lit, Node, TargetStep};
+use tino_syntax::parser::{Item, Kind, Lit, Node, TargetStep};
 use crate::contract::{self, Cs};
 pub use tino_syntax::diag::{render, StaticError};
-use crate::types::{
+use tino_syntax::types::{
     self, choose_size, render as render_ty, resolve, subset3, Aliases, Trit, Ty,
 };
 use std::collections::{HashMap, HashSet};
@@ -46,7 +46,7 @@ pub struct Mut {
 /// Firma de una funcion para llamadas y valores funcion.
 #[derive(Clone)]
 pub struct FnInfo {
-    pub params: Vec<crate::parser::Param>,
+    pub params: Vec<tino_syntax::parser::Param>,
     pub ret: Ty,
     pub builtin_print: bool,
     pub builtin_conc: Option<String>,
@@ -71,7 +71,7 @@ pub struct Scope {
     pub refs: HashSet<String>,
     pub funcs: HashMap<String, FnInfo>,
     /// firmas de variables locales que valen funciones (literales)
-    pub local_sigs: HashMap<String, Vec<crate::parser::Param>>,
+    pub local_sigs: HashMap<String, Vec<tino_syntax::parser::Param>>,
     /// RFC 0005: estado de flujo del demostrador (None fuera de funcion o
     /// en la validacion de clausulas)
     pub cs: Option<Cs>,
@@ -1098,7 +1098,7 @@ impl<'a> Checker<'a> {
                         let mut err = StaticError::new(
                             format!(
                                 "the compiler cannot print a value of type {} yet",
-                                crate::types::render(&ta, self.aliases, false)
+                                tino_syntax::types::render(&ta, self.aliases, false)
                             ),
                             a.line, a.col, 1,
                         );
@@ -1161,7 +1161,7 @@ impl<'a> Checker<'a> {
             return Err(err);
         }
         // firmas para el emparejamiento de 'change'
-        let sig: Option<Vec<crate::parser::Param>> =
+        let sig: Option<Vec<tino_syntax::parser::Param>> =
             if let Kind::Var(n) = &f.kind {
                 env.local_sigs.get(n).cloned()
                     .or_else(|| env.funcs.get(n)
@@ -1636,7 +1636,7 @@ impl<'a> Checker<'a> {
     fn check_fnlit(
         &self,
         e: &Node,
-        params: &[crate::parser::Param],
+        params: &[tino_syntax::parser::Param],
         ret: Option<&Ty>,
         body: &[Node],
         env: &mut Scope,
@@ -1976,7 +1976,7 @@ impl<'a> Checker<'a> {
     fn check_fundef(
         &self,
         name: &str,
-        params: &[crate::parser::Param],
+        params: &[tino_syntax::parser::Param],
         ret: Option<&Ty>,
         body: &[Node],
         funcs: &HashMap<String, FnInfo>,
@@ -2969,7 +2969,7 @@ fn mv_use(
 }
 
 fn mv_function(
-    params: &[crate::parser::Param],
+    params: &[tino_syntax::parser::Param],
     body: &[Node],
     cap_env: &HashMap<String, Ty>,
     funcs: &HashMap<String, FnInfo>,
@@ -3215,7 +3215,7 @@ fn mv_each(
 
 fn mv_cases(
     scrut: &Node,
-    arms: &[crate::parser::CaseArm],
+    arms: &[tino_syntax::parser::CaseArm],
     other: &Option<Vec<Node>>,
     env: &mut HashMap<String, Ty>,
     moved: &mut HashSet<String>,
@@ -3323,7 +3323,7 @@ fn mv_find_var_node(n: &Node, name: &str) -> Option<(usize, usize)> {
 
 fn mv_fnlit(
     e: &Node,
-    params: &[crate::parser::Param],
+    params: &[tino_syntax::parser::Param],
     body: &[Node],
     env: &mut HashMap<String, Ty>,
     moved: &mut HashSet<String>,
@@ -3751,7 +3751,7 @@ pub struct Checked {
 
 pub fn run(src: &str) -> Checked {
     let mut statics: Vec<StaticError> = Vec::new();
-    let items = match crate::parser::parse(src) {
+    let items = match tino_syntax::parser::parse(src) {
         Ok(items) => items,
         Err(e) => {
             statics.push(e);
@@ -3936,14 +3936,14 @@ impl<'a> Checker<'a> {
     /// posicion del paso anterior para los errores de tipo.
     fn path_target_type(
         &self,
-        path: &[crate::parser::TargetStep],
+        path: &[tino_syntax::parser::TargetStep],
         root: &Ty,
         line: usize,
         col: usize,
         env: &mut Scope,
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
-        use crate::parser::TargetStep;
+        use tino_syntax::parser::TargetStep;
         let mut ty = root.clone();
         let mut prev_col = col;
         for step in path {

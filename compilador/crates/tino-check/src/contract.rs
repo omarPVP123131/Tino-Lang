@@ -6,8 +6,8 @@
 
 use crate::check::{widen, FnInfo, Scope};
 use tino_syntax::diag::StaticError;
-use crate::parser::{Kind, Lit, Node, Param, TargetStep};
-use crate::types::{resolve, subset3, Aliases, Trit, Ty};
+use tino_syntax::parser::{Kind, Lit, Node, Param, TargetStep};
+use tino_syntax::types::{resolve, subset3, Aliases, Trit, Ty};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -2103,7 +2103,7 @@ pub fn cert_build(src: &[u8], target: Option<&[u8]>) -> Result<String, (i64, i64
             .push(i);
     }
     let tgt = match target {
-        Some(b) => crate::sha256::sha256_hex(b),
+        Some(b) => tino_syntax::sha256::sha256_hex(b),
         None => "none".to_string(),
     };
     let modules: Option<Vec<String>> =
@@ -2114,7 +2114,7 @@ pub fn cert_build(src: &[u8], target: Option<&[u8]>) -> Result<String, (i64, i64
         } else {
             "TINO-CERT-1".to_string()
         },
-        format!("source-sha256 {}", crate::sha256::sha256_hex(src)),
+        format!("source-sha256 {}", tino_syntax::sha256::sha256_hex(src)),
         format!("target-sha256 {tgt}"),
     ];
     if let Some(mods) = &modules {

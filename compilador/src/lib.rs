@@ -5,9 +5,8 @@
 //! (`check`), el demostrador (`contract`) ni el generador de código
 //! (`codegen`), para no compartir la confianza con el productor.
 
-pub mod check;
 pub mod codegen;
-pub mod contract;
+pub use tino_check::{check, contract};
 // El frente vive en el crate `tino-syntax`; se re-exporta para
 // no romper rutas (`tino::parser`, ...) de consumidores actuales.
 pub use tino_syntax::{lexer, parser, sha256, types};

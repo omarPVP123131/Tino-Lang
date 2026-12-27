@@ -6,6 +6,14 @@ version = 4
 name = "tino"
 version = "0.1.0"
 dependencies = [
+ "tino-check",
+ "tino-syntax",
+]
+
+[[package]]
+name = "tino-check"
+version = "0.1.0"
+dependencies = [
  "tino-syntax",
 ]
 

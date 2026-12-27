@@ -6,6 +6,7 @@ description = "Tino compiler — RFC 0002 fragment, x86-64 Linux, zero dependenc
 
 [dependencies]
 tino-syntax = { path = "crates/tino-syntax" }
+tino-check = { path = "crates/tino-check" }
 
 [profile.dev]
 debug = false
