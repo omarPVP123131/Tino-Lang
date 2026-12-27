@@ -621,6 +621,19 @@ class TestMapasT0003(RustBase):
         self.assertEqual(rc, 1, err)
         self.assertIn("field access needs a struct (line 4)", err)
 
+    def test_parametro_inmutable_ancla_ultimo_paso(self):
+        archivos = {"main.tino": (
+            'f(m: [Text: Int]): none\n'
+            '    m["b"] = 2\n\n'
+            'main(): none\n'
+            '    f(["a": 1])\n')}
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        self.assertEqual(rc_c, 2, err_c)
+        self.assertEqual(rc_s, 2, err_s)
+        self.assertEqual(err_c, err_s)
+        self.assertIn(":2:6", err_c)
+
 class TestMultiplesErrores(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 

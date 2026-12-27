@@ -2239,10 +2239,19 @@ impl<'a> Checker<'a> {
                 if env.types.contains_key(name) {
                     let mi = env.muts.get(name).cloned()
                         .unwrap_or_default();
+                    // ancla: inicio del ultimo paso del camino (si lo
+                    // hay) o la raiz; el ancho es el largo del nombre
+                    let (aline, acol) = match path.last() {
+                        Some(TargetStep::Field { line, col, .. })
+                        | Some(TargetStep::Index { line, col, .. }) => {
+                            (*line, *col)
+                        }
+                        None => (st.line, st.col),
+                    };
                     if mi.param && !mi.change {
                         let mut err = StaticError::new(
                             format!("cannot assign to immutable parameter '{name}'"),
-                            st.line, st.col, name.len(),
+                            aline, acol, name.len(),
                         );
                         err.help = Some(format!(
                             "declare it as 'change {name}: T' to allow assignment"));
@@ -2251,7 +2260,7 @@ impl<'a> Checker<'a> {
                     if mi.loop_ {
                         let mut err = StaticError::new(
                             format!("cannot assign to loop variable '{name}'"),
-                            st.line, st.col, name.len(),
+                            aline, acol, name.len(),
                         );
                         err.help = Some(
                             "use a variable declared before the loop"
