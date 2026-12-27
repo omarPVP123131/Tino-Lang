@@ -10,6 +10,8 @@ Identificadores en ingles, comentarios en espanol (P8). Sin dependencias: solo l
 biblioteca estandar de Python. Codigos de salida: 0 ok, 1 fallo en ejecucion,
 2 errores estaticos.
 """
+import hashlib
+import os
 import sys
 import threading
 from collections import deque
@@ -49,6 +51,9 @@ NONE_VALUE = object()
 CONC_BUILTINS = frozenset(("spawn", "channel", "send", "recv",
                            "shared", "permit", "reclaim", "get",
                            "set"))
+# RFC 0008: palabras de biblioteca = concurrencia (0007) + biblioteca
+# general (push/read/save/text), mismas reglas de sombreado.
+LIB_BUILTINS = CONC_BUILTINS | {"push", "read", "save", "text"}
 
 
 class Atom:
@@ -76,11 +81,36 @@ class StructVal:
                 and self.fields == other.fields)
 
 
+# Contexto del archivo que se esta analizando/chequeando, para que los
+# errores de varios archivos (RFC 0008) se lean con su ruta y sus lineas.
+_ERR_FILE = None
+_ERR_LINES = None
+_FILE_LINES = {}
+
+
+def _err_set(display, text):
+    global _ERR_FILE, _ERR_LINES
+    _ERR_FILE = display
+    _ERR_LINES = _FILE_LINES.get(display)
+    if _ERR_LINES is None and text is not None:
+        _ERR_LINES = text.split("\n")
+        _FILE_LINES[display] = _ERR_LINES
+
+
+def _err_context(node):
+    global _ERR_FILE, _ERR_LINES
+    f = node.get("file") if isinstance(node, dict) else None
+    _ERR_FILE = f
+    _ERR_LINES = _FILE_LINES.get(f) if f else None
+
+
 class StaticError(Exception):
     def __init__(self, msg, line, col, length=1, note=None, help=None):
         super().__init__(msg)
         self.msg, self.line, self.col, self.length = msg, line, col, length
         self.note, self.help = note, help
+        self.file = _ERR_FILE
+        self.src_lines = _ERR_LINES
 
 
 class RuntimeFail(Exception):
@@ -353,7 +383,13 @@ class Parser:
                 raise StaticError("unexpected dedent", t[2], t[3], 1)
             if t[0] == "indent":
                 raise StaticError("unexpected indentation", t[2], t[3], 1)
-            if (t[0] == "id" and self.peek(1)[0] == "op"
+            if t[0] == "id" and t[1] == "use" and self.peek(1)[0] == "text":
+                utok = self.next()
+                ptok = self.next()
+                items.append(_node("use", utok[2], path=ptok[1],
+                                   col=utok[3]))
+                self.expect_end()
+            elif (t[0] == "id" and self.peek(1)[0] == "op"
                     and self.peek(1)[1] == "(" and self._fundef_ahead()):
                 items.append(self.parse_fundef())
             elif (t[0] == "id" and t[1] == "return"
@@ -580,6 +616,10 @@ class Parser:
                     t[2], t[3], len(w),
                     help="contracts cannot appear in a body, and anonymous "
                          "functions cannot have contracts")
+            if w == "use" and self.peek(1)[0] == "text":
+                raise StaticError(
+                    "'use' only at top level", t[2], t[3], 3,
+                    help="move the 'use' to the top of the file")
             if w == "spawn" and (self.peek(1)[0] == "id" or
                                  (self.peek(1)[0] == "op"
                                   and self.peek(1)[1] == "(")):
@@ -1755,6 +1795,7 @@ def pass_signatures(items, aliases, statics):
         if it["k"] != "fundef":
             continue
         name = it["name"]
+        _err_context(it)
         if name in funcs:
             raise StaticError(f"function '{name}' is already defined",
                               it["line"], it["col"], len(name),
@@ -1771,6 +1812,9 @@ def pass_signatures(items, aliases, statics):
     if "print" not in funcs:
         funcs["print"] = {"builtin": "print"}
     for _bn in CONC_BUILTINS:
+        if _bn not in funcs:
+            funcs[_bn] = {"builtin": _bn}
+    for _bn in ("push", "read", "save", "text"):
         if _bn not in funcs:
             funcs[_bn] = {"builtin": _bn}
     if "main" in funcs:
@@ -1790,6 +1834,7 @@ def pass_signatures(items, aliases, statics):
 
 
 def check_fundef(fd, funcs, aliases, statics):
+    _err_context(fd)
     snap = ck_save()
     CHECK["types"] = {}
     CHECK["mut"] = {}
@@ -2519,6 +2564,74 @@ def check_conc_call(name, e, aliases, statics):
     raise AssertionError(name)
 
 
+def check_lib_call(name, e, aliases, statics):
+    """Palabras de biblioteca generales (RFC 0008, seccion 2)."""
+    for _a in e["args"]:
+        if _a.get("change_arg"):
+            raise StaticError(
+                f"'{name}' does not accept 'change' arguments",
+                _a.get("line", e["line"]), _a.get("col", e["col"]), 1)
+    args = e["args"]
+    textt = t_base("Text")
+    bytest = t_base("Bytes")
+    if name == "push":
+        _conc_arity(name, e, 2)
+        ta = check_expr(args[0], aliases, CHECK["types"], statics)
+        r = resolve(ta, aliases)
+        if r["k"] == "list":
+            elem = r["elem"]
+        elif r["k"] == "any":
+            elem = t_any()
+            args[0]["guard"] = {"k": "list", "elem": t_any()}
+        else:
+            raise type_mismatch(args[0], ta, {"k": "list", "elem": t_any()},
+                                aliases, "'push' needs a list")
+        tv = check_expr(args[1], aliases, CHECK["types"], statics)
+        if subset3(tv, elem, aliases) == "yes":
+            out_elem = elem
+        else:
+            out_elem = t_union(elem, tv)
+        return {"k": "list", "elem": out_elem}
+    if name == "read":
+        _conc_arity(name, e, 1)
+        ta = check_expr(args[0], aliases, CHECK["types"], statics)
+        rr = subset3(ta, textt, aliases)
+        if rr == "no":
+            raise type_mismatch(args[0], ta, textt, aliases,
+                                "'read' needs a Text path")
+        if rr == "unknown":
+            args[0]["guard"] = textt
+        return bytest
+    if name == "save":
+        _conc_arity(name, e, 2)
+        ta = check_expr(args[0], aliases, CHECK["types"], statics)
+        rr = subset3(ta, textt, aliases)
+        if rr == "no":
+            raise type_mismatch(args[0], ta, textt, aliases,
+                                "'save' needs a Text path")
+        if rr == "unknown":
+            args[0]["guard"] = textt
+        tv = check_expr(args[1], aliases, CHECK["types"], statics)
+        rr = subset3(tv, bytest, aliases)
+        if rr == "no":
+            raise type_mismatch(args[1], tv, bytest, aliases,
+                                "'save' needs Bytes data")
+        if rr == "unknown":
+            args[1]["guard"] = bytest
+        return t_none()
+    if name == "text":
+        _conc_arity(name, e, 1)
+        ta = check_expr(args[0], aliases, CHECK["types"], statics)
+        rr = subset3(ta, bytest, aliases)
+        if rr == "no":
+            raise type_mismatch(args[0], ta, bytest, aliases,
+                                "'text' needs Bytes")
+        if rr == "unknown":
+            args[0]["guard"] = bytest
+        return textt
+    raise AssertionError(name)
+
+
 def check_call(e, aliases, statics, site_kind="call"):
     contracted_fd = None
     tf = None
@@ -2549,9 +2662,11 @@ def check_call(e, aliases, statics, site_kind="call"):
                     help="call it first or pass a value")
         return t_none()
     _bf = rf.get("builtin")
-    if _bf is not None and _bf != "print" and _bf in CONC_BUILTINS \
+    if _bf is not None and _bf != "print" and _bf in LIB_BUILTINS \
             and e["f"].get("k") == "var" and e["f"]["name"] == _bf:
-        return check_conc_call(_bf, e, aliases, statics)
+        if _bf in CONC_BUILTINS:
+            return check_conc_call(_bf, e, aliases, statics)
+        return check_lib_call(_bf, e, aliases, statics)
     args_t = rf["args"]
     fname = (e["f"]["name"] if e["f"].get("k") == "var" else "function")
     if len(e["args"]) != len(args_t):
@@ -4056,6 +4171,7 @@ _CERT_SITES = []
 _CERT_ENTRIES = []
 _CERT_CTX = []
 _CERT_TEXT = None
+_CERT_MODULES = None
 _CERT_I128 = (1 << 127) - 1
 
 
@@ -4534,10 +4650,19 @@ def _cert_build(src_bytes):
     for e in _uniq:
         sites.setdefault(e["site"], []).append(e)
     keys = sorted(sites.keys(), key=lambda k: (k[2], k[3], k[0], k[1]))
-    lines = ["TINO-CERT-1",
-             f"source-sha256 {hashlib.sha256(src_bytes).hexdigest()}",
-             "target-sha256 none",
-             f"entries {len(_uniq)}"]
+    if _CERT_MODULES:
+        lines = ["TINO-CERT-2",
+                 f"source-sha256 {hashlib.sha256(src_bytes).hexdigest()}",
+                 "target-sha256 none",
+                 f"modules {len(_CERT_MODULES)}"]
+        for _k, _h in enumerate(_CERT_MODULES, 1):
+            lines.append(f"module {_k} {_h}")
+        lines.append(f"entries {len(_uniq)}")
+    else:
+        lines = ["TINO-CERT-1",
+                 f"source-sha256 {hashlib.sha256(src_bytes).hexdigest()}",
+                 "target-sha256 none",
+                 f"entries {len(_uniq)}"]
     n = 0
     for k in keys:
         kind, name, ln, col = k
@@ -5499,6 +5624,7 @@ def cp_solve_result_bounds(fd, aliases):
 
 
 def cp_validate_contracts(fd, funcs, aliases):
+    _err_context(fd)
     params = {p["name"]: (p["type"], p["change"]) for p in fd["params"]}
     ret_t = fd["ret"] if fd["ret"] is not None else t_none()
 
@@ -5945,7 +6071,7 @@ def _run_scheduler(main_fn):
         _CUR_TASK = None
 
 
-def _eval_conc_builtin(name, e, env, aliases):
+def _eval_lib_builtin(name, e, env, aliases):
     line = e.get("line", 1)
     vals = [eval_node(a, env, aliases)[0] for a in e["args"]]
     if name == "channel":
@@ -5968,17 +6094,44 @@ def _eval_conc_builtin(name, e, env, aliases):
     if name == "set":
         vals[0].block.value = cpy(vals[1])
         return NONE_VALUE
+    if name == "push":
+        xs = vals[0]
+        if not isinstance(xs, list):
+            raise RuntimeFail(
+                f"value {fmt(xs)} does not fit [Any] (line {line})")
+        return xs + [vals[1]]
+    if name == "read":
+        try:
+            with open(vals[0], "rb") as fh:
+                return fh.read()
+        except OSError:
+            raise RuntimeFail(f"cannot read '{vals[0]}' (line {line})")
+    if name == "save":
+        try:
+            with open(vals[0], "wb") as fh:
+                fh.write(vals[1])
+        except OSError:
+            raise RuntimeFail(f"cannot write '{vals[0]}' (line {line})")
+        return NONE_VALUE
+    if name == "text":
+        try:
+            return vals[0].decode("utf-8")
+        except UnicodeDecodeError:
+            raise RuntimeFail(f"invalid UTF-8 (line {line})")
     raise AssertionError(name)
+
+
+_eval_conc_builtin = _eval_lib_builtin
 
 
 def eval_call(e, env, aliases):
     _f = e["f"]
     if _f.get("k") == "var":
         _nm = _f["name"]
-        if _nm in CONC_BUILTINS and _nm not in env:
+        if _nm in LIB_BUILTINS and _nm not in env:
             _fd = FUNCS.get(_nm)
             if isinstance(_fd, dict) and _fd.get("builtin") == _nm:
-                return _eval_conc_builtin(_nm, e, env, aliases)
+                return _eval_lib_builtin(_nm, e, env, aliases)
     callee, _ = eval_node(e["f"], env, aliases)
     line = e.get("line", 1)
     args = [eval_node(a, env, aliases)[0] for a in e["args"]]
@@ -6531,8 +6684,103 @@ def collect_atoms(aliases):
     return found
 
 
-def run_source(src, filename="program.tino"):
-    global ATOMS
+
+# ---------------------------------------------------------------- modulos (RFC 0008)
+
+def _fs_fetch(written, importer_display):
+    """fetch de modulos desde disco: (clave canonica, display, bytes)."""
+    joined = os.path.normpath(os.path.join(
+        os.path.dirname(importer_display), written))
+    with open(joined, "rb") as fh:
+        raw = fh.read()
+    return os.path.realpath(joined), joined, raw
+
+
+def _tag_file(o, disp):
+    if isinstance(o, dict):
+        if "line" in o:
+            o["file"] = disp
+        for v in o.values():
+            _tag_file(v, disp)
+    elif isinstance(o, (list, tuple)):
+        for x in o:
+            _tag_file(x, disp)
+
+
+def _expand(main_display, main_src, fetch):
+    """Carga el programa principal y sus modulos (DFS en profundidad,
+    deduplicado por clave canonica; los ciclos terminan por el conjunto
+    de visitados). Devuelve (items_expandidos, archivos) con
+    archivos = [(display, texto)] en orden de carga, el principal
+    primero. Un modulo solo puede aportar declaraciones."""
+    files = []
+    parsed = []
+    index = {}
+
+    def load(display, raw, key):
+        idx = len(files)
+        files.append((display, raw if isinstance(raw, str) else None))
+        index[key] = idx
+        if isinstance(raw, bytes):
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as ex:
+                files[idx] = (display,
+                              raw.decode("utf-8", errors="replace"))
+                _FILE_LINES[display] = files[idx][1].split("\n")
+                line = raw[:ex.start].count(b"\n") + 1
+                nl = raw.rfind(b"\n", 0, ex.start)
+                _err_set(display, None)
+                raise StaticError(
+                    "source is not valid UTF-8", line, ex.start - nl, 1,
+                    note=f"invalid byte 0x{raw[ex.start]:02x}",
+                    help="Tino source must be UTF-8 encoded "
+                         "(RFC 0002, section 2)")
+            files[idx] = (display, text)
+            raw = text
+        _FILE_LINES[display] = raw.split("\n")
+        _err_set(display, raw)
+        items = Parser(tokenize(raw)).parse_program()
+        parsed.append(items)
+        for it in items:
+            if it["k"] != "use":
+                continue
+            try:
+                k2, disp2, raw2 = fetch(it["path"], display)
+            except Exception:
+                _err_set(display, raw)
+                raise StaticError(
+                    f"cannot read module '{it['path']}'", it["line"],
+                    it.get("col", 1), len(it["path"]) + 6,
+                    help="check the path relative to this file")
+            if k2 not in index:
+                load(disp2, raw2, k2)
+        return idx
+
+    load(main_display, main_src, ("__main__", main_display))
+    items_all = []
+    for idx, (disp, text) in enumerate(files):
+        for it in parsed[idx]:
+            _tag_file(it, disp)
+        if idx == 0:
+            items_all.extend(it for it in parsed[0] if it["k"] != "use")
+        else:
+            _err_set(disp, text)
+            for it in parsed[idx]:
+                if it["k"] == "use":
+                    continue
+                if it["k"] not in ("fundef", "decl") or (
+                        it["k"] == "fundef" and it.get("name") == "main"):
+                    raise StaticError(
+                        "only declarations may be imported", it["line"],
+                        it.get("col", 1), 1,
+                        help="a module file holds only declarations; "
+                             "move the statements into a function")
+                items_all.append(it)
+    return items_all, files
+
+def run_source(src, filename="program.tino", fetch=None):
+    global ATOMS, _CERT_MODULES
     if isinstance(src, bytes):
         try:
             src = src.decode("utf-8")
@@ -6547,13 +6795,18 @@ def run_source(src, filename="program.tino"):
                 help="Tino source must be UTF-8 encoded (RFC 0002, section 2)")
             return [], [render_static(err, filename, disp)], [], 2
     src_lines = src.split("\n")
+    _FILE_LINES.clear()
+    _FILE_LINES[filename] = src_lines
+    _err_set(filename, src)
+    _CERT_MODULES = None
     if _CERT_ON:
         _cert_begin()
     statics = []
     items = []
+    _loaded_files = [(filename, src)]
     try:
-        toks = tokenize(src)
-        items = Parser(toks).parse_program()
+        items, _loaded_files = _expand(
+            filename, src, fetch if fetch is not None else _fs_fetch)
     except StaticError as e:
         statics.append(e)
 
@@ -6561,6 +6814,7 @@ def run_source(src, filename="program.tino"):
     # pase 1: registrar todos los nombres de tipo (permite referencias hacia adelante)
     for it in items:
         if it["k"] == "decl":
+            _err_context(it)
             if it["name"] in aliases:
                 statics.append(StaticError(
                     f"type '{it['name']}' is already defined", it["line"],
@@ -6574,6 +6828,7 @@ def run_source(src, filename="program.tino"):
     # pase 3: validar los tipos declarados (y sus predicados where)
     for it in items:
         if it["k"] == "decl":
+            _err_context(it)
             try:
                 check_type(it["type"], aliases, statics)
             except StaticError as e:
@@ -6620,6 +6875,7 @@ def run_source(src, filename="program.tino"):
         CHECK["fn"] = None
         CHECK["cs_end"] = None
         for it in top_exprs:
+            _err_context(it)
             try:
                 it["ty"] = check_expr(it, aliases, {}, statics)
                 exprs.append(it)
@@ -6628,13 +6884,19 @@ def run_source(src, filename="program.tino"):
 
     if not statics and _CERT_ON:
         try:
+            if len(_loaded_files) > 1:
+                _CERT_MODULES = [
+                    hashlib.sha256(t.encode("utf-8")).hexdigest()
+                    for _d, t in _loaded_files[1:]]
             _cert_build(src.encode("utf-8") if isinstance(src, str)
                         else src)
         except StaticError as e:
             statics.append(e)
 
     if statics:
-        rendered = [render_static(e, filename, src_lines) for e in statics]
+        rendered = [render_static(e, e.file or filename,
+                                  e.src_lines or src_lines)
+                    for e in statics]
         return [], rendered, [], 2
 
     # ejecucion (RFC 0003): 'main' manda; sin 'main', el fragmento imprime
@@ -6697,7 +6959,8 @@ def main(argv):
                   file=sys.stderr)
             return 1
         reason = tino_verifier.verify(
-            cert_b.decode("utf-8", errors="replace"), src, None)
+            cert_b.decode("utf-8", errors="replace"), src, None,
+            loader=_fs_fetch, source_name=path)
         if reason is not None:
             print(f"error: certificate does not verify: {reason}",
                   file=sys.stderr)

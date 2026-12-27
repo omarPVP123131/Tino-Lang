@@ -28,7 +28,7 @@ use "utilidades.tino"
 - `use` solo vale en el primer nivel. Dentro de una función o un bloque es error estático.
 - **Qué se importa:** las declaraciones de primer nivel del módulo destino —definiciones de función, alias de tipo y declaraciones de struct— y, transitivamente, las de los módulos que él importa. Las funciones importadas son funciones normales: llamables por nombre, con sus contratos obligando (0005) y lanzables con `spawn` (0007).
 - **Qué no puede tener un módulo:** sentencias de primer nivel ejecutables (un módulo no es un programa: si el archivo destino tiene expresiones sueltas de primer nivel o un `main`, importarlo es error estático). El programa principal es el único con `main`.
-- **Colisiones:** importar un nombre ya definido —por el propio archivo o por otro módulo— es error estático (`duplicate definition '<x>'`). Sin sombreado entre archivos: dos definiciones del mismo nombre harían ambiguo todo sitio del certificado.
+- **Colisiones:** importar un nombre ya definido —por el propio archivo o por otro módulo— es error estático, con los mensajes de duplicado que el chequeador ya usa en un solo archivo (`function '<x>' is already defined`, `type '<x>' is already defined`). Sin sombreado entre archivos: dos definiciones del mismo nombre harían ambiguo todo sitio del certificado.
 - **Ciclos:** permitidos. Cargar no ejecuta nada, así que no hay orden de inicialización que un ciclo pueda romper —igual que la recursión mutua entre funciones de un mismo programa, que ya funciona—. El cargador recorre el grafo de `use` con un conjunto de visitados: cada archivo se indexa una vez (orden de carga en §3) y el recorrido termina siempre. La expansión es un conjunto de archivos, no una secuencia con efectos.
 - **Sin ejecución al cargar:** importar no ejecuta nada del módulo. No hay inicializadores de módulo ni efectos al cargar: el orden de carga solo fija el índice de cada archivo en el certificado (§3), no una semántica observable.
 
@@ -38,7 +38,7 @@ Palabras de biblioteca, misma regla que `print` y las primitivas del 0007: si el
 
 | Palabra | Uso | Observación |
 |---|---|---|
-| `push(xs, v)` | `[T]` | devuelve `xs` con `v` añadido al final; `xs: [T]` y `v ⊆ T` (un lineal no puede entrar, como en un literal, 0007 §4) |
+| `push(xs, v)` | `[T]` | devuelve `xs` con `v` añadido al final; si `xs: [T]` y `v ⊆ T` el resultado es `[T]`, y en general el elemento se ensancha a `T ∪ tipo(v)` (como en un literal); un lineal no puede entrar en una lista de elemento declarado no lineal (0007 §4) |
 | `read(ruta)` | `Bytes` | lee el archivo completo, crudo; error de ejecución si no existe o no se puede leer |
 | `text(b)` | `Text` | valida UTF-8: error de ejecución si los bytes no son UTF-8 válido (la regla del 0002, defecto 4, sin `?` silenciosos) |
 | `save(ruta, datos)` | `none` | escribe `datos: Bytes` (crea o reemplaza); error de ejecución si no se puede escribir — nunca un `true` falso |
@@ -83,7 +83,7 @@ Estáticos (salida 2, estilo rustc):
 |---|---|
 | `cannot read module '<ruta>'` | el archivo de un `use` no existe o no se puede leer |
 | `only declarations may be imported` | el módulo destino tiene sentencias sueltas o un `main` |
-| `duplicate definition '<x>'` | colisión de nombres tras importar (§1) |
+| `function '<x>' is already defined` / `type '<x>' is already defined` | colisión de nombres tras importar (§1); son los mensajes de duplicado del chequeador de un solo archivo |
 | `'use' only at top level` | `use` dentro de una función o bloque |
 | `'push' needs a list` / tipos de `read`/`save`/`text` | argumentos de tipo incorrecto (§2) |
 

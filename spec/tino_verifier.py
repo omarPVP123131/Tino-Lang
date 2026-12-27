@@ -67,7 +67,8 @@ def _parse_cert(text):
     if not text.endswith("\n"):
         raise _Bad()
     lines = text.split("\n")[:-1]
-    if len(lines) < 5 or lines[0] != "TINO-CERT-1" or lines[-1] != "end":
+    if len(lines) < 5 or lines[0] not in ("TINO-CERT-1", "TINO-CERT-2") \
+            or lines[-1] != "end":
         raise _Bad()
     if any(l == "" for l in lines):
         raise _Bad()
@@ -85,17 +86,41 @@ def _parse_cert(text):
 
     src_hash = hexline(1, "source-sha256")
     tgt_hash = hexline(2, "target-sha256")
+    module_hashes = None
+    i = 3
+    if lines[0] == "TINO-CERT-2":
+        if not lines[i].startswith("modules "):
+            raise _Bad()
+        try:
+            m = int(lines[i][8:])
+        except ValueError:
+            raise _Bad()
+        if m < 0:
+            raise _Bad()
+        module_hashes = []
+        i += 1
+        for k in range(1, m + 1):
+            parts = lines[i].split(" ")
+            if len(parts) != 3 or parts[0] != "module" \
+                    or parts[1] != str(k):
+                raise _Bad()
+            h = parts[2]
+            if len(h) != 64 or any(ch not in "0123456789abcdef"
+                                   for ch in h):
+                raise _Bad()
+            module_hashes.append(h)
+            i += 1
     p = "entries "
-    if not lines[3].startswith(p):
+    if not lines[i].startswith(p):
         raise _Bad()
     try:
-        n = int(lines[3][len(p):])
+        n = int(lines[i][len(p):])
     except ValueError:
         raise _Bad()
     if n < 0:
         raise _Bad()
     entries = []
-    i = 4
+    i += 1
     for k in range(n):
         if i + 3 >= len(lines) or lines[i] != f"entry e{k}":
             raise _Bad()
@@ -146,7 +171,7 @@ def _parse_cert(text):
         })
     if i != len(lines) - 1:
         raise _Bad()
-    return src_hash, tgt_hash, entries
+    return src_hash, tgt_hash, entries, module_hashes
 
 
 def _v_dec_kind(d):
@@ -241,7 +266,7 @@ def _typeof(node, env, V):
         if f.get("k") == "var":
             nm = f["name"]
             if nm not in V.funcs and nm not in env \
-                    and nm in ts.CONC_BUILTINS:
+                    and nm in ts.LIB_BUILTINS:
                 cargs = node.get("args", [])
                 if nm == "channel":
                     return {"k": "chan", "elem": ts.t_any()}
@@ -268,6 +293,21 @@ def _typeof(node, env, V):
                     if r.get("k") in ("shared", "permit"):
                         return r["elem"]
                     return ts.t_any()
+                if nm == "push" and cargs:
+                    r = ts.resolve(_typeof(cargs[0], env, V), V.aliases)
+                    elem = r["elem"] if r.get("k") == "list" \
+                        else ts.t_any()
+                    if len(cargs) > 1:
+                        t1 = _typeof(cargs[1], env, V)
+                        if ts.subset3(t1, elem, V.aliases) != "yes":
+                            elem = ts.t_union(elem, t1)
+                    return {"k": "list", "elem": elem}
+                if nm == "read":
+                    return {"k": "base", "name": "Bytes"}
+                if nm == "save":
+                    return ts.t_none()
+                if nm == "text":
+                    return {"k": "base", "name": "Text"}
                 return ts.t_any()
             fd = V.funcs.get(f["name"])
             if fd is not None:
@@ -1939,10 +1979,7 @@ def _v_build_cmap(site, cs, env, V):
 
 # ---------------- verificacion completa ----------------
 
-def _parse_source(src_bytes):
-    text = src_bytes.decode("utf-8")  # UnicodeDecodeError -> malformed
-    toks = ts.tokenize(text)
-    items = ts.Parser(toks).parse_program()
+def _collect_items(items):
     aliases = {}
     for it in items:
         if it["k"] == "decl" and it["name"] not in aliases:
@@ -1952,13 +1989,63 @@ def _parse_source(src_bytes):
     for it in items:
         if it["k"] == "fundef":
             funcs[it["name"]] = it
+    return aliases, funcs
+
+
+def _parse_source(src_bytes):
+    text = src_bytes.decode("utf-8")  # UnicodeDecodeError -> malformed
+    toks = ts.tokenize(text)
+    items = ts.Parser(toks).parse_program()
+    aliases, funcs = _collect_items(items)
     return items, aliases, funcs
 
 
-def verify(cert_text, source_bytes, target_bytes=None):
+def _expand_items(main_display, main_text, loader):
+    """Carga los modulos del principal (DFS, deduplicado por clave) y
+    devuelve (items_expandidos, archivos) en orden de carga. Espejo de
+    la expansion del interprete: el verificador no cree en la lista del
+    certificado; la comprueba contra su propia carga."""
+    files = []
+    parsed = []
+    index = {}
+
+    def load(display, raw, key):
+        idx = len(files)
+        text = raw.decode("utf-8") if isinstance(
+            raw, (bytes, bytearray)) else raw
+        files.append((display, text))
+        index[key] = idx
+        items = ts.Parser(ts.tokenize(text)).parse_program()
+        parsed.append(items)
+        for it in items:
+            if it["k"] != "use":
+                continue
+            k2, _disp2, raw2 = loader(it["path"], display)
+            if k2 not in index:
+                load(_disp2, raw2, k2)
+        return idx
+
+    load(main_display, main_text, ("__main__", main_display))
+    items_all = []
+    for idx in range(len(files)):
+        if idx == 0:
+            items_all.extend(it for it in parsed[0] if it["k"] != "use")
+        else:
+            for it in parsed[idx]:
+                if it["k"] == "use":
+                    continue
+                if it["k"] not in ("fundef", "decl") or (
+                        it["k"] == "fundef" and it.get("name") == "main"):
+                    raise _Bad()
+                items_all.append(it)
+    return items_all, files
+
+
+def verify(cert_text, source_bytes, target_bytes=None, loader=None,
+           source_name="__main__.tino"):
     """None si verifica; la razon (seccion 5 del RFC 0006) si no."""
     try:
-        src_hash, tgt_hash, entries = _parse_cert(cert_text)
+        src_hash, tgt_hash, entries, module_hashes = _parse_cert(cert_text)
     except _Bad:
         return "malformed certificate"
     if hashlib.sha256(source_bytes).hexdigest() != src_hash:
@@ -1968,7 +2055,23 @@ def verify(cert_text, source_bytes, target_bytes=None):
                 or hashlib.sha256(target_bytes).hexdigest() != tgt_hash:
             return "target hash mismatch"
     try:
-        items, aliases, funcs = _parse_source(source_bytes)
+        text = source_bytes.decode("utf-8")
+        main_items = ts.Parser(ts.tokenize(text)).parse_program()
+        uses_main = any(it["k"] == "use" for it in main_items)
+        if module_hashes is not None or uses_main:
+            if loader is None:
+                return "malformed certificate"
+            items, files = _expand_items(source_name, text, loader)
+            if module_hashes is None \
+                    or len(files) - 1 != len(module_hashes):
+                return "malformed certificate"
+            for k, h in enumerate(module_hashes, 1):
+                if hashlib.sha256(
+                        files[k][1].encode("utf-8")).hexdigest() != h:
+                    return "module hash mismatch"
+            aliases, funcs = _collect_items(items)
+        else:
+            items, aliases, funcs = _parse_source(source_bytes)
     except Exception:
         return "malformed certificate"
     V = _V(aliases, funcs)
