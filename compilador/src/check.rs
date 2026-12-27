@@ -206,9 +206,39 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
 /// ¿Puede el builtin print mostrar este tipo sin mentir? Espejo de
 /// printable() en codegen.rs (que gobierna el eco de expresiones
 /// superiores): mantener ambos en sintonia.
+/// ¿Union numerica imprimible? Miembros (tras desplegar) todos
+/// Int/Range/Real/none; `T or none` vale si T es imprimible.
+fn numeric_union_printable(t: &Ty, aliases: &Aliases) -> bool {
+    fn miembros(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                miembros(&a, aliases) && miembros(&b, aliases)
+            }
+            Ty::Where { base, .. } => miembros(&base, aliases),
+            Ty::Base(b) => matches!(b.as_str(), "Int" | "Real"),
+            Ty::Range { .. } | Ty::None_ => true,
+            other => printable_arg(&other, aliases),
+        }
+    }
+    match resolve(t, aliases) {
+        Ty::Union(a, b) => {
+            let a_none = matches!(a.as_ref(), Ty::None_);
+            let b_none = matches!(b.as_ref(), Ty::None_);
+            if a_none && !b_none {
+                printable_arg(&b, aliases) || miembros(&b, aliases)
+            } else if b_none && !a_none {
+                printable_arg(&a, aliases) || miembros(&a, aliases)
+            } else {
+                miembros(&a, aliases) && miembros(&b, aliases)
+            }
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
-        Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
+        Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
         Ty::Range { .. } | Ty::Never => true,
         Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::Name(..) => true, // atomo: resolve no lo despliega
@@ -221,11 +251,10 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
             printable_arg(&k, aliases) && printable_arg(&v, aliases)
         }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
-        // `T or none` se imprime despachando por el centinela
-        Ty::Union(a, b) => {
-            (matches!(b.as_ref(), Ty::None_) && printable_arg(&a, aliases))
-                || (matches!(a.as_ref(), Ty::None_) && printable_arg(&b, aliases))
-        }
+        // `T or none` se imprime despachando por el centinela;
+        // las uniones numericas (Int/Real/Range) con q_real, que
+        // discrimina la forma entera cruda de los bits f64
+        Ty::Union(..) => numeric_union_printable(t, aliases),
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,
     }

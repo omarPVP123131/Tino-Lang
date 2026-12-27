@@ -634,6 +634,136 @@ class TestMapasT0003(RustBase):
         self.assertEqual(err_c, err_s)
         self.assertIn(":2:6", err_c)
 
+class TestRealT0003(RustBase):
+    """T-0003: Real en el compilador (paridad con el interprete).
+
+    El espec conserva la forma del valor (un Int en contexto Real
+    imprime como entero: `x: Real = 2` -> `2`, pero `2.0` -> `2.0`);
+    el compilado guarda crudo y discrimina la forma en sus
+    consumidores (impresora, aritmetica, negacion, igualdad).
+    """
+
+    CASOS = {
+        "formato_y_especiales": (
+            "main(): none\n"
+            "    print(1.5)\n"
+            "    print(0.1 + 0.2)\n"
+            "    print(1e20)\n"
+            "    print(1.5e-7)\n"
+            "    print(100.0)\n"
+            "    print(2.0)\n"
+            "    print(0.0)\n"
+            "    print(-0.0)\n"
+            "    print(1.0 / 0.0)\n"
+            "    print(-1.0 / 0.0)\n"
+            "    print(0.0 / 0.0)\n"
+        ),
+        "forma_entera": (
+            "main(): none\n"
+            "    x: Real = 2\n"
+            "    print(x)\n"
+            "    print(x + 0)\n"
+            "    print(x + 0.0)\n"
+            "    print(x * 3)\n"
+            "    print(x * 3.0)\n"
+            "    print(-x)\n"
+            "    print(x / 2)\n"
+            "    print(x % 2)\n"
+        ),
+        "aritmetica_y_comparacion": (
+            "main(): none\n"
+            "    print(5.5 % 2.0)\n"
+            "    print(-5.5 % 2.0)\n"
+            "    print(5 % 2.0)\n"
+            "    print(5.5 % -2.0)\n"
+            "    print(100000000000000000000.0 % 3.0)\n"
+            "    print(3.0 / 2)\n"
+            "    print(3 / 2)\n"
+            "    print(1.5 < 2)\n"
+            "    print(2.0 == 2)\n"
+            "    print(2.5 >= 2.5)\n"
+        ),
+        "mod_cero_es_error": (
+            "main(): none\n"
+            "    print(4.0 % 2.0)\n"
+            "    print(1.5 % 0.0)\n"
+        ),
+        "listas_reales_y_mixtas": (
+            "main(): none\n"
+            "    xs: [Real] = [1, 2.5]\n"
+            "    print(xs)\n"
+            "    print(xs[0])\n"
+            "    ys = [1, 1.5]\n"
+            "    print(ys)\n"
+            "    print(ys[1])\n"
+            "    zs = [[1, 2.5], [3]]\n"
+            "    print(zs)\n"
+            "    ws: [Real] = [1.5]\n"
+            "    ws = push(ws, 2)\n"
+            "    print(ws)\n"
+        ),
+        "mapas_reales_y_llaves": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 1, \"b\": 2.5]\n"
+            "    print(m)\n"
+            "    print(m[\"a\"])\n"
+            "    n = [\"a\": 1, \"b\": 1.5]\n"
+            "    print(n)\n"
+            "    k: [Real: Text] = [1: \"a\", 2.5: \"b\"]\n"
+            "    print(k[1])\n"
+            "    print(k[1.0])\n"
+            "    print(k[2.5])\n"
+        ),
+        "funciones_y_retorno": (
+            "f(a: Real): Real\n"
+            "    return a + 1.0\n"
+            "g(): Real\n"
+            "    return 2\n"
+            "h(a: [Real]): Real\n"
+            "    return a[0] + a[1]\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+            "    print(f(2.5))\n"
+            "    print(g())\n"
+            "    print(h([1, 2]))\n"
+        ),
+        "struct_real": (
+            "P = (x: Real, y: Int)\n"
+            "main(): none\n"
+            "    p = P(x: 1, y: 2)\n"
+            "    print(p.x)\n"
+            "    p.x = 2.5\n"
+            "    print(p)\n"
+        ),
+        "igualdad_numerica_profunda": (
+            "P = (x: Int)\n"
+            "Q = (x: Int)\n"
+            "main(): none\n"
+            "    print([1, 1.5] == [1.0, 1.5])\n"
+            "    print([[\"a\": 1]] == [[\"a\": 1.0]])\n"
+            "    print(P(x: 1) == Q(x: 1))\n"
+            "    print(P(x: 1) == P(x: 1))\n"
+            "    x: Real = 0.0 / 0.0\n"
+            "    print([x] == [x])\n"
+        ),
+        "where_sobre_real": (
+            "Pos = x: Real where x > 0.0\n"
+            "main(): none\n"
+            "    y: Pos = 1.5\n"
+            "    print(y)\n"
+            "    ys: [Pos] = [1.5, 2]\n"
+            "    print(ys)\n"
+        ),
+    }
+
+    def test_real_paridad(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
 class TestMultiplesErrores(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 
