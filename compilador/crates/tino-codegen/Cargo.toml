@@ -1,0 +1,9 @@
+[package]
+name = "tino-codegen"
+version = "0.1.0"
+edition = "2021"
+description = "Generador de codigo x86-64 de Tino (ELF estatico sin enlazador)"
+
+[dependencies]
+tino-syntax = { path = "../tino-syntax" }
+tino-check = { path = "../tino-check" }

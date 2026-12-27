@@ -4,8 +4,8 @@
 //! y salen identicos a spec/tino_spec.py.
 
 use tino_syntax::diag::StaticError;
-use crate::parser::{Kind, Lit, Node};
-use crate::types::{choose_size, resolve, subset3, Aliases, Trit, Ty};
+use tino_syntax::parser::{Kind, Lit, Node};
+use tino_syntax::types::{choose_size, resolve, subset3, Aliases, Trit, Ty};
 use std::collections::HashMap;
 
 const BASE: u64 = 0x400000;
@@ -208,7 +208,7 @@ struct Asm {
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
     /// setters de mapas: (etiqueta, tipo clave, nodo de referencia)
-    map_setters: Vec<(String, Ty, *const crate::parser::Node)>,
+    map_setters: Vec<(String, Ty, *const tino_syntax::parser::Node)>,
     /// impresoras de `T or none`: (etiqueta, tipo no-none)
     opt_printers: Vec<(String, Ty)>,
 }
@@ -848,7 +848,7 @@ fn check_printable(t: &Ty, aliases: &Aliases, e: &Node) -> Result<(), StaticErro
         file: None,
         msg: format!(
             "the compiler cannot print a value of type {} yet",
-            crate::types::render(&t, aliases, false)
+            tino_syntax::types::render(&t, aliases, false)
         ),
         line: e.line,
         col: e.col,
@@ -1675,7 +1675,7 @@ fn walk_ctor(e: &Node, f: &mut impl FnMut(&Node, usize)) {
 // ------------------------------------------------------------------ emit
 
 pub fn compile(
-    checked: &crate::check::Checked,
+    checked: &tino_check::check::Checked,
     path: &str,
     src: &str,
 ) -> Result<Vec<u8>, StaticError> {
@@ -1692,11 +1692,11 @@ pub fn compile(
     let mut top_exprs: Vec<&Node> = Vec::new();
     for item in &checked.items {
         match item {
-            crate::parser::Item::Fundef { name, params, body, .. } => {
+            tino_syntax::parser::Item::Fundef { name, params, body, .. } => {
                 let fr = bind_body(params, body);
                 fn_frames.insert(name.clone(), fr);
             }
-            crate::parser::Item::Expr(e) => top_exprs.push(e),
+            tino_syntax::parser::Item::Expr(e) => top_exprs.push(e),
             _ => {}
         }
     }
@@ -1706,7 +1706,7 @@ pub fn compile(
     }
     let top_frame = top_binder.finish(0);
     for item in &checked.items {
-        if let crate::parser::Item::Fundef { name, .. } = item {
+        if let tino_syntax::parser::Item::Fundef { name, .. } = item {
             a.user_funcs.insert(name.clone());
         }
     }
@@ -1714,14 +1714,14 @@ pub fn compile(
         let mut used = false;
         for item in &checked.items {
             match item {
-                crate::parser::Item::Fundef { body, .. } => {
+                tino_syntax::parser::Item::Fundef { body, .. } => {
                     for st in body {
                         if node_uses_conc(st, &a.user_funcs) {
                             used = true;
                         }
                     }
                 }
-                crate::parser::Item::Expr(e) => {
+                tino_syntax::parser::Item::Expr(e) => {
                     if node_uses_conc(e, &a.user_funcs) {
                         used = true;
                     }
@@ -1737,12 +1737,12 @@ pub fn compile(
     let mut fnlit_nodes: Vec<*const Node> = Vec::new();
     for item in &checked.items {
         match item {
-            crate::parser::Item::Fundef { body, .. } => {
+            tino_syntax::parser::Item::Fundef { body, .. } => {
                 for st in body {
                     collect_fnlits(st, &mut fnlit_nodes);
                 }
             }
-            crate::parser::Item::Expr(e) => collect_fnlits(e, &mut fnlit_nodes),
+            tino_syntax::parser::Item::Expr(e) => collect_fnlits(e, &mut fnlit_nodes),
             _ => {}
         }
     }
@@ -1760,7 +1760,7 @@ pub fn compile(
             .items
             .iter()
             .filter_map(|it| match it {
-                crate::parser::Item::Fundef { name, params, .. } => Some((
+                tino_syntax::parser::Item::Fundef { name, params, .. } => Some((
                     name.clone(),
                     params.iter().map(|p| p.ty.clone()).collect(),
                 )),
@@ -1818,7 +1818,7 @@ pub fn compile(
 
     // ---- funciones definidas ----
     for item in &checked.items {
-        if let crate::parser::Item::Fundef {
+        if let tino_syntax::parser::Item::Fundef {
             name, body, ..
         } = item
         {
@@ -1828,7 +1828,7 @@ pub fn compile(
                 .ok_or_else(|| internal("marco de funcion sin asignar"))?;
             a.mark(&format!("f_{name}"));
             prologue(&mut a, frame.frame);
-            if let crate::parser::Item::Fundef { params, .. } = item {
+            if let tino_syntax::parser::Item::Fundef { params, .. } = item {
                 copy_args(&mut a, params.len());
             }
             let ret_l = a.label();
@@ -1844,7 +1844,7 @@ pub fn compile(
                 }
             }
             a.mark(&ret_l);
-            if let crate::parser::Item::Fundef { params, .. } = item {
+            if let tino_syntax::parser::Item::Fundef { params, .. } = item {
                 emit_writeback(&mut a, params);
             }
             a.b.push(0xC9); // leave
@@ -2050,7 +2050,7 @@ fn copy_args(a: &mut Asm, nparams: usize) {
 /// Escritura de regreso de los parametros 'change' (RFC 0004, 4): si la
 /// llamada concedio un puntero (≠ 0), el valor actual del slot vuelve al
 /// almacenamiento del llamador. Se emite en el epilogo de cada funcion.
-fn emit_writeback(a: &mut Asm, params: &[crate::parser::Param]) {
+fn emit_writeback(a: &mut Asm, params: &[tino_syntax::parser::Param]) {
     let np = params.len() as i32;
     let mut j: i32 = 0;
     for (i, p) in params.iter().enumerate() {
@@ -2228,7 +2228,7 @@ fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
 }
 
 /// Anota slots/capturas en todos los nodos de un cuerpo de funcion.
-fn bind_body(params: &[crate::parser::Param], body: &[Node]) -> Frame {
+fn bind_body(params: &[tino_syntax::parser::Param], body: &[Node]) -> Frame {
     let mut b = Binder::new();
     for pr in params {
         if let Binding::Slot(off) = b.alloc(&pr.name) {
@@ -2273,7 +2273,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 _ => -1,
             });
             for step in path {
-                if let crate::parser::TargetStep::Index { idx, .. } = step {
+                if let tino_syntax::parser::TargetStep::Index { idx, .. } = step {
                     bind_expr(idx, b);
                 }
             }
@@ -2989,7 +2989,7 @@ impl Asm {
                     self.b.extend(&[0x41, 0x5D]); // pop r13
                     let suf = format!(
                         " does not fit {} (line {})\n",
-                        crate::types::render(&g, aliases, true),
+                        tino_syntax::types::render(&g, aliases, true),
                         e.line
                     );
                     let sufl = self.str_blob(suf.clone().into_bytes());
@@ -3025,12 +3025,12 @@ impl Asm {
     fn emit_place(
         &mut self,
         root_slot: i32,
-        path: &[crate::parser::TargetStep],
+        path: &[tino_syntax::parser::TargetStep],
         frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        use crate::parser::TargetStep;
+        use tino_syntax::parser::TargetStep;
         self.load_rbp(root_slot, Reg::Rax); // rax = valor de la raiz
         let n = path.len();
         for (i, step) in path.iter().enumerate() {
@@ -3371,7 +3371,7 @@ impl Asm {
                     }
                 } else if matches!(
                     path.last(),
-                    Some(crate::parser::TargetStep::Index { is_map, .. })
+                    Some(tino_syntax::parser::TargetStep::Index { is_map, .. })
                         if is_map.get()
                 ) {
                     // m[clave] = valor: valor, luego contenedor, luego
@@ -3385,7 +3385,7 @@ impl Asm {
                     let np = path.len();
                     self.emit_place(off, &path[..np - 1], frame, ctx, aliases)?;
                     let (idx_node, kt) = match &path[np - 1] {
-                        crate::parser::TargetStep::Index { idx, .. } => {
+                        tino_syntax::parser::TargetStep::Index { idx, .. } => {
                             ((**idx).clone(), idx.ty())
                         }
                         _ => unreachable!(),
@@ -3563,7 +3563,7 @@ impl Asm {
                 self.pop_rax();
                 self.store_rbp(frame.lp1, Reg::Rax);
                 let l_end = self.label();
-                let mut arm_labels: Vec<(String, &crate::parser::CaseArm)> =
+                let mut arm_labels: Vec<(String, &tino_syntax::parser::CaseArm)> =
                     Vec::new();
                 for arm in arms.iter() {
                     arm_labels.push((self.label(), arm));
@@ -5324,7 +5324,7 @@ fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError>
     };
     Ok(format!(
         "value {v} does not fit {} (line {})",
-        crate::types::render(g, aliases, true),
+        tino_syntax::types::render(g, aliases, true),
         e.line
     ))
 }
@@ -6009,7 +6009,7 @@ fn node_uses_conc(
         Kind::Assign { init, path, .. } => {
             node_uses_conc(init, user_funcs)
                 || path.iter().any(|step| {
-                    if let crate::parser::TargetStep::Index { idx, .. } = step {
+                    if let tino_syntax::parser::TargetStep::Index { idx, .. } = step {
                         node_uses_conc(idx, user_funcs)
                     } else {
                         false
