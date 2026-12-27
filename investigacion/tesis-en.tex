@@ -193,7 +193,14 @@ recorded as \texttt{spawn} certificate entries; the task's return value is
 discarded, so its \texttt{ensures} are obligations nowhere. Reads of shared
 blocks (\texttt{get}) are opaque to the prover ---each task's flow state is
 local and another task may have written the block---: only the declared type's
-bounds hold.
+bounds hold. RFC 0008 adds certificate version 2, only when the program has
+modules: the header lists the SHA-256 of each module file in load order, and
+the site entries keep their format (the name already identifies the single
+function of that name in the expanded program, since every name collision is
+a static error). The verifier resolves the same \texttt{use} statements and
+checks every hash ---or reads the section embedded in an installed
+application---; without modules the certificate remains
+\texttt{TINO-CERT-1}, byte for byte as before.
 
 \section{Exploration lines with higher mathematics}
 \label{exploracion}
@@ -353,12 +360,15 @@ RFC & Mathematical content & Expected result \\
 0005 & Provable contracts & contract soundness \\
 0006 & Certificate and verifier & verifier soundness \\
 0007 & Race-free concurrency & ``race-free'' as a theorem \\
+0008 & Standard library and modules & unique expansion and full binding \\
 \hline
 \end{tabular}
 \end{center}
 
-Status (December 21, 2026): RFCs 0000--0007 are implemented with their tests
-green (compiler–interpreter oracle, certificate cross-checks, compiler–interpreter parity on concurrent programs as well, mutation testing, and probe battery).
+Status (December 21, 2026): RFCs 0000--0008 are implemented with their tests
+green (compiler–interpreter oracle, certificate cross-checks,
+compiler–interpreter parity on concurrent programs and on programs with
+modules and library calls as well, mutation testing, and probe battery).
 
 \section{Consolidated design decisions}
 
@@ -369,7 +379,9 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
         the certificate with the independent verifier before launching;
         \texttt{tino run} and \texttt{tino install} always verify. Witnesses are Farkas combinations checked
         arithmetically, hypotheses are re-derived from the source, and the
-        binding is by SHA-256.
+        binding is by SHA-256. With modules (0008) the certificate is v2: the
+        header binds each module file by its SHA-256 and an installed
+        application embeds every source, verifiable without the disk.
   \item \textbf{Concurrency (0007):} hybrid from the first version --- ownership
         permissions for sharing memory and channels for messaging. Mechanism:
         tasks launched with \texttt{spawn} on a deterministic cooperative FIFO
@@ -381,8 +393,19 @@ User decisions (fourth round, December 21, 2026), already reflected in the RFCs:
         (moved/live) analysis, not of the schedule. No new reserved words:
         \texttt{spawn} and the primitives are library words, disabled if the
         user defines them.
-  \item \textbf{Modules:} \texttt{use "path.tino"}; no package manager and no
-        network.
+  \item \textbf{Modules (0008):} top-level \texttt{use "path.tino"} only;
+        loading expands declarations (DFS deduplicated by canonical path,
+        with cycles allowed because loading executes nothing), with no
+        package manager and no network. A module contributes only
+        declarations ---never statements or \texttt{main}--- and every name
+        collision is a static error.
+  \item \textbf{Library (0008):} pure \texttt{push} (it returns the new
+        list; the element widens as in a literal), \texttt{read} and
+        \texttt{save} over raw \texttt{Bytes} (reads are whole-file and
+        failures are errors naming the real path, never fake values), and
+        \texttt{text}, which validates UTF-8 explicitly. No new reserved
+        words: they are library words, disabled if the user defines them
+        ---the same rule as \texttt{print}.
   \item \textbf{Anonymous functions:} nameless literals (same shape as a
         definition, no \texttt{fn} and no arrows) --- delegated to the ``best
         language'' criterion.

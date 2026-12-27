@@ -197,7 +197,14 @@ certificado; el valor devuelto por la tarea se descarta, así que sus
 \texttt{ensures} no son obligación en ningún sitio. Las lecturas de bloques
 compartidos (\texttt{get}) son opacas para el demostrador ---el estado de flujo
 de cada tarea es local y otra tarea pudo escribir el bloque---: solo valen las
-cotas del tipo declarado.
+cotas del tipo declarado. El RFC 0008 añade la versión 2 del certificado solo
+cuando el programa trae módulos: la cabecera lista el SHA-256 de cada archivo
+módulo en su orden de carga, y las entradas de sitio conservan su formato (el
+nombre ya identifica la única función con ese nombre en el programa expandido,
+pues toda colisión de nombres es un error estático). El verificador resuelve
+los mismos \texttt{use} y comprueba cada hash —o lee la sección incrustada en
+una aplicación instalada—; sin módulos el certificado sigue siendo
+\texttt{TINO-CERT-1}, byte a byte como antes.
 
 \section{Líneas de exploración con matemática superior}
 \label{exploracion}
@@ -358,12 +365,15 @@ RFC & Contenido matemático & Resultado esperado \\
 0005 & Contratos demostrables & correza de contratos \\
 0006 & Certificado y verificador & correza del verificador \\
 0007 & Concurrencia sin carreras & ``sin carreras'' como teorema \\
+0008 & Biblioteca estándar y módulos & expansión única y ligadura completa \\
 \hline
 \end{tabular}
 \end{center}
 
-Estado (21 de diciembre de 2026): los RFC 0000--0007 están implementados y
-con sus pruebas en verde (oráculo compilador–intérprete con chequeo cruzado de certificados, paridad compilador–intérprete también en programas concurrentes, prueba de mutación
+Estado (21 de diciembre de 2026): los RFC 0000--0008 están implementados y
+con sus pruebas en verde (oráculo compilador–intérprete con chequeo
+cruzado de certificados, paridad compilador–intérprete también en
+programas concurrentes y con módulos y biblioteca, prueba de mutación
 y batería de sondas).
 
 \section{Decisiones de diseño consolidadas}
@@ -373,7 +383,10 @@ Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en
 \begin{itemize}
   \item \textbf{Certificado:} lanzador verificador — el archivo que se ejecuta valida el certificado con el verificador independiente antes de lanzar; \texttt{tino run} e \texttt{tino install} siempre verifican. Los testigos son combinaciones de Farkas
         verificadas solo aritméticamente, las hipótesis se re-derivan desde la
-        fuente y la ligadura es por SHA-256.
+        fuente y la ligadura es por SHA-256. Con módulos (0008) el certificado
+        es v2: la cabecera liga cada archivo módulo por su SHA-256 y una
+        aplicación instalada incrusta todas las fuentes, verificables sin el
+        disco.
   \item \textbf{Concurrencia (0007):} híbrido desde la primera versión —
         permisos de dueño para compartir memoria y canales para mensajería.
         Mecanismo: tareas lanzadas con \texttt{spawn} sobre un scheduler
@@ -385,7 +398,20 @@ Decisiones del usuario (cuarta ronda, 21 de diciembre de 2026), ya reflejadas en
         análisis de linealidad (movido/vivo), no una propiedad del horario. Sin
         palabras reservadas nuevas: \texttt{spawn} y las primitivas son
         palabras de biblioteca, desactivables si el usuario las define.
-  \item \textbf{Módulos:} \texttt{use "ruta.tino"}; sin gestor de paquetes y sin red.
+  \item \textbf{Módulos (0008):} \texttt{use "ruta.tino"} solo al nivel
+        superior; la carga expande declaraciones (recorrido DFS deduplicado
+        por ruta canónica, con ciclos permitidos porque cargar no ejecuta
+        nada), sin gestor de paquetes ni red. Un módulo solo aporta
+        declaraciones —nunca sentencias ni \texttt{main}— y toda colisión
+        de nombres es un error estático.
+  \item \textbf{Biblioteca (0008):} \texttt{push} pura (devuelve la lista
+        nueva; el elemento se ensancha como en un literal), \texttt{read} y
+        \texttt{save} sobre \texttt{Bytes} crudos (la lectura es completa y
+        los fallos son errores que nombran la ruta real, nunca valores
+        falsos) y \texttt{text}, que valida UTF-8 de forma explícita. Sin
+        palabras reservadas nuevas: son palabras de biblioteca,
+        desactivables si el usuario las define —la misma regla que
+        \texttt{print}.
   \item \textbf{Funciones anónimas:} literales sin nombre (misma forma que una definición, sin \texttt{fn} ni flechas) — decisión delegada al criterio de ``mejor lenguaje''.
   \item \textbf{Números:} \texttt{Int} con tamaño probado (1/2/4/8 bytes según el conjunto que demuestre el compilador); \texttt{Real} = doble IEEE-754.
   \item \textbf{Errores:} estilo rustc — qué pasó, línea, regla, arreglo y ejemplo; mensajes en inglés.
