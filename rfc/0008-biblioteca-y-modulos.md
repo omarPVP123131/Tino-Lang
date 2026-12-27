@@ -1,6 +1,6 @@
 # RFC 0008 — Biblioteca estándar y módulos
 
-- **Estado:** borrador
+- **Estado:** aprobado
 - **Fecha:** 2026-12-21
 - **Decide:** los módulos con `use "ruta.tino"` (carga de varios archivos, expansión por declaraciones, colisiones, ciclos), el conjunto inicial de la biblioteca estándar más allá de `print` (`push`, `read`, `save`, `text`) como palabras de biblioteca sombreadas por el usuario, y cómo el certificado liga las fuentes de todos los módulos (formato `TINO-CERT-2` solo cuando hay módulos; los programas de un solo archivo no cambian ni un byte). Recoge lo diferido por el 0000 (paso 8 del plan: «biblioteca, bibliotecas de C, plataformas»), el 0001 §3 («los nombres de la biblioteca (`print`, `push`…, 0008)»), la regla de lectura del 0002 (defecto 4 del 0001: `read` en `Text` valida, en `Bytes` conserva), las fronteras del 0003 («biblioteca más allá de `print`, módulos `use` → 0008») y el fuera de alcance del 0005. Seguridad en la interfaz: **ningún archivo se carga sin path verificable, y el certificado sigue ligando todo lo que se ejecutó**. Sin gestor de paquetes y sin red (decisión consolidada de la tesis).
 
@@ -12,7 +12,7 @@ Decisiones propuestas (a aprobar con el borrador):
 
 1. **Los módulos son expansión de declaraciones.** Cargar un archivo con `use` recoge sus declaraciones de primer nivel (funciones, alias, structs) en el espacio global del importador, transitivamente y con deduplicación por ruta canónica (el diamante importa una sola vez). No hay ejecución al cargar: un módulo es una biblioteca, no un programa.
 2. **La biblioteca es pequeña y crece por palabras.** `push`, `read`, `save` y `text` se suman a `print` y a las primitivas del 0007 bajo la misma regla de sombreado. Nada reservado nuevo.
-3. **El certificado v2 existe solo si hay módulos.** Con un solo archivo, el certificado sigue siendo `TINO-CERT-1` byte a byte (el corpus del oráculo no se entera). Con módulos, cada fuente se liga por SHA-256 y cada sitio de obligación identifica su archivo.
+3. **El certificado v2 existe solo si hay módulos.** Con un solo archivo, el certificado sigue siendo `TINO-CERT-1` byte a byte (el corpus del oráculo no se entera). Con módulos, la cabecera liga cada fuente por SHA-256; las entradas de sitio no cambian de formato, porque el nombre de la función ya es único en el programa expandido (toda colisión es error estático) y con él se identifica el archivo sin índice extra.
 
 ## Especificación
 
@@ -29,7 +29,7 @@ use "utilidades.tino"
 - **Qué se importa:** las declaraciones de primer nivel del módulo destino —definiciones de función, alias de tipo y declaraciones de struct— y, transitivamente, las de los módulos que él importa. Las funciones importadas son funciones normales: llamables por nombre, con sus contratos obligando (0005) y lanzables con `spawn` (0007).
 - **Qué no puede tener un módulo:** sentencias de primer nivel ejecutables (un módulo no es un programa: si el archivo destino tiene expresiones sueltas de primer nivel o un `main`, importarlo es error estático). El programa principal es el único con `main`.
 - **Colisiones:** importar un nombre ya definido —por el propio archivo o por otro módulo— es error estático (`duplicate definition '<x>'`). Sin sombreado entre archivos: dos definiciones del mismo nombre harían ambiguo todo sitio del certificado.
-- **Ciclos:** un ciclo de `use` (A importa B importa A) es error estático en v1, con la cadena en el mensaje. (Las referencias entre funciones de un mismo programa ya son adelantadas —el chequeo recoge todas las declaraciones antes de comprobar—, pero entre archivos el ciclo complica el orden de carga y el índice de módulos del certificado; v1 lo prohíbe y lo reporta.)
+- **Ciclos:** permitidos. Cargar no ejecuta nada, así que no hay orden de inicialización que un ciclo pueda romper —igual que la recursión mutua entre funciones de un mismo programa, que ya funciona—. El cargador recorre el grafo de `use` con un conjunto de visitados: cada archivo se indexa una vez (orden de carga en §3) y el recorrido termina siempre. La expansión es un conjunto de archivos, no una secuencia con efectos.
 - **Sin ejecución al cargar:** importar no ejecuta nada del módulo. No hay inicializadores de módulo ni efectos al cargar: el orden de carga solo fija el índice de cada archivo en el certificado (§3), no una semántica observable.
 
 ### 2. Biblioteca estándar inicial
@@ -55,7 +55,7 @@ Notas de diseño:
 El formato `TINO-CERT-1` (0006) liga una sola fuente por SHA-256. Con módulos hay varias fuentes ejecutadas; la ligadura debe cubrirlas todas o un módulo alterado pasaría inadvertido.
 
 - **Sin módulos, nada cambia:** `TINO-CERT-1`, un hash, sitios `linea:columna`, byte a byte como hoy.
-- **Con módulos, `TINO-CERT-2`:** la cabecera lista los módulos en orden de carga (el principal primero, índice 0; luego en orden de primera aparición recorriendo los `use` en orden, en profundidad y deduplicando por ruta canónica):
+- **Con módulos, `TINO-CERT-2`:** la cabecera lista los módulos en orden de carga (el principal primero, índice 0; el resto en orden de primera aparición recorriendo los `use` en orden de fuente, en profundidad, deduplicando por ruta canónica —con ciclos, el conjunto de visitados corta el recorrido—):
 
 ```
 TINO-CERT-2
@@ -66,11 +66,11 @@ module 1 <hex del módulo 1>
 ...
 entries <n>
 entry eK
-site <kind> <name> <modulo>:<linea>:<columna>
+site <kind> <name> <linea>:<columna>
 ...
 ```
 
-  Cada entrada de sitio lleva el índice de su archivo (`0:5:11` = archivo principal, línea 5, columna 11). El resto del formato (ruta, meta, hipótesis, pesos) no cambia.
+  Las entradas de sitio **no cambian de formato** respecto del v1: como toda colisión de nombres es error estático (§1), el nombre de cada sitio (<kind> + <name>) ya identifica una única función del programa expandido, y con ella su archivo; el índice de módulo en la entrada sería redundante. El resto del formato (ruta, meta, hipótesis, pesos) tampoco cambia.
 - **El verificador carga los mismos módulos:** dado el archivo principal, resuelve los `use` relativas a él, en el mismo orden determinista, y exige que cada SHA-256 coincida con la cabecera; un módulo ausente o alterado rechaza el certificado. El verificador sigue sin creer nada del productor: lee los archivos que la fuente nombra, no los que el certificado declare (la lista del certificado se comprueba contra la carga real).
 - **El orden de carga es observable solo en el certificado.** La expansión por declaraciones no depende del orden (las colisiones son error en cualquier orden); el índice de módulo es una etiqueta determinista, no una semántica.
 - **`tino install` con módulos:** el archivo autocontenido incrusta las fuentes de todos los módulos (junto a la plantilla verificadora, el payload y el certificado v2 cerrados por el pie de siempre); el lanzador verifica desde memoria sin tocar el disco. Instalar deja de suponer «un solo archivo fuente» en el pie: el formato interno del instalado crece una tabla de módulos, sin tocar el lenguaje.
@@ -82,7 +82,6 @@ Estáticos (salida 2, estilo rustc):
 | Mensaje | Cuándo |
 |---|---|
 | `cannot read module '<ruta>'` | el archivo de un `use` no existe o no se puede leer |
-| `module cycle: a -> b -> a` | ciclo de `use` (§1) |
 | `only declarations may be imported` | el módulo destino tiene sentencias sueltas o un `main` |
 | `duplicate definition '<x>'` | colisión de nombres tras importar (§1) |
 | `'use' only at top level` | `use` dentro de una función o bloque |
@@ -99,15 +98,15 @@ De ejecución (salida 1):
 ### 5. Propiedades y teoremas
 
 - **T1 — Compatibilidad.** Un programa sin `use` ni las palabras nuevas se comporta exactamente como en 0002–0007, y su certificado sigue siendo `TINO-CERT-1` byte a byte: ni el cargador, ni la biblioteca, ni el formato nuevo tocan los programas existentes.
-- **T2 — Expansión única.** El conjunto de módulos cargados y el programa expandido son deterministas: mismo grafo de `use`, mismo programa. El diamante importa cada archivo una vez (por ruta canónica) y toda colisión es error, así que ningún nombre es ambiguo tras la expansión.
-- **T3 — Ligadura completa.** En `TINO-CERT-2`, todo archivo que aporta declaraciones al programa ejecutado está ligado por SHA-256 y todo sitio de obligación nombra su archivo: alterar un módulo —fuente o certificado— lo detecta el verificador antes de ejecutar nada («ningún binario se ejecuta sin verificar», 0006, con todas sus fuentes).
+- **T2 — Expansión única.** El conjunto de módulos cargados y el programa expandido son deterministas: mismo grafo de `use`, mismo programa. El diamante importa cada archivo una vez (por ruta canónica), los ciclos terminan por el conjunto de visitados y toda colisión es error, así que ningún nombre es ambiguo tras la expansión.
+- **T3 — Ligadura completa.** En `TINO-CERT-2`, todo archivo que aporta declaraciones al programa ejecutado está ligado por SHA-256 en la cabecera, y todo sitio de obligación nombra una función única del programa expandido: alterar un módulo —fuente o certificado— lo detecta el verificador antes de ejecutar nada («ningún binario se ejecuta sin verificar», 0006, con todas sus fuentes).
 
 ## Criterios de aceptación
 
-- [ ] Intérprete: `use` transitivo con deduplicación por diamante; ciclo, colisión, módulo con sentencias y `use` no superior son errores estáticos con los mensajes de §4; `push` construye listas (incluido en bucles), `read`/`save`/`text` cumplen la regla del 0002 (bytes crudos siempre; UTF-8 roto es error, nunca `?`), y definir `push`/`read`/`save`/`text` en el programa sombrea a la biblioteca.
+- [ ] Intérprete: `use` transitivo con deduplicación por diamante y ciclos que cargan bien (la expansión termina y las funciones circulares son llamables); colisión, módulo con sentencias y `use` no superior son errores estáticos con los mensajes de §4; `push` construye listas (incluido en bucles), `read`/`save`/`text` cumplen la regla del 0002 (bytes crudos siempre; UTF-8 roto es error, nunca `?`), y definir `push`/`read`/`save`/`text` en el programa sombrea a la biblioteca.
 - [ ] Pruebas del intérprete: módulo con funciones y contratos llamado desde el principal; alias y structs importados; la interacción de `spawn` con funciones importadas; los errores de §4; un programa que lee un archivo con `read` y escribe con `save`.
 - [ ] Compilador: cargador de módulos (mismo orden y misma deduplicación que el intérprete), codegen de la biblioteca (syscalls de lectura/escritura, validación UTF-8), y los mismos errores estáticos con el mismo texto.
-- [ ] Certificado: con módulos se emite `TINO-CERT-2` (hash por archivo, sitios con índice de módulo); el núcleo es byte-idéntico entre espec y compilador en los programas nuevos con módulos y el verificador Rust los acepta; sin módulos el certificado sigue siendo `TINO-CERT-1` byte a byte y el corpus del oráculo pasa intacto; `tino install` incrusta los módulos y el lanzador verifica desde memoria.
+- [ ] Certificado: con módulos se emite `TINO-CERT-2` (hash por archivo en la cabecera; entradas de sitio con el mismo formato que en v1); el núcleo es byte-idéntico entre espec y compilador en los programas nuevos con módulos y el verificador Rust los acepta; sin módulos el certificado sigue siendo `TINO-CERT-1` byte a byte y el corpus del oráculo pasa intacto; `tino install` incrusta los módulos y el lanzador verifica desde memoria.
 - [ ] **Prueba de mutación:** ignorar un módulo en la carga (excluir sus declaraciones en silencio), aceptar una colisión, o no ligar un módulo en el certificado hace fallar pruebas —el último debe ser cazado por una sonda ejecutable: alterar un módulo tras compilar y exigir que la verificación lo rechace—; cambiar el orden de carga rompe la identidad del certificado.
 - [ ] Compatibilidad: los 89 programas del oráculo, las pruebas de `spec/` y los programas concurrentes del 0007 siguen verdes; ningún programa anterior cambia de conducta observable (T1).
 
@@ -119,7 +118,7 @@ De ejecución (salida 1):
 
 ## Fuera de alcance de este RFC
 
-Gestor de paquetes o registro de módulos (la ruta es el nombre; no hay versiones), red de cualquier forma (descargar módulos o contenidos), bibliotecas de C / FFI (0000: «se estudian en un RFC posterior» —este RFC deja el sitio: las palabras de biblioteca son el mecanismo, no un puente a C—), espacios de nombres calificados (`mod.f`) y visibilidad (`private`/exportaciones selectivas), reexportación nombrada más allá de la transitividad de declaraciones, ciclos de `use`, inicialización al cargar módulos, streaming de archivos (lectura completa en v1), una biblioteca mayor (matemáticas, texto avanzado, fechas): el mecanismo de palabras de biblioteca las absorbe sin tocar el lenguaje cuando toque, y plataformas distintas de Linux x86-64 (0000: «una plataforma bien hecha antes que muchas»).
+Gestor de paquetes o registro de módulos (la ruta es el nombre; no hay versiones), red de cualquier forma (descargar módulos o contenidos), bibliotecas de C / FFI (0000: «se estudian en un RFC posterior» —este RFC deja el sitio: las palabras de biblioteca son el mecanismo, no un puente a C—), espacios de nombres calificados (`mod.f`) y visibilidad (`private`/exportaciones selectivas), reexportación nombrada más allá de la transitividad de declaraciones, inicialización al cargar módulos, streaming de archivos (lectura completa en v1), una biblioteca mayor (matemáticas, texto avanzado, fechas): el mecanismo de palabras de biblioteca las absorbe sin tocar el lenguaje cuando toque, y plataformas distintas de Linux x86-64 (0000: «una plataforma bien hecha antes que muchas»).
 
 ## Implementación (commits planeados, tras aprobar)
 
