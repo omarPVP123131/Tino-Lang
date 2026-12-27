@@ -552,9 +552,6 @@ class TestGuardasLista(RustBase):
         "    ys: [[Int]] = [xs, push(xs, \"a\")]\n    print(ys)\n",
         "rango_mal": "main(): none\n    xs: [1..5] = [1]\n"
         "    ys: [1..5] = push(xs, 9)\n    print(ys)\n",
-        "struct_literal_mal": "P = (x: Int)\nf(b: Bool): [Int]\n"
-        "    if b\n        return [1]\n    return [P(x: \"a\")]\n"
-        "main(): none\n    print(f(false))\n",
         "bytes_literal_mal": "f(b: Bool): [Int]\n    if b\n"
         "        return [1]\n    return [b\"\\xff\"]\nmain(): none\n"
         "    print(f(false))\n",
@@ -566,6 +563,15 @@ class TestGuardasLista(RustBase):
                 _src, _exe, _c, tupla_c, tupla_s = \
                     self.correr_ambos({"main.tino": texto})
                 self.assertEqual(tupla_c, tupla_s)
+
+    def test_struct_literal_rechazo_par(self):
+        """El ctor con campo disjunto es estatico en ambos (rc 2 par)."""
+        texto = ("P = (x: Int)\nf(b: Bool): [Int]\n    if b\n"
+                 "        return [1]\n    return [P(x: \"a\")]\n"
+                 "main(): none\n    print(f(false))\n")
+        src, _exe, _cert, rc_c, err_c = self.compilar({"main.tino": texto})
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        self.assertEqual((rc_c, err_c), (rc_s, err_s))
 
 
 if __name__ == "__main__":
