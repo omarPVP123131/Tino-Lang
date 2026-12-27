@@ -1,6 +1,6 @@
 # T-0025 — El elemento de un `Chan` no se impone si la cola no está vacía
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: paridad / cobertura de guardas
 - RFC relacionado: RFC 0007 §2 (canales)
@@ -29,8 +29,13 @@ cola, igual que pasaba con Shared/Permit (T-0014, cerrado).
 
 ## Resolución
 
-Pendiente. Misma receta que T-0014 sobre la cola encolada: si el
-elemento origen está contenido en el destino, pasa; si son
-disjuntos y hay valores encolados, no pasa; en el resto, recorrer
-la cola probando cada valor. El recorrido debe hacerse sin pisar el
-registro de frame (rbp) del código de usuario.
+Cerrado en `c1a5b63` con la receta de T-0014 sobre la cola
+encolada: si el elemento origen está contenido en el destino pasa;
+si son disjuntos en ambos sentidos solo pasa con la cola vacía; en
+el resto se recorre cada valor encolado (índice en `[rsp]`, canal en
+`[rsp+8]`, índice circular `(head+i) % alloc`) probándolo contra el
+elemento destino, sin tocar `rbp`. El reetiquetado con la cola
+vacía sigue legal en ambos, como antes.
+
+Pruebas: `test_regresion_rust.py::TestGuardasChan` (ocho casos,
+rc/stdout/stderr idénticos al espec).

@@ -1,6 +1,6 @@
 # T-0021 — Cobertura: igualdad de `Text`/`Bytes`/structs no compilada
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: cobertura
 - RFC relacionado: RFC 0002 (comparación)
@@ -27,6 +27,15 @@ implementable sin rediseño: igualdad por contenido para
 
 ## Resolución
 
-Pendiente. Implementar `==`/`<>` por contenido para esos tres tipos
-en `binop`, con paridad de pruebas en
-`test_regresion_rust.py`.
+Cerrado en `c1a5b63`: `binop` despacha `==`/`<>` por la forma
+borrada del tipo (lista/struct/texto/bytes/escalar). `Text` y
+`Bytes` comparan por contenido con el ayudante `r_eq_bytes`
+(longitud + bytes); los structs comparan campo a campo y las
+listas elemento a elemento, recursivo (incluye listas anidadas y
+structs con campos lista). Las uniones cuyas ramas comparten forma
+colapsan a ella (`[[1, 2], [3]]` compara bien); cuando la forma es
+dinámica (p. ej. elementos `[Int|Text]`) la igualdad es rc 2
+honesto en compilación, nunca una comparación de punteros a
+ciegas — los valores no llevan tag, como en T-0002.
+
+Pruebas: `test_regresion_rust.py::TestIgualdadContenido`.
