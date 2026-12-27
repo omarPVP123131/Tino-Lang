@@ -8,7 +8,6 @@
 pub mod check;
 pub mod codegen;
 pub mod contract;
-pub mod lexer;
-pub mod parser;
-pub mod sha256;
-pub mod types;
+// El frente vive en el crate `tino-syntax`; se re-exporta para
+// no romper rutas (`tino::parser`, ...) de consumidores actuales.
+pub use tino_syntax::{lexer, parser, sha256, types};

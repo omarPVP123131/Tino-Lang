@@ -1,6 +1,6 @@
 //! Léxico del RFC 0002 — traducción fiel de tokenize() en spec/tino_spec.py.
 
-use crate::check::StaticError;
+use crate::diag::StaticError;
 
 #[derive(Clone, Debug)]
 pub enum Tok {

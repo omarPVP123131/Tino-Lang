@@ -1,6 +1,6 @@
 //! AST y parser del RFC 0002 — traducción de Parser en spec/tino_spec.py.
 
-use crate::check::StaticError;
+use crate::diag::StaticError;
 use crate::lexer::{tokenize, Tok, Token};
 use crate::types::Ty;
 use std::cell::{Cell, RefCell};
@@ -300,7 +300,7 @@ impl<'a> Parser<'a> {
                 let name_tok = self.next();
                 self.next(); // '='
                 let name = match &name_tok.t { Tok::Id(w) => w.clone(), _ => String::new() };
-                if crate::check::is_reserved(&name) {
+                if crate::diag::is_reserved(&name) {
                     return Err(StaticError {
                         file: None,
                         msg: format!("'{name}' is a reserved name"),
@@ -447,7 +447,7 @@ impl<'a> Parser<'a> {
             Tok::Id(w) => w.clone(),
             _ => String::new(),
         };
-        if crate::check::is_reserved(&name) {
+        if crate::diag::is_reserved(&name) {
             return Err(self.reserved_err(&name_tok));
         }
         self.expect_op("(")?;
@@ -523,7 +523,7 @@ impl<'a> Parser<'a> {
                     return Err(self.err_here("expected parameter name", &nt));
                 }
             };
-            if crate::check::is_reserved(&pname) {
+            if crate::diag::is_reserved(&pname) {
                 return Err(self.reserved_err(&nt));
             }
             self.expect_op(":")?;
@@ -702,7 +702,7 @@ impl<'a> Parser<'a> {
                     Tok::Id(w) => w.clone(),
                     _ => String::new(),
                 };
-                if crate::check::is_reserved(&name) {
+                if crate::diag::is_reserved(&name) {
                     return Err(self.reserved_err(&name_tok));
                 }
                 let ty = self.parse_type()?;
@@ -780,7 +780,7 @@ impl<'a> Parser<'a> {
                 }
                 if walked && self.peek(0).is_op("=") {
                     self.next(); // '='
-                    if path.is_empty() && crate::check::is_reserved(&name) {
+                    if path.is_empty() && crate::diag::is_reserved(&name) {
                         return Err(self.reserved_err(&name_tok));
                     }
                     let init = self.parse_expr()?;
@@ -899,7 +899,7 @@ impl<'a> Parser<'a> {
                     "expected a loop variable after 'each'", &v));
             }
         };
-        if crate::check::is_reserved(&var) {
+        if crate::diag::is_reserved(&var) {
             return Err(self.reserved_err(&v));
         }
         let it = self.next();
@@ -1374,7 +1374,7 @@ impl<'a> Parser<'a> {
                             let chg = self.next();
                             let nxt = self.peek(0).clone();
                             let ok_var = matches!(&nxt.t, Tok::Id(w)
-                                if !crate::check::is_reserved(w))
+                                if !crate::diag::is_reserved(w))
                                 && !(self.peek(1).is_op(".")
                                      || self.peek(1).is_op("(")
                                      || self.peek(1).is_op("["));

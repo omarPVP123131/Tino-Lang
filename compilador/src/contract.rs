@@ -4,7 +4,8 @@
 //! resultados (demostrado / refutado / desconocido) y nunca chequeo en
 //! runtime. Topes de la norma: LIM=2^63, 12 átomos, 48 restricciones.
 
-use crate::check::{widen, FnInfo, Scope, StaticError};
+use crate::check::{widen, FnInfo, Scope};
+use tino_syntax::diag::StaticError;
 use crate::parser::{Kind, Lit, Node, Param, TargetStep};
 use crate::types::{resolve, subset3, Aliases, Trit, Ty};
 use std::cell::RefCell;

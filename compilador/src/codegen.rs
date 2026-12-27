@@ -3,7 +3,7 @@
 //! los mensajes de fallo se precalculan (el fragmento del 0002 es constante)
 //! y salen identicos a spec/tino_spec.py.
 
-use crate::check::StaticError;
+use tino_syntax::diag::StaticError;
 use crate::parser::{Kind, Lit, Node};
 use crate::types::{choose_size, resolve, subset3, Aliases, Trit, Ty};
 use std::collections::HashMap;
