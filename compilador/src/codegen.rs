@@ -101,6 +101,8 @@ struct Asm {
     user_funcs: std::collections::HashSet<String>,
     str_n: usize,
     lbl_n: usize,
+    list_printers: Vec<(String, Ty)>,
+    list_seen: std::collections::HashSet<String>,
 }
 
 impl Asm {
@@ -119,6 +121,8 @@ impl Asm {
             user_funcs: std::collections::HashSet::new(),
             str_n: 0,
             lbl_n: 0,
+            list_printers: Vec::new(),
+            list_seen: std::collections::HashSet::new(),
         }
     }
     fn here(&self) -> usize {
@@ -447,6 +451,7 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
         "p_chan" => "q_chan".into(),
         "p_cap" => "q_cap".into(),
         // p_st_* ya termina sin salto de linea
+        other if other.starts_with("p_list_") => format!("q{}", &other[1..]),
         other => other.to_string(),
     }
 }
@@ -479,6 +484,7 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Base(b) if b == "Bytes" => "p_bytes".into(),
         Ty::Chan(_) => "p_chan".into(),
         Ty::Shared(_) | Ty::Permit(_) => "p_cap".into(),
+        Ty::List(e) => format!("p_list_{}", list_tag(&e, aliases)),
         _ => "p_int".into(),
     }
 }
@@ -491,15 +497,14 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
             }
             printable(&resolve(t, aliases), aliases)
         }
-        Ty::Range { .. } => true,
+        Ty::Range { .. } | Ty::Never => true,
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
         Ty::Where { base, .. } => printable(base, aliases),
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
-        Ty::Union(x, y) | Ty::Inter(x, y) => {
-            printable(x, aliases) && printable(y, aliases)
-        }
-        Ty::Any => true,
+        Ty::List(e) => printable(e, aliases),
         Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
+        // Union/Any/Mapa/Func/Real/none: error estatico honesto
+        // (espejo de printable_arg en check.rs).
         _ => false,
     }
 }
@@ -546,6 +551,254 @@ fn collect_structs(
     }
 }
 
+/// Etiqueta de tipo para impresoras de listas (una por tipo de elemento).
+fn list_tag(t: &Ty, aliases: &Aliases) -> String {
+    match resolve(t, aliases) {
+        Ty::Base(b) => match b.as_str() {
+            "Int" | "Real" => "i".into(),
+            "Bool" => "b".into(),
+            "Text" => "t".into(),
+            "Bytes" => "y".into(),
+            _ => "i".into(),
+        },
+        Ty::Range { .. } => "i".into(),
+        Ty::Never => "n".into(),
+        Ty::Any => "a".into(),
+        Ty::None_ => "o".into(),
+        Ty::List(e) => format!("l{}", list_tag(&e, aliases)),
+        Ty::Struct(_) => {
+            let r = resolve(t, aliases);
+            for (k, v) in aliases {
+                if *v == r {
+                    return format!("s{k}");
+                }
+            }
+            "i".into()
+        }
+        Ty::Name(..) => "a".into(), // atomo
+        Ty::Chan(_) => "c".into(),
+        Ty::Shared(_) | Ty::Permit(_) => "k".into(),
+        Ty::Map(..) => "m".into(),
+        Ty::Func(..) => "f".into(),
+        Ty::Where { base, .. } => list_tag(&base, aliases),
+        Ty::Union(..) | Ty::Inter(..) => "u".into(),
+    }
+}
+
+/// Registra las impresoras de lista que el tipo necesita (recursivo).
+fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
+    match resolve(t, aliases) {
+        Ty::List(e) => {
+            let name = format!("p_list_{}", list_tag(&e, aliases));
+            if a.list_seen.insert(name.clone()) {
+                a.list_printers.push((name, (*e).clone()));
+            }
+            register_print_ty(a, &e, aliases);
+        }
+        Ty::Struct(fields) => {
+            for (_, ft) in fields.iter() {
+                register_print_ty(a, ft, aliases);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Impresora para un valor en posicion anidada (elemento de lista o campo
+/// de struct): el Text va entrecomillado, como en el fmt del interprete.
+fn q_printer_nested(t: &Ty, aliases: &Aliases) -> String {
+    if matches!(resolve(t, aliases), Ty::Base(ref b) if b == "Text") {
+        return "q_textq".into();
+    }
+    q_printer_for(t, aliases)
+}
+
+/// q_textq: rdi = Text; lo escribe entrecomillado escapando la barra, la
+/// comilla y el salto de linea, espejo del fmt para valores anidados.
+fn emit_textq(a: &mut Asm) {
+    a.mark("q_textq");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi]
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.b.extend(&[0x49, 0x01, 0xDC]); // add r12, rbx
+    a.b.extend(&[0xB1, 0x22]); // mov cl, '"'
+    emit_write_byte(a);
+    let tq_loop = a.label();
+    let tq_fin = a.label();
+    let tq_bs = a.label();
+    let tq_qt = a.label();
+    let tq_nl = a.label();
+    a.mark(&tq_loop);
+    a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
+    a.jcc(3, &tq_fin); // jae
+    a.b.extend(&[0x48, 0x0F, 0xB6, 0x0B]); // movzx ecx, byte [rbx]
+    a.b.extend(&[0x48, 0xFF, 0xC3]); // inc rbx
+    a.b.extend(&[0x80, 0xF9, 0x5C]); // cmp cl, '\'
+    a.jcc(4, &tq_bs); // je
+    a.b.extend(&[0x80, 0xF9, 0x22]); // cmp cl, '"'
+    a.jcc(4, &tq_qt); // je
+    a.b.extend(&[0x80, 0xF9, 0x0A]); // cmp cl, '\n'
+    a.jcc(4, &tq_nl); // je
+    emit_write_byte(a);
+    a.jmp(&tq_loop);
+    a.mark(&tq_bs);
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\' (el syscall pisa rcx)
+    emit_write_byte(a);
+    a.jmp(&tq_loop);
+    a.mark(&tq_qt);
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x22]); // mov cl, '"'
+    emit_write_byte(a);
+    a.jmp(&tq_loop);
+    a.mark(&tq_nl);
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x6E]); // mov cl, 'n'
+    emit_write_byte(a);
+    a.jmp(&tq_loop);
+    a.mark(&tq_fin);
+    a.b.extend(&[0xB1, 0x22]); // mov cl, '"'
+    emit_write_byte(a);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// r_text_len: rdi = Text -> rax = numero de puntos de codigo (como el
+/// .len del interprete; el campo guardado cuenta bytes UTF-8).
+fn emit_text_len(a: &mut Asm) {
+    a.mark("r_text_len");
+    a.b.extend(&[0x4C, 0x8B, 0x17]); // mov r10, [rdi] = bytes restantes
+    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
+    a.b.extend(&[0x31, 0xC9]); // xor ecx, ecx (cuenta)
+    let tl_done = a.label();
+    let tl_loop = a.label();
+    a.mark(&tl_loop);
+    a.b.extend(&[0x4D, 0x85, 0xD2]); // test r10, r10
+    a.jcc(4, &tl_done); // je: sin bytes, fin
+    a.b.extend(&[0x0F, 0xB6, 0x06]); // movzx eax, byte [rsi]
+    a.b.extend(&[0x49, 0xFF, 0xCA]); // dec r10
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x25, 0xC0, 0x00, 0x00, 0x00]); // and eax, 0xC0
+    a.b.extend(&[0x3D, 0x80, 0x00, 0x00, 0x00]); // cmp eax, 0x80
+    a.jcc(4, &tl_loop); // je: byte de continuacion, no cuenta
+    a.b.extend(&[0x48, 0xFF, 0xC1]); // inc rcx
+    a.jmp(&tl_loop);
+    a.mark(&tl_done);
+    a.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+    a.b.push(0xC3); // ret
+}
+
+/// p_list_X / q_list_X: rdi = lista; formato del fmt del interprete:
+/// `[e0, e1, ...]` con cada elemento por su impresora anidada.
+fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
+    register_print_ty(a, elem, aliases);
+    let qn = format!("q{}", &name[1..]);
+    let el = q_printer_nested(elem, aliases);
+    a.mark(name);
+    a.mov_edx(1);
+    let body = a.label();
+    a.jmp(&body);
+    a.mark(&qn);
+    a.b.extend(&[0x31, 0xD2]); // xor edx, edx
+    a.mark(&body);
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.b.extend(&[0x41, 0x89, 0xD6]); // mov r14d, edx
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi] = len
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.b.extend(&[0x49, 0x89, 0xDD]); // mov r13, rbx (inicio)
+    a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8]
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    let lp_loop = a.label();
+    let lp_done = a.label();
+    let lp_first = a.label();
+    let lp_fin = a.label();
+    a.mark(&lp_loop);
+    a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
+    a.jcc(3, &lp_done); // jae
+    a.b.extend(&[0x4C, 0x39, 0xEB]); // cmp rbx, r13
+    a.jcc(4, &lp_first); // je: primero, sin separador
+    a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+    emit_write_byte(a);
+    a.mark(&lp_first);
+    a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.call(&el);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.jmp(&lp_loop);
+    a.mark(&lp_done);
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    a.b.extend(&[0x45, 0x85, 0xF6]); // test r14d, r14d
+    a.jcc(4, &lp_fin); // je: sin salto (q_)
+    a.b.extend(&[0xB1, 0x0A]); // mov cl, '\n'
+    emit_write_byte(a);
+    a.mark(&lp_fin);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// print de una lista literal: elemento a elemento, cada uno con la
+/// impresora de su tipo estatico (los elementos pueden diferir: el
+/// interprete despacha por valor y aqui decidimos por elemento).
+fn emit_print_literal(
+    a: &mut Asm,
+    node: &Node,
+    frame: &Frame,
+    ctx: &mut Ctx,
+    aliases: &Aliases,
+) -> Result<(), StaticError> {
+    let elems = match &node.kind {
+        Kind::List { elems } => elems,
+        _ => unreachable!(),
+    };
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    for (i, el) in elems.iter().enumerate() {
+        if i > 0 {
+            a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+            emit_write_byte(a);
+            a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+            emit_write_byte(a);
+        }
+        if matches!(el.kind, Kind::List { .. }) {
+            emit_print_literal(a, el, frame, ctx, aliases)?;
+        } else {
+            a.emit(el, frame, ctx, aliases)?;
+            a.pop_rax();
+            a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            register_print_ty(a, &el.ty(), aliases);
+            let pr = q_printer_nested(&el.ty(), aliases);
+            a.call(&pr);
+        }
+    }
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    Ok(())
+}
+
 /// p_st_N: escribe `Nombre(f: v, ...)` en stdout, espejo de render(spec).
 fn emit_struct_printer(
     a: &mut Asm,
@@ -584,7 +837,7 @@ fn emit_struct_printer(
         a.mov_eax(1);
         a.syscall();
         a.b.extend(&[0x49, 0x8B, 0x7C, 0x24, (8 * i) as u8]); // mov rdi,[r12+8i]
-        a.call(&q_printer_for(ft, aliases));
+        a.call(&q_printer_nested(ft, aliases));
     }
     let cb = a.str_blob(b")".to_vec());
     a.movabs_rax_label(&cb);
@@ -750,6 +1003,7 @@ pub fn compile(
             let t = e.ty();
             check_printable(&t, aliases, e)?;
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            register_print_ty(&mut a, &t, aliases);
             let pr = printer_for(&t, aliases);
             a.call(&pr);
             if pr.starts_with("p_st_") {
@@ -844,6 +1098,7 @@ pub fn compile(
             let t = e.ty();
             check_printable(&t, aliases, e)?;
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            register_print_ty(&mut a, &t, aliases);
             let pr = printer_for(&t, aliases);
             a.call(&pr);
             if pr.starts_with("p_st_") {
@@ -885,7 +1140,17 @@ pub fn compile(
         );
     }
     for (name, fts) in &st_list {
+        for (_, ft) in fts {
+            register_print_ty(&mut a, ft, aliases);
+        }
         emit_struct_printer(&mut a, name, fts, aliases);
+    }
+    // ---- impresoras de listas (tipadas, recursivas)
+    let mut li = 0;
+    while li < a.list_printers.len() {
+        let (lname, lelem) = a.list_printers[li].clone();
+        emit_list_printer(&mut a, &lname, &lelem, aliases);
+        li += 1;
     }
 
     // ---- rodata: booleanos
@@ -1477,7 +1742,16 @@ impl Asm {
                 self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
                 if name == "len" {
-                    self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                    let is_text = matches!(
+                        resolve(&a.ty(), aliases),
+                        Ty::Base(ref b) if b == "Text"
+                    );
+                    if is_text {
+                        self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                        self.call("r_text_len");
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                    }
                 } else {
                     let idx = struct_field_index(&a.ty(), name, aliases);
                     let off = (idx as i32) * 8;
@@ -1550,11 +1824,17 @@ impl Asm {
                         if i > 0 {
                             self.call("sp");
                         }
-                        self.emit(arg, frame, ctx, aliases)?;
-                        self.pop_rax();
-                        self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-                        let pr = q_printer_for(&arg.ty(), aliases);
-                        self.call(&pr);
+                        if matches!(arg.kind, Kind::List { .. }) {
+                            emit_print_literal(
+                                self, arg, frame, ctx, aliases)?;
+                        } else {
+                            self.emit(arg, frame, ctx, aliases)?;
+                            self.pop_rax();
+                            self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                            register_print_ty(self, &arg.ty(), aliases);
+                            let pr = q_printer_for(&arg.ty(), aliases);
+                            self.call(&pr);
+                        }
                     }
                     self.call("nl");
                     self.mov_rax_imm32(0); // print devuelve none
@@ -3757,6 +4037,8 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     // fail_index: rdi = idx, rsi = n, rdx = line; imprime el mismo
     // mensaje que el oraculo (RFC 0004, seccion 8) y sale con codigo 1.
     emit_fail_index(a);
+    emit_textq(a);
+    emit_text_len(a);
     // p_int: rdi = entero; escribe decimal + "\n"
     a.mark("p_int");
     a.mov_rax_rdi();

@@ -19,6 +19,10 @@ const USAGE: &str = "usage: tino <file.tino> [-o output]\n\
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && matches!(args[1].as_str(), "--help" | "-h" | "help") {
+        println!("{USAGE}");
+        return;
+    }
     if args.len() >= 2 {
         match args[1].as_str() {
             "run" => cmd_run(&args[2..]),

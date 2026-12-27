@@ -251,6 +251,9 @@ def tokenize(src):
                         buf.append(mapping[e])
                     elif e == "x":
                         h = src[i + 2:i + 4]
+                        if len(h) != 2 or any(
+                                c not in "0123456789abcdefABCDEF" for c in h):
+                            raise StaticError("bad escape", line, col, 2)
                         buf.append(chr(int(h, 16)))
                         i += 2
                         col += 2
@@ -353,6 +356,7 @@ class Parser:
         self.toks = toks
         self.pos = 0
         self.in_contract = False
+        self._depth = 0
 
     def peek(self, off=0):
         return self.toks[min(self.pos + off, len(self.toks) - 1)]
@@ -829,6 +833,16 @@ class Parser:
     # ---------------- tipos
 
     def parse_type(self):
+        self._depth += 1
+        if self._depth > 1000:
+            t = self.peek()
+            raise StaticError("type too deeply nested", t[2], t[3], 1)
+        try:
+            return self._parse_type()
+        finally:
+            self._depth -= 1
+
+    def _parse_type(self):
         t = self.parse_type_inter()
         while self.peek()[0] == "op" and self.peek()[1] == "|":
             self.next()
@@ -931,7 +945,14 @@ class Parser:
     # ---------------- expresiones
 
     def parse_expr(self):
-        return self.parse_or()
+        self._depth += 1
+        if self._depth > 1000:
+            t = self.peek()
+            raise StaticError("expression too deeply nested", t[2], t[3], 1)
+        try:
+            return self.parse_or()
+        finally:
+            self._depth -= 1
 
     def parse_or(self):
         left = self.parse_and()
@@ -950,6 +971,16 @@ class Parser:
         return left
 
     def parse_not(self):
+        self._depth += 1
+        if self._depth > 1000:
+            t = self.peek()
+            raise StaticError("expression too deeply nested", t[2], t[3], 1)
+        try:
+            return self._parse_not()
+        finally:
+            self._depth -= 1
+
+    def _parse_not(self):
         if self.peek()[0] == "id" and self.peek()[1] == "not":
             op = self.next()
             e = self.parse_not()
@@ -986,6 +1017,16 @@ class Parser:
         return left
 
     def parse_unary(self):
+        self._depth += 1
+        if self._depth > 1000:
+            t = self.peek()
+            raise StaticError("expression too deeply nested", t[2], t[3], 1)
+        try:
+            return self._parse_unary()
+        finally:
+            self._depth -= 1
+
+    def _parse_unary(self):
         t = self.peek()
         if t[0] == "op" and t[1] == "-":
             self.next()

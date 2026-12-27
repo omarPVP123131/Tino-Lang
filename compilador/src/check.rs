@@ -184,6 +184,36 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     }
 }
 
+/// ¿Puede el builtin print mostrar este tipo sin mentir? Espejo de
+/// printable() en codegen.rs (que gobierna el eco de expresiones
+/// superiores): mantener ambos en sintonia.
+pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
+        Ty::Range { .. } | Ty::Never => true,
+        Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
+        Ty::Name(..) => true, // atomo: resolve no lo despliega
+        Ty::Struct(fields) => {
+            fields.iter().all(|(_, ft)| printable_arg(ft, aliases))
+        }
+        Ty::List(e) => printable_arg(&e, aliases),
+        Ty::Where { base, .. } => printable_arg(&base, aliases),
+        // Union/Any/Mapa/Func/Real/none: error estatico honesto (T-0002)
+        _ => false,
+    }
+}
+
+/// Una lista literal se imprime elemento a elemento (codegen): cada
+/// elemento debe ser imprimible por su tipo o ser otra lista literal.
+fn literal_printable(n: &Node, aliases: &Aliases) -> bool {
+    match &n.kind {
+        Kind::List { elems } => elems.iter().all(|e| {
+            literal_printable(e, aliases) || printable_arg(&e.ty(), aliases)
+        }),
+        _ => false,
+    }
+}
+
 /// RFC 0007: Shared/Permit son lineales (tambien en uniones y alias).
 pub(crate) fn is_linear_type(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
@@ -1037,10 +1067,29 @@ impl<'a> Checker<'a> {
                 for a in args {
                     let ta = self.check_expr(a, env, statics)?;
                     if matches!(resolve(&ta, self.aliases), Ty::Func(..)) {
-                        return Err(StaticError::new(
+                        let mut err = StaticError::new(
                             "cannot print a function".to_string(),
                             a.line, a.col, 1,
-                        ));
+                        );
+                        err.help = Some(
+                            "call it first or pass a value".to_string());
+                        return Err(err);
+                    }
+                    if !printable_arg(&ta, self.aliases)
+                        && !literal_printable(a, self.aliases)
+                    {
+                        let mut err = StaticError::new(
+                            format!(
+                                "the compiler cannot print a value of type {} yet",
+                                crate::types::render(&ta, self.aliases, false)
+                            ),
+                            a.line, a.col, 1,
+                        );
+                        err.note = Some(
+                            "the reference interpreter prints it; the compiler catches up later"
+                                .to_string(),
+                        );
+                        return Err(err);
                     }
                 }
                 return Ok(Ty::None_);
@@ -3235,7 +3284,7 @@ fn mv_fnlit(
                     l, c, nm.len(),
                 );
                 err.help = Some(
-                    "pass it as an argument (it moves) instead of                      capturing it".to_string());
+                    "pass it as an argument (it moves) instead of capturing it".to_string());
                 return Err(err);
             }
             caps.insert(nm.clone(), ty);

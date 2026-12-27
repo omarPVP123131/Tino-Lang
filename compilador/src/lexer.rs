@@ -328,9 +328,27 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                 let v: f64 = raw.parse().unwrap_or(0.0);
                 toks.push(Token { t: Tok::Float(v), line, col: start_col });
             } else {
-                // los enteros grandes se saturan: el chequeador ya los rechaza
-                let v: i64 = raw.parse().unwrap_or(i64::MAX);
-                toks.push(Token { t: Tok::Int(v), line, col: start_col });
+                // fuera del rango de Int: error estatico, nunca una
+                // saturacion silenciosa (ticket T-0007)
+                let v: i128 = match raw.parse() {
+                    Ok(v) => v,
+                    Err(_) => i128::MAX,
+                };
+                if v > i64::MAX as i128 {
+                    return Err(StaticError {
+                        file: None,
+                        msg: "integer literal out of range".to_string(),
+                        line,
+                        col: start_col,
+                        length: raw.len(),
+                        note: None,
+                        help: Some(
+                            "Int literals range from -9223372036854775807 \
+                             to 9223372036854775807"
+                                .to_string()),
+                    });
+                }
+                toks.push(Token { t: Tok::Int(v as i64), line, col: start_col });
             }
             i = j;
             continue;

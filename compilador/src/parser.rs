@@ -170,11 +170,25 @@ pub struct Parser<'a> {
     pos: usize,
     // dentro de una clausula de contrato (RFC 0005): habilita old(p)
     in_contract: bool,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn nest_err(&self, msg: &str) -> StaticError {
+        let t = self.peek(0);
+        StaticError {
+            file: None,
+            msg: msg.to_string(),
+            line: t.line,
+            col: t.col,
+            length: 1,
+            note: None,
+            help: None,
+        }
+    }
+
     pub fn new(toks: &'a [Token]) -> Parser<'a> {
-        Parser { toks, pos: 0, in_contract: false }
+        Parser { toks, pos: 0, in_contract: false, depth: 0 }
     }
 
     fn peek(&self, off: usize) -> &Token {
@@ -968,6 +982,16 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ tipos
 
     pub fn parse_type(&mut self) -> Result<Ty, StaticError> {
+        self.depth += 1;
+        if self.depth > 1000 {
+            return Err(self.nest_err("type too deeply nested"));
+        }
+        let r = self.parse_type_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_type_inner(&mut self) -> Result<Ty, StaticError> {
         let mut t = self.parse_type_inter()?;
         while self.peek(0).is_op("|") {
             self.next();
@@ -1158,7 +1182,13 @@ impl<'a> Parser<'a> {
     // -------------------------------------------------------- expresiones
 
     pub fn parse_expr(&mut self) -> Result<Node, StaticError> {
-        self.parse_or()
+        self.depth += 1;
+        if self.depth > 1000 {
+            return Err(self.nest_err("expression too deeply nested"));
+        }
+        let r = self.parse_or();
+        self.depth -= 1;
+        r
     }
 
     fn parse_or(&mut self) -> Result<Node, StaticError> {
@@ -1190,6 +1220,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_not(&mut self) -> Result<Node, StaticError> {
+        self.depth += 1;
+        if self.depth > 1000 {
+            return Err(self.nest_err("expression too deeply nested"));
+        }
+        let r = self.parse_not_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_not_inner(&mut self) -> Result<Node, StaticError> {
         if self.peek(0).is_id("not") {
             let op = self.next();
             let e = self.parse_not()?;
@@ -1264,6 +1304,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Node, StaticError> {
+        self.depth += 1;
+        if self.depth > 1000 {
+            return Err(self.nest_err("expression too deeply nested"));
+        }
+        let r = self.parse_unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Node, StaticError> {
         if self.peek(0).is_op("-") {
             let t = self.next();
             let e = self.parse_unary()?;
