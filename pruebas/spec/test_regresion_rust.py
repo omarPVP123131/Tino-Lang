@@ -337,5 +337,140 @@ class TestCliEscritura(RustBase):
         self.assertFalse(os.path.exists(exe))
 
 
+class TestGuardasChan(RustBase):
+    """T-0025: reetiquetar un Chan valida lo ya encolado contra el
+    nuevo elemento (con la cola vacia el reetiquetado sigue legal)."""
+
+    CASOS = {
+        "texto_a_entero_con_cola": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    send(c, \"a\")\n"
+        "    d: Chan(Int) = c\n    print(recv(d))\n",
+        "texto_a_entero_vacio_ok": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    d: Chan(Int) = c\n"
+        "    send(d, 3)\n    print(recv(d))\n",
+        "rango_a_entero_ok": "main(): none\n"
+        "    c: Chan(0..10) = channel(2)\n    send(c, 5)\n"
+        "    d: Chan(Int) = c\n    print(recv(d))\n",
+        "entero_a_rango_mal": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 20)\n"
+        "    d: Chan(0..10) = c\n    print(recv(d))\n",
+        "asignacion_mala": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    send(c, \"a\")\n"
+        "    d: Chan(Int) = channel(2)\n    d = c\n    print(recv(d))\n",
+        "argumento_malo": "f(x: Chan(Int)): none\n    print(recv(x))\n"
+        "main(): none\n    c: Chan(Text) = channel(2)\n"
+        "    send(c, \"a\")\n    f(c)\n",
+        "cola_envolta_mala_al_final": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 1)\n    send(c, 2)\n"
+        "    print(recv(c))\n    send(c, 30)\n"
+        "    d: Chan(0..10) = c\n    print(recv(d))\n",
+        "mismo_tipo_ok": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 7)\n"
+        "    print(recv(c))\n",
+    }
+
+    def test_guardas_identicas(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestNoneImprimible(RustBase):
+    """T-0022: none es un escalar imprimible (directo, en listas
+    literales y tipadas, en campos de struct y en retorno)."""
+
+    CASOS = {
+        "directo": "main(): none\n    print(none)\n",
+        "lista_literal": "main(): none\n    print([none, none])\n",
+        "literal_mixta": "main(): none\n    print([1, none, true])\n",
+        "variable_anotada": "main(): none\n"
+        "    x: none = none\n    print(x)\n",
+        "variable_inferida": "main(): none\n    x = none\n    print(x)\n",
+        "lista_anotada": "main(): none\n"
+        "    xs: [none] = [none, none]\n    print(xs)\n",
+        "lista_inferida": "main(): none\n    xs = [none]\n    print(xs)\n",
+        "campo_struct": "P=(x: none, y: Int)\nmain(): none\n"
+        "    print(P(x: none, y: 2))\n    p: P = P(x: none, y: 3)\n"
+        "    print(p)\n",
+        "multi_argumento": "main(): none\n    print(1, none, true)\n",
+        "retorno": "f(): none\n    return none\nmain(): none\n"
+        "    print(f())\n",
+        "parametro": "f(a: none): none\n    print(a)\nmain(): none\n"
+        "    f(none)\n",
+        "igualdad": "main(): none\n    print(none == none)\n"
+        "    print(none <> none)\n    print(1 == none)\n"
+        "    print([none] == [none])\n",
+    }
+
+    def test_none_en_todas_partes(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestIgualdadContenido(RustBase):
+    """T-0021: ==/<> por contenido en Text, Bytes, structs y listas."""
+
+    CASOS = {
+        "bytes": "main(): none\n    b: Bytes = b\"ab\"\n"
+        "    print(b == b\"ab\")\n    print(b == b\"ac\")\n"
+        "    print(b <> b\"ab\")\n",
+        "texto": "main(): none\n    a: Text = \"hola\"\n"
+        "    print(a == \"hola\")\n    print(a == \"holaa\")\n"
+        "    print(\"x\" == a)\n",
+        "texto_copia": "main(): none\n    a: Text = \"xy\"\n"
+        "    b: Text = a\n    print(a == b)\n    print(a <> b)\n",
+        "struct_directo": "P=(x: Int, y: Int)\nmain(): none\n"
+        "    print(P(x: 1, y: 2) == P(x: 1, y: 2))\n"
+        "    print(P(x: 1, y: 2) == P(x: 1, y: 3))\n"
+        "    print(P(x: 1, y: 2) <> P(x: 9, y: 2))\n",
+        "struct_variables": "P=(x: Int)\nmain(): none\n"
+        "    p: P = P(x: 5)\n    q: P = P(x: 5)\n"
+        "    print(p == q)\n    print(p == P(x: 6))\n",
+        "struct_con_texto": "P=(s: Text, n: Int)\nmain(): none\n"
+        "    print(P(s: \"a\", n: 1) == P(s: \"a\", n: 1))\n"
+        "    print(P(s: \"a\", n: 1) == P(s: \"b\", n: 1))\n",
+        "struct_anidado": "Q=(v: Int)\nP=(q: Q)\nmain(): none\n"
+        "    print(P(q: Q(v: 9)) == P(q: Q(v: 9)))\n"
+        "    print(P(q: Q(v: 9)) == P(q: Q(v: 8)))\n",
+        "lista": "main(): none\n    a: [Int] = [1, 2, 3]\n"
+        "    print(a == [1, 2, 3])\n    print(a == [1, 2])\n"
+        "    print(a == [1, 2, 4])\n    print([1] == [1])\n"
+        "    print([] == [])\n    print([1, 2] <> [1, 3])\n",
+        "lista_de_structs": "P=(x: Int)\nmain(): none\n"
+        "    print([P(x: 1)] == [P(x: 1)])\n"
+        "    print([P(x: 1)] == [P(x: 2)])\n"
+        "    ps: [P] = [P(x: 3), P(x: 4)]\n"
+        "    print(ps == [P(x: 3), P(x: 4)])\n",
+        "struct_con_lista": "P=(xs: [Int])\nmain(): none\n"
+        "    print(P(xs: [1, 2]) == P(xs: [1, 2]))\n"
+        "    print(P(xs: [1, 2]) == P(xs: [1, 3]))\n",
+        "listas_anidadas": "main(): none\n"
+        "    print([[1, 2], [3]] == [[1, 2], [3]])\n"
+        "    print([[1, 2]] == [[1, 3]])\n"
+        "    print([[1], [2, 3]] == [[1], [2, 3]])\n",
+        "listas_de_texto": "main(): none\n"
+        "    print([\"a\", \"b\"] == [\"a\", \"b\"])\n"
+        "    print([\"a\"] == [\"b\"])\n",
+        "tipos_cruzados": "main(): none\n    print(1 == \"1\")\n"
+        "    print(\"1\" == b\"1\")\n    print(true == 1)\n"
+        "    print([1] == 1)\n",
+        "en_condicion": "main(): none\n    s: Text = \"si\"\n"
+        "    if s == \"si\"\n        print(1)\n    if s <> \"no\"\n"
+        "        print(2)\n",
+    }
+
+    def test_igualdad_por_contenido(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
 if __name__ == "__main__":
     unittest.main()

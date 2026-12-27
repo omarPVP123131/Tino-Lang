@@ -276,6 +276,15 @@ fn includes(a: &Ty, b: &Ty, aliases: &Aliases) -> Trit {
     if matches!(b, Ty::Never) {
         return Trit::No;
     }
+    if matches!(a, Ty::None_) {
+        return if matches!(b, Ty::None_) {
+            Trit::Yes
+        } else if matches!(b, Ty::Union(..)) {
+            Trit::Unknown
+        } else {
+            Trit::No
+        };
+    }
     // incrustacion Int -> Real
     if matches!(b, Ty::Base(n) if n == "Real")
         && (matches!(a, Ty::Range { .. })

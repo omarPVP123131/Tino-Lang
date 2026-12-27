@@ -158,7 +158,17 @@ impl Scope {
 /// RFC 0003 seccion 3: los tipos cuyo conjunto son enteros se ensanchan
 /// a Int (recursivo dentro de estructuras); el resto tal cual.
 pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
-    if is_intish(t, aliases) {
+    // none no se ensancha a Int: el compilado despacha la impresion
+    // por el tipo estatico y perder none imprimiria 0 en su lugar
+    // (el espec imprime por valor y no lo necesita). Las uniones con
+    // none tampoco colapsan a Int: siguen la via estructural.
+    let r0 = resolve(t, aliases);
+    if matches!(r0, Ty::None_) {
+        return t.clone();
+    }
+    if !(matches!(r0, Ty::Union(..)) && has_none(t, aliases))
+        && is_intish(t, aliases)
+    {
         return Ty::Base("Int".into());
     }
     // Un alias de struct conserva su nombre: es la etiqueta que el
@@ -205,9 +215,10 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Struct(fields) => {
             fields.iter().all(|(_, ft)| printable_arg(ft, aliases))
         }
+        Ty::None_ => true,
         Ty::List(e) => printable_arg(&e, aliases),
         Ty::Where { base, .. } => printable_arg(&base, aliases),
-        // Union/Any/Mapa/Func/Real/none: error estatico honesto (T-0002)
+        // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,
     }
 }

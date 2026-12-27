@@ -33,6 +33,7 @@ enum Value {
     Bool(bool),
     Text(String),
     Atom(String),
+    NoneVal,
 }
 
 impl Value {
@@ -42,6 +43,7 @@ impl Value {
             Value::Bool(b) => if *b { "true".into() } else { "false".into() },
             Value::Text(s) => format!("\"{s}\""),
             Value::Atom(n) => n.clone(),
+            Value::NoneVal => "none".into(),
         }
     }
 }
@@ -450,6 +452,7 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
         "p_atom" => "q_atom".into(),
         "p_chan" => "q_chan".into(),
         "p_cap" => "q_cap".into(),
+        "p_none" => "q_none".into(),
         // p_st_* ya termina sin salto de linea
         other if other.starts_with("p_list_") => format!("q{}", &other[1..]),
         other => other.to_string(),
@@ -592,6 +595,7 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Chan(_) => "p_chan".into(),
         Ty::Shared(_) | Ty::Permit(_) => "p_cap".into(),
         Ty::List(e) => format!("p_list_{}", list_tag(&e, aliases)),
+        Ty::None_ => "p_none".into(),
         _ => "p_int".into(),
     }
 }
@@ -610,7 +614,8 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
         Ty::List(e) => printable(e, aliases),
         Ty::Chan(_) | Ty::Shared(_) | Ty::Permit(_) => true,
-        // Union/Any/Mapa/Func/Real/none: error estatico honesto
+        Ty::None_ => true,
+        // Union/Any/Mapa/Func/Real: error estatico honesto
         // (espejo de printable_arg en check.rs).
         _ => false,
     }
@@ -1722,7 +1727,7 @@ impl Asm {
                     let lbl = self.bytes_blob(bs);
                     self.movabs_rax_label(&lbl);
                 }
-                Lit::None_ => return Err(unsupported(e, "none is not compiled yet")),
+                Lit::None_ => self.mov_rax_imm32(0), // centinela de none
             },
             Kind::Old(_) => {
                 return Err(unsupported(e, "old(p) only appears in contracts"));
@@ -2574,6 +2579,148 @@ impl Asm {
         Ok(())
     }
 
+    /// Igualdad por valor (== del espec): rax = a, rcx = b -> rax = 1/0.
+    /// Despacha por la forma borrada de ambos tipos (eq_shape):
+    /// Text/Bytes por contenido (r_eq_bytes), structs campo a campo
+    /// y listas elemento a elemento, recursivo.
+    fn emit_eq_values(
+        &mut self,
+        e: &Node,
+        ta: &Ty,
+        tb: &Ty,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let sa = eq_shape(ta, aliases, 0);
+        let sb = eq_shape(tb, aliases, 0);
+        self.emit_eq_shape(e, &sa, &sb)
+    }
+
+    /// Emite la comparacion de dos valores cuyas formas son sa y sb
+    /// (rax = a, rcx = b -> rax = 1/0). Los operandos en recorrido
+    /// viven en la pila (slots [b][a] en structs, [i][b][a] en
+    /// listas) y cada nivel los retira en todos los caminos.
+    fn emit_eq_shape(
+        &mut self,
+        e: &Node,
+        sa: &EqShape,
+        sb: &EqShape,
+    ) -> Result<(), StaticError> {
+        if sa != sb {
+            // Formas distintas conocidas: nunca iguales (como _eq).
+            // Forma dinamica en algun lado: sin tag en el valor no
+            // hay comparacion honesta; rc 2 en compilacion.
+            if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
+                return Err(unsupported(
+                    e,
+                    "equality of values without a static shape is not compiled yet",
+                ));
+            }
+            self.mov_rax_imm32(0);
+            return Ok(());
+        }
+        match sa {
+            // Never no tiene valores: la rama es inalcanzable (el
+            // bucle de la lista vacia ni siquiera entra).
+            EqShape::Never => {
+                self.mov_rax_imm32(1);
+            }
+            EqShape::Int | EqShape::Bool | EqShape::Atom | EqShape::None => {
+                self.cmp_rax_rcx();
+                self.setcc_al(4); // sete
+                self.movzx_rax_al();
+            }
+            EqShape::Text | EqShape::Bytes => {
+                self.mov_rdi_rax();
+                self.b.extend(&[0x48, 0x89, 0xCE]); // mov rsi, rcx
+                self.call("r_eq_bytes");
+            }
+            EqShape::Struct(fields) => {
+                let false_l = self.label();
+                let end_l = self.label();
+                self.push_rax(); // a
+                self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
+                for (i, (_, fs)) in fields.iter().enumerate() {
+                    self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                    self.load_mem(Reg::Rax, Reg::Rax, (i * 8) as i32);
+                    self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                    self.load_mem(Reg::Rcx, Reg::Rcx, (i * 8) as i32);
+                    self.emit_eq_shape(e, fs, fs)?;
+                    self.test_rax();
+                    self.jcc(4, &false_l); // je: campo distinto
+                }
+                self.pop_rcx(); // b
+                self.pop_rax(); // a
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&false_l);
+                self.pop_rcx();
+                self.pop_rax();
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+            }
+            EqShape::List(elem) => {
+                let false_l = self.label();
+                let true_l = self.label();
+                let end_l = self.label();
+                let loop_l = self.label();
+                self.push_rax(); // a
+                self.push_reg(Reg::Rcx); // b
+                self.mov_rax_imm32(0);
+                self.push_rax(); // i: [rsp]=i, [rsp+8]=b, [rsp+16]=a
+                self.load_mem(Reg::Rax, Reg::Rsp, 16);
+                self.load_mem(Reg::Rax, Reg::Rax, 0); // len a
+                self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+                self.load_mem(Reg::Rcx, Reg::Rcx, 0); // len b
+                self.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.jcc(5, &false_l); // jne: longitudes distintas
+                self.mark(&loop_l);
+                self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
+                self.load_mem(Reg::Rcx, Reg::Rsp, 16);
+                self.load_mem(Reg::Rcx, Reg::Rcx, 0); // len a
+                self.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.jcc(3, &true_l); // jae: i >= len
+                self.load_mem(Reg::Rax, Reg::Rsp, 16);
+                self.load_mem(Reg::Rdx, Reg::Rsp, 0);
+                self.add_ri32(Reg::Rdx, 1);
+                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                self.add_rr(Reg::Rax, Reg::Rdx);
+                self.load_mem(Reg::Rax, Reg::Rax, 0); // a[1+i]
+                self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+                self.load_mem(Reg::Rdx, Reg::Rsp, 0);
+                self.add_ri32(Reg::Rdx, 1);
+                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                self.add_rr(Reg::Rcx, Reg::Rdx);
+                self.load_mem(Reg::Rcx, Reg::Rcx, 0); // b[1+i]
+                self.emit_eq_shape(e, elem, elem)?;
+                self.test_rax();
+                self.jcc(4, &false_l); // je: elemento distinto
+                self.load_mem(Reg::Rax, Reg::Rsp, 0);
+                self.add_ri32(Reg::Rax, 1);
+                self.store_mem(Reg::Rsp, Reg::Rax, 0);
+                self.jmp(&loop_l);
+                self.mark(&true_l);
+                self.pop_rax();
+                self.pop_rax();
+                self.pop_rax();
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&false_l);
+                self.pop_rax();
+                self.pop_rax();
+                self.pop_rax();
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+            }
+            EqShape::Dyn => {
+                return Err(unsupported(
+                    e,
+                    "equality of values without a static shape is not compiled yet",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn binop(
         &mut self,
         e: &Node,
@@ -2587,6 +2734,19 @@ impl Asm {
             "and" => self.b.extend(&[0x48, 0x21, 0xC8]), // and rax, rcx
             "or" => self.b.extend(&[0x48, 0x09, 0xC8]),  // or rax, rcx
             "==" | "<>" => {
+                let ta = resolve(&a.ty(), aliases);
+                let tb = resolve(&b.ty(), aliases);
+                let especial = |t: &Ty| {
+                    matches!(t, Ty::Base(b) if b == "Text" || b == "Bytes")
+                        || matches!(t, Ty::Struct(_) | Ty::List(_))
+                };
+                if especial(&ta) || especial(&tb) {
+                    self.emit_eq_values(e, &ta, &tb, aliases)?;
+                    if op == "<>" {
+                        self.b.extend(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+                    }
+                    return Ok(());
+                }
                 let ka = cmp_kind(&a.ty(), aliases);
                 let kb = cmp_kind(&b.ty(), aliases);
                 if ka == 3 || kb == 3 {
@@ -2785,8 +2945,89 @@ impl Asm {
                 _ => None,
             }
         }
+        fn chan_elem(t: &Ty) -> Option<Ty> {
+            match t {
+                Ty::Chan(el) => Some((**el).clone()),
+                _ => None,
+            }
+        }
         let src_t = resolve(&e.ty(), aliases);
         let dst_t = resolve(g, aliases);
+        if let (Some(se), Some(ge)) = (chan_elem(&src_t), chan_elem(&dst_t)) {
+            if subset3(&se, &ge, aliases) == Trit::Yes {
+                self.mov_r9_rax();
+                self.mov_rax_imm32(1);
+                return Ok(());
+            }
+            if subset3(&se, &ge, aliases) == Trit::No
+                && subset3(&ge, &se, aliases) == Trit::No
+            {
+                // Elemento disjunto en ambos sentidos: solo pasa con
+                // la cola vacia (canal[0]=cap [8]=len [16]=head
+                // [24]=queue [64]=alloc reservado).
+                self.mov_r9_rax(); // r9 = canal (lo restaura el llamador)
+                self.load_mem(Reg::Rax, Reg::R9, 8); // len
+                let empty_l = self.label();
+                let end_l = self.label();
+                self.test_rax();
+                self.jcc(4, &empty_l); // je: cola vacia -> pasa
+                self.mov_rax_imm32(0);
+                self.jmp(&end_l);
+                self.mark(&empty_l);
+                self.mov_rax_imm32(1);
+                self.mark(&end_l);
+                return Ok(());
+            }
+            // Recorrer lo encolado contra el elemento destino:
+            // [rsp]=i, [rsp+8]=canal (sin tocar rbp ni el marco).
+            let loop_l = self.label();
+            let true_l = self.label();
+            let false_l = self.label();
+            let end_l = self.label();
+            self.mov_r9_rax();
+            self.push_reg(Reg::R9); // canal
+            self.mov_rax_imm32(0);
+            self.push_rax(); // i = 0
+            self.mark(&loop_l);
+            self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+            self.load_mem(Reg::Rcx, Reg::Rcx, 8); // len
+            self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
+            self.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.jcc(3, &true_l); // jae: i >= len
+            // idx = (head + i) % alloc; rax = queue[idx]
+            self.load_mem(Reg::Rax, Reg::Rsp, 8);
+            self.load_mem(Reg::Rdx, Reg::Rax, 16); // head
+            self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
+            self.add_rr(Reg::Rdx, Reg::Rax);
+            self.mov_rr(Reg::Rax, Reg::Rdx);
+            self.mov_ri32(Reg::Rdx, 0);
+            self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+            self.load_mem(Reg::Rcx, Reg::Rcx, 64); // alloc
+            self.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
+            self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+            self.load_mem(Reg::Rax, Reg::Rsp, 8);
+            self.load_mem(Reg::Rcx, Reg::Rax, 24); // queue
+            self.add_rr(Reg::Rcx, Reg::Rdx);
+            self.load_mem(Reg::Rax, Reg::Rcx, 0); // valor encolado
+            self.emit_fits(Reg::Rax, &ge, frame, ctx, aliases)?;
+            self.test_rax();
+            self.jcc(4, &false_l); // je: no pertenece
+            self.load_mem(Reg::Rax, Reg::Rsp, 0);
+            self.add_ri32(Reg::Rax, 1);
+            self.store_mem(Reg::Rsp, Reg::Rax, 0);
+            self.jmp(&loop_l);
+            self.mark(&true_l);
+            self.pop_rax(); // i
+            self.pop_reg(Reg::R9); // canal original
+            self.mov_rax_imm32(1);
+            self.jmp(&end_l);
+            self.mark(&false_l);
+            self.pop_rax();
+            self.pop_reg(Reg::R9);
+            self.mov_rax_imm32(0);
+            self.mark(&end_l);
+            return Ok(());
+        }
         if let (Some(se), Some(ge)) = (cap_elem(&src_t), cap_elem(&dst_t)) {
             if subset3(&se, &ge, aliases) == Trit::Yes {
                 self.mov_r9_rax();
@@ -2850,6 +3091,12 @@ impl Asm {
             Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text"
                 || b == "Bytes" => {
                 self.mov_rax_imm32(1)
+            }
+            Ty::None_ => {
+                self.mov_rax_r9();
+                self.cmp_rax_imm(0);
+                self.setcc_al(4); // sete: solo el centinela es none
+                self.movzx_rax_al();
             }
             // Chan/Shared/Permit (RFC 0007): el valor nace de su unico
             // constructor (channel/shared/permit) ya chequeado; como en
@@ -2915,12 +3162,71 @@ impl Asm {
     }
 }
 
+/// Forma borrada de un tipo para la igualdad por contenido: los
+/// operadores ==/<> despachan por forma estatica (los valores no
+/// llevan tag). Una union cuyas ramas comparten forma colapsa a esa
+/// forma ([[1,2],[3]] tambien compara); el resto es Dyn y se rechaza
+/// en compilacion en vez de comparar punteros a ciegas.
+#[derive(Clone, PartialEq)]
+enum EqShape {
+    Int,
+    Bool,
+    Text,
+    Bytes,
+    Atom,
+    None,
+    Never,
+    List(Box<EqShape>),
+    Struct(Vec<(String, EqShape)>),
+    Dyn,
+}
+
+fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
+    if depth > 200 {
+        return EqShape::Dyn;
+    }
+    match resolve(t, aliases) {
+        Ty::Range { .. } => EqShape::Int,
+        Ty::Base(b) => match b.as_str() {
+            "Int" => EqShape::Int,
+            "Bool" => EqShape::Bool,
+            "Text" => EqShape::Text,
+            "Bytes" => EqShape::Bytes,
+            _ => EqShape::Dyn,
+        },
+        Ty::Name(..) => EqShape::Atom, // resolve no despliega atomos
+        Ty::None_ => EqShape::None,
+        Ty::Never => EqShape::Never,
+        Ty::List(e) => {
+            EqShape::List(Box::new(eq_shape(&e, aliases, depth + 1)))
+        }
+        Ty::Struct(fields) => EqShape::Struct(
+            fields
+                .into_iter()
+                .map(|(n, ft)| (n, eq_shape(&ft, aliases, depth + 1)))
+                .collect(),
+        ),
+        Ty::Where { base, .. } => eq_shape(&base, aliases, depth + 1),
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            let sa = eq_shape(&a, aliases, depth + 1);
+            let sb = eq_shape(&b, aliases, depth + 1);
+            if sa == sb {
+                sa
+            } else {
+                EqShape::Dyn
+            }
+        }
+        _ => EqShape::Dyn,
+    }
+}
+
 fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
     match resolve(t, aliases) {
         Ty::Range { .. } => 0,
         Ty::Base(b) if b == "Int" => 0,
         Ty::Base(b) if b == "Bool" => 1,
         Ty::Name(..) => 2,
+        Ty::None_ => 4,
         _ => 3,
     }
 }
@@ -2983,6 +3289,7 @@ fn const_eval(e: &Node) -> Option<Value> {
             Lit::Int(v) => Some(Value::Int(*v)),
             Lit::Bool(b) => Some(Value::Bool(*b)),
             Lit::Text(s) => Some(Value::Text(s.clone())),
+            Lit::None_ => Some(Value::NoneVal),
             _ => None,
         },
         Kind::Var(_) => match e.ty.borrow().clone()? {
@@ -3044,6 +3351,7 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
         Value::Int(i) => *i as u64,
         Value::Bool(b) => *b as u64,
         Value::Atom(name) => a.atom_id(name) as u64,
+        Value::NoneVal => 0,
         Value::Text(_) => {
             return Err(StaticError {
                 file: None,
@@ -3588,6 +3896,8 @@ fn emit_conc_runtime(a: &mut Asm) {
         ("q_chan", "<channel>"),
         ("p_cap", "<shared>"),
         ("q_cap", "<shared>"),
+        ("p_none", "none"),
+        ("q_none", "none"),
     ] {
         a.mark(label);
         let lbl = a.str_blob(s.as_bytes().to_vec());
@@ -4259,12 +4569,53 @@ fn emit_conc_runtime(a: &mut Asm) {
 
 // ------------------------------------------------------------- ayudantes
 
+/// r_eq_bytes: rdi = a, rsi = b ([len][bytes] en ambos) -> rax = 1
+/// si el contenido es identico, 0 si no. Preserva rbx y r13.
+fn emit_eq_bytes(a: &mut Asm) {
+    use Reg::*;
+    a.mark("r_eq_bytes");
+    a.push_reg(Rbx);
+    a.push_reg(R13);
+    a.mov_rr(Rbx, Rdi); // a
+    a.load_mem(R13, Rbx, 0); // len a (restante)
+    a.load_mem(Rax, Rsi, 0); // len b
+    a.cmp_rr(R13, Rax);
+    let false_l = a.label();
+    a.jcc(5, &false_l); // jne: longitudes distintas
+    a.add_ri32(Rbx, 8);
+    a.add_ri32(Rsi, 8);
+    let loop_l = a.label();
+    let true_l = a.label();
+    a.mark(&loop_l);
+    a.test_rr(R13, R13);
+    a.jcc(4, &true_l); // je: sin bytes restantes
+    a.b.extend(&[0x0F, 0xB6, 0x0B]); // movzx ecx, byte [rbx]
+    a.b.extend(&[0x0F, 0xB6, 0x16]); // movzx edx, byte [rsi]
+    a.cmp_rr(Rdx, Rcx);
+    a.jcc(5, &false_l); // jne: byte distinto
+    a.add_ri32(Rbx, 1);
+    a.add_ri32(Rsi, 1);
+    a.add_ri32(R13, -1);
+    a.jmp(&loop_l);
+    a.mark(&true_l);
+    a.mov_rax_imm32(1);
+    let done_l = a.label();
+    a.jmp(&done_l);
+    a.mark(&false_l);
+    a.mov_rax_imm32(0);
+    a.mark(&done_l);
+    a.pop_reg(R13);
+    a.pop_reg(Rbx);
+    a.b.push(0xC3); // ret
+}
+
 fn emit_helpers(a: &mut Asm, frame: &Frame) {
     // fail_index: rdi = idx, rsi = n, rdx = line; imprime el mismo
     // mensaje que el oraculo (RFC 0004, seccion 8) y sale con codigo 1.
     emit_fail_index(a);
     emit_textq(a);
     emit_text_len(a);
+    emit_eq_bytes(a);
     // p_int: rdi = entero; escribe decimal + "\n"
     a.mark("p_int");
     a.mov_rax_rdi();
