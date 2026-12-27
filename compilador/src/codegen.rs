@@ -447,7 +447,7 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
     match p.as_str() {
         "p_int" => "q_int".into(),
         "p_bool" => "q_bool".into(),
-        "p_text" => "q_text".into(),
+        "p_text" => "q_textq".into(), // T-0001: print usa render (RFC 0003 §7): entrecomillado
         "p_bytes" => "q_bytes".into(),
         "p_atom" => "q_atom".into(),
         "p_chan" => "q_chan".into(),
@@ -4668,31 +4668,9 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.syscall();
     a.jmp("nl");
 
-    // p_text: rdi = [len][bytes]; imprime "contenido"
+    // p_text: rdi = [len][bytes]; entrecomillado escapado + salto (render)
     a.mark("p_text");
-    a.b.push(0x57); // push rdi
-    a.b.push(0x6A);
-    a.b.push(0x22); // push '"'
-    a.b.extend(&[0x48, 0x89, 0xE6]);
-    a.mov_edx(1);
-    a.mov_edi(1);
-    a.mov_eax(1);
-    a.syscall();
-    a.pop_rax();
-    a.b.push(0x5F); // pop rdi
-    a.b.extend(&[0x48, 0x8B, 0x17]); // mov rdx, [rdi]
-    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
-    a.mov_eax(1);
-    a.mov_edi(1);
-    a.syscall();
-    a.b.push(0x6A);
-    a.b.push(0x22); // push '"'
-    a.b.extend(&[0x48, 0x89, 0xE6]);
-    a.mov_edx(1);
-    a.mov_edi(1);
-    a.mov_eax(1);
-    a.syscall();
-    a.pop_rax();
+    a.call("q_textq");
     a.jmp("nl");
 
     // p_atom: rdi = id; .ATOMS[id] = puntero a [len][bytes]

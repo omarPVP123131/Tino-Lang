@@ -175,5 +175,25 @@ class TestCliEspec(unittest.TestCase):
                 self.assertEqual(fh.readline().strip(), "TINO-CERT-1")
 
 
+class TestReservadasYPrincipio(unittest.TestCase):
+    """T-0004: la tesis y el RFC 0001 dicen la cifra real (30)."""
+
+    def test_reserved_son_30(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "spec"))
+        import tino_spec as _ts
+        self.assertEqual(len(_ts.RESERVED), 30)
+
+    def test_tesis_dice_30(self):
+        for nombre, frase in [("tesis.tex", "30 palabras reservadas"),
+                              ("tesis-en.tex", "30 reserved words")]:
+            with self.subTest(archivo=nombre):
+                ruta = os.path.join(os.path.dirname(__file__), "..", "..", "investigacion", nombre)
+                with open(ruta, encoding="utf-8") as fh:
+                    texto = fh.read()
+                self.assertIn(frase, texto)
+                self.assertNotIn("16 palabras reservadas", texto)
+                self.assertNotIn("16 reserved words", texto)
+
+
 if __name__ == "__main__":
     unittest.main()

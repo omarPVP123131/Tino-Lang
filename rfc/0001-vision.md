@@ -56,6 +56,8 @@ Nada más. Un programa no puede "caerse sin decir nada", ni escribir basura, ni 
 
 **Dieciséis palabras para todo el núcleo** (más `requires`/`ensures` cuando lleguen los contratos). Para comparar: Python tiene 35 y Rust pasa de 50.
 
+> **Corrección histórica (T-0004, auditoría QA):** el conjunto reservado actual tiene **30 palabras**: las 16 de esta sección, más el preludio no sombreable del RFC 0002 (`true`, `false`, `none`, `Int`, `Real`, `Bool`, `Text`, `Bytes`, `Never`, `Any`) y las de contratos del RFC 0005 (`requires`, `ensures`, `result`, `old`). La cifra vive en `RESERVED` (`spec/tino_spec.py` y `compilador/src/check.rs`) y la vigila una prueba de regresión.
+
 **Lo que todavía no se decide aquí** (se cierra en sus RFC): las palabras de los contratos (`requires`/`ensures` son las candidatas, 0005), los nombres de la biblioteca (`print`, `push`…, 0008) y la confirmación de los tipos base `Int`, `Real`, `Bool`, `Text` (0002).
 
 **Hola mundo** — el programa entero, sin nada más:

@@ -472,5 +472,29 @@ class TestIgualdadContenido(RustBase):
                 self.assertEqual(tupla_c, tupla_s)
 
 
+class TestPrintTextoTopLevel(RustBase):
+    """T-0001: print(Text) usa render (RFC 0003 §7): entrecomillado."""
+
+    CASOS = {
+        "directo": "main(): none\n    print(\"casa\")\n",
+        "multi_argumento": "main(): none\n    print(\"a\", 1, \"b\")\n",
+        "variable": "main(): none\n    s: Text = \"hola\"\n    print(s)\n",
+        "escapes": "main(): none\n    print(\"a\\\"b\\\\c\\nd\")\n",
+        "vacio": "main(): none\n    print(\"\")\n",
+        "retorno": "f(): Text\n    return \"hi\"\nmain(): none\n"
+        "    print(f())\n",
+        "fragmento": "\"casa\"\n",
+        "fragmento_escape": "\"a\\\"b\"\n",
+    }
+
+    def test_texto_entrecomillado(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[1], '"a\\"b"\n')
+
+
 if __name__ == "__main__":
     unittest.main()
