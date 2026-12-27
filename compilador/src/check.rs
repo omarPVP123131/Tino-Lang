@@ -31,11 +31,14 @@ pub struct StaticError {
     pub length: usize,
     pub note: Option<String>,
     pub help: Option<String>,
+    /// indice del archivo de origen en la expansion de modulos
+    /// (RFC 0008); None = el archivo principal
+    pub file: Option<usize>,
 }
 
 impl StaticError {
     fn new(msg: String, line: usize, col: usize, length: usize) -> StaticError {
-        StaticError { msg, line, col, length, note: None, help: None }
+        StaticError { msg, line, col, length, note: None, help: None, file: None }
     }
 }
 
@@ -98,6 +101,7 @@ pub struct FnInfo {
     pub ret: Ty,
     pub builtin_print: bool,
     pub builtin_conc: Option<String>,
+    pub builtin_lib: Option<String>,
     /// RFC 0005: clausulas de contrato (con tipos anotados al validar)
     pub requires: Vec<Node>,
     pub ensures: Vec<Node>,
@@ -1053,6 +1057,17 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // RFC 0008: biblioteca general (push/read/save/text)
+        if let Kind::Var(n) = &f.kind {
+            if !env.types.contains_key(n) {
+                if let Some(bname) = env.funcs.get(n)
+                    .and_then(|i| i.builtin_lib.clone())
+                {
+                    return self.check_lib_call(
+                        &bname, e, args, env, statics);
+                }
+            }
+        }
         let rf = resolve(&tf, self.aliases);
         let (argtys, ret) = match &rf {
             Ty::Func(at, rt) => (at.clone(), (**rt).clone()),
@@ -1421,6 +1436,136 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// RFC 0008: palabras de biblioteca generales (push/read/save/text),
+    /// espejo de check_lib_call de spec/tino_spec.py.
+    fn check_lib_call(
+        &self,
+        name: &str,
+        e: &Node,
+        args: &[Node],
+        env: &mut Scope,
+        statics: &mut Vec<StaticError>,
+    ) -> Result<Ty, StaticError> {
+        for a in args {
+            if a.change_arg.get() {
+                return Err(StaticError::new(
+                    format!("'{name}' does not accept 'change' arguments"),
+                    a.line, a.col, 1,
+                ));
+            }
+        }
+        let textt = Ty::Base("Text".into());
+        let bytest = Ty::Base("Bytes".into());
+        match name {
+            "push" => {
+                self.conc_arity(name, e, args.len(), 2)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                let r = resolve(&ta, self.aliases);
+                let elem = match &r {
+                    Ty::List(el) => (**el).clone(),
+                    Ty::Any => {
+                        args[0].guard.replace(Some(
+                            Ty::List(Box::new(Ty::Any))));
+                        Ty::Any
+                    }
+                    _ => {
+                        return Err(type_mismatch(
+                            &args[0], &ta,
+                            &Ty::List(Box::new(Ty::Any)),
+                            self.aliases,
+                            Some("'push' needs a list".to_string()),
+                        ));
+                    }
+                };
+                let tv = self.check_expr(&args[1], env, statics)?;
+                if is_linear_type(&tv, self.aliases) {
+                    let mut err = StaticError::new(
+                        "linear value cannot be stored in a list"
+                            .to_string(),
+                        args[1].line, args[1].col, 1,
+                    );
+                    err.help = Some(
+                        "move the value instead of storing it in a list"
+                            .to_string());
+                    return Err(err);
+                }
+                let out_elem = if matches!(
+                    subset3(&tv, &elem, self.aliases), Trit::Yes)
+                {
+                    elem
+                } else {
+                    Ty::union(elem, tv)
+                };
+                Ok(Ty::List(Box::new(out_elem)))
+            }
+            "read" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                match subset3(&ta, &textt, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[0], &ta, &textt, self.aliases,
+                            Some("'read' needs a Text path".to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[0].guard.replace(Some(textt));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(bytest)
+            }
+            "save" => {
+                self.conc_arity(name, e, args.len(), 2)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                match subset3(&ta, &textt, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[0], &ta, &textt, self.aliases,
+                            Some("'save' needs a Text path".to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[0].guard.replace(Some(textt));
+                    }
+                    Trit::Yes => {}
+                }
+                let tv = self.check_expr(&args[1], env, statics)?;
+                match subset3(&tv, &bytest, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[1], &tv, &bytest, self.aliases,
+                            Some("'save' needs Bytes data".to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[1].guard.replace(Some(bytest));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(Ty::None_)
+            }
+            "text" => {
+                self.conc_arity(name, e, args.len(), 1)?;
+                let ta = self.check_expr(&args[0], env, statics)?;
+                match subset3(&ta, &bytest, self.aliases) {
+                    Trit::No => {
+                        return Err(type_mismatch(
+                            &args[0], &ta, &bytest, self.aliases,
+                            Some("'text' needs Bytes".to_string()),
+                        ));
+                    }
+                    Trit::Unknown => {
+                        args[0].guard.replace(Some(bytest));
+                    }
+                    Trit::Yes => {}
+                }
+                Ok(textt)
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn check_fnlit(
         &self,
         e: &Node,
@@ -1531,6 +1676,7 @@ impl<'a> Checker<'a> {
                 params: params.to_vec(),
                 ret: ret.cloned().unwrap_or(Ty::None_),
                 builtin_print: false, builtin_conc: None,
+                builtin_lib: None,
                 requires: vec![],
                 ensures: vec![],
                 result_bounds: None,
@@ -1545,47 +1691,64 @@ impl<'a> Checker<'a> {
     fn pass_signatures(
         &self,
         items: &[Item],
+        file_of: &[usize],
         statics: &mut Vec<StaticError>,
     ) -> Result<HashMap<String, FnInfo>, StaticError> {
         let mut funcs: HashMap<String, FnInfo> = HashMap::new();
-        for it in items {
-            if let Item::Fundef {
-                name, params, ret, line, col, len, requires, ensures, ..
-            } = it
-            {
-                if funcs.contains_key(name) {
-                    let mut err = StaticError::new(
-                        format!("function '{name}' is already defined"),
-                        *line, *col, *len,
-                    );
-                    err.help = Some("remove one of the definitions"
-                                    .to_string());
-                    return Err(err);
+        for (idx, it) in items.iter().enumerate() {
+            let before = statics.len();
+            let r: Result<(), StaticError> = (|| {
+                if let Item::Fundef {
+                    name, params, ret, line, col, len, requires, ensures, ..
+                } = it
+                {
+                    if funcs.contains_key(name) {
+                        let mut err = StaticError::new(
+                            format!("function '{name}' is already defined"),
+                            *line, *col, *len,
+                        );
+                        err.help = Some("remove one of the definitions"
+                                        .to_string());
+                        return Err(err);
+                    }
+                    if self.aliases.contains_key(name) {
+                        let mut err = StaticError::new(
+                            format!("'{name}' is a type, not a function"),
+                            *line, *col, *len,
+                        );
+                        err.note = Some(
+                            "types and functions share one namespace"
+                                .to_string());
+                        return Err(err);
+                    }
+                    for pr in params {
+                        self.check_type_ctx(&pr.ty, statics, pr.line, pr.col)?;
+                    }
+                    if let Some(r) = ret {
+                        self.check_type_ctx(r, statics, *line, *col)?;
+                    }
+                    funcs.insert(name.clone(), FnInfo {
+                        params: params.clone(),
+                        ret: ret.clone().unwrap_or(Ty::None_),
+                        builtin_print: false, builtin_conc: None,
+                        builtin_lib: None,
+                        requires: requires.clone(),
+                        ensures: ensures.clone(),
+                        result_bounds: None,
+                    });
                 }
-                if self.aliases.contains_key(name) {
-                    let mut err = StaticError::new(
-                        format!("'{name}' is a type, not a function"),
-                        *line, *col, *len,
-                    );
-                    err.note = Some(
-                        "types and functions share one namespace"
-                            .to_string());
-                    return Err(err);
+                Ok(())
+            })();
+            for e in &mut statics[before..] {
+                if e.file.is_none() {
+                    e.file = Some(file_of[idx]);
                 }
-                for pr in params {
-                    self.check_type_ctx(&pr.ty, statics, pr.line, pr.col)?;
+            }
+            if let Err(mut e) = r {
+                if e.file.is_none() {
+                    e.file = Some(file_of[idx]);
                 }
-                if let Some(r) = ret {
-                    self.check_type_ctx(r, statics, *line, *col)?;
-                }
-                funcs.insert(name.clone(), FnInfo {
-                    params: params.clone(),
-                    ret: ret.clone().unwrap_or(Ty::None_),
-                    builtin_print: false, builtin_conc: None,
-                    requires: requires.clone(),
-                    ensures: ensures.clone(),
-                    result_bounds: None,
-                });
+                return Err(e);
             }
         }
         if !funcs.contains_key("print") {
@@ -1593,6 +1756,7 @@ impl<'a> Checker<'a> {
                 params: vec![],
                 ret: Ty::None_,
                 builtin_print: true, builtin_conc: None,
+                builtin_lib: None,
                 requires: vec![],
                 ensures: vec![],
                 result_bounds: None,
@@ -1606,6 +1770,22 @@ impl<'a> Checker<'a> {
                     ret: Ty::None_,
                     builtin_print: false,
                     builtin_conc: Some(bn.to_string()),
+                    builtin_lib: None,
+                    requires: vec![],
+                    ensures: vec![],
+                    result_bounds: None,
+                });
+            }
+        }
+        // RFC 0008: biblioteca general; solo si el usuario no las definio
+        for bn in ["push", "read", "save", "text"] {
+            if !funcs.contains_key(bn) {
+                funcs.insert(bn.to_string(), FnInfo {
+                    params: vec![],
+                    ret: Ty::None_,
+                    builtin_print: false,
+                    builtin_conc: None,
+                    builtin_lib: Some(bn.to_string()),
                     requires: vec![],
                     ensures: vec![],
                     result_bounds: None,
@@ -1613,7 +1793,7 @@ impl<'a> Checker<'a> {
             }
         }
         // forma de main
-        for it in items {
+        for (idx, it) in items.iter().enumerate() {
             if let Item::Fundef { name, params, ret, line, col, .. } = it {
                 if name == "main" {
                     if !params.is_empty() {
@@ -1622,6 +1802,7 @@ impl<'a> Checker<'a> {
                             *line, *col, 4,
                         );
                         err.help = Some("remove the parameters".to_string());
+                        err.file = Some(file_of[idx]);
                         return Err(err);
                     }
                     if let Some(r) = ret {
@@ -1636,6 +1817,7 @@ impl<'a> Checker<'a> {
                             err.help = Some(
                                 "remove the return type or use none"
                                     .to_string());
+                            err.file = Some(file_of[idx]);
                             return Err(err);
                         }
                     }
@@ -1649,9 +1831,20 @@ impl<'a> Checker<'a> {
                 fnames.push(name.clone());
             }
         }
+        let mut file_of_name: HashMap<String, usize> = HashMap::new();
+        for (idx, it) in items.iter().enumerate() {
+            if let Item::Fundef { name, .. } = it {
+                file_of_name.insert(name.clone(), file_of[idx]);
+            }
+        }
         for nm in fnames {
             let mut info = funcs[&nm].clone();
-            self.validate_contracts(&mut info, &funcs)?;
+            if let Err(mut e) = self.validate_contracts(&mut info, &funcs) {
+                if e.file.is_none() {
+                    e.file = file_of_name.get(&nm).copied();
+                }
+                return Err(e);
+            }
             funcs.insert(nm, info);
         }
         Ok(funcs)
@@ -1917,6 +2110,7 @@ impl<'a> Checker<'a> {
                             params: params.clone(),
                             ret: ret.clone().unwrap_or(Ty::None_),
                             builtin_print: false, builtin_conc: None,
+                            builtin_lib: None,
                             requires: vec![],
                             ensures: vec![],
                             result_bounds: None,
@@ -2006,7 +2200,8 @@ impl<'a> Checker<'a> {
             }
             Kind::Spawn { e } => {
                 if let Some(info) = env.funcs.get("spawn") {
-                    if info.builtin_conc.is_none() && !info.builtin_print {
+                    if info.builtin_conc.is_none()
+                        && info.builtin_lib.is_none() && !info.builtin_print {
                         let mut err = StaticError::new(
                             "'spawn' is a user-defined function and cannot                              be used as a statement".to_string(),
                             st.line, st.col, 5,
@@ -2045,6 +2240,7 @@ impl<'a> Checker<'a> {
                     if !env.types.contains_key(n) {
                         if let Some(info) = env.funcs.get(n) {
                             if info.builtin_conc.is_some()
+                                || info.builtin_lib.is_some()
                                 || info.builtin_print
                             {
                                 let mut err = StaticError::new(
@@ -3167,6 +3363,7 @@ fn type_mismatch(
         )
     });
     StaticError {
+        file: None,
         msg: format!(
             "{} cannot be a value of {}",
             render_ty(got, aliases, true),
@@ -3449,18 +3646,36 @@ pub fn run(src: &str) -> Checked {
             vec![]
         }
     };
+    let nf = items.len();
+    run_items(items, vec![0; nf], statics)
+}
+
+/// Como run() pero con items ya expandidos de varios archivos
+/// (RFC 0008): file_of[i] es el indice de items[i] en la lista de
+/// archivos (0 = el principal) y etiqueta los errores estaticos.
+pub fn run_files(items: Vec<Item>, file_of: Vec<usize>) -> Checked {
+    run_items(items, file_of, Vec::new())
+}
+
+fn run_items(
+    items: Vec<Item>,
+    file_of: Vec<usize>,
+    mut statics: Vec<StaticError>,
+) -> Checked {
 
     // pase 1: registrar todos los nombres (referencias hacia adelante)
     let mut aliases: Aliases = HashMap::new();
-    for it in &items {
+    for (idx, it) in items.iter().enumerate() {
         if let Item::Decl { name, ty, line, col } = it {
             if aliases.contains_key(name) {
-                statics.push(StaticError::new(
+                let mut err = StaticError::new(
                     format!("type '{name}' is already defined"),
                     *line,
                     *col,
                     name.len(),
-                ));
+                );
+                err.file = Some(file_of[idx]);
+                statics.push(err);
                 continue;
             }
             aliases.insert(name.clone(), ty.clone());
@@ -3493,16 +3708,22 @@ pub fn run(src: &str) -> Checked {
         atom_ids: &atom_ids,
         atoms_rev,
     };
-    for it in &items {
+    for (idx, it) in items.iter().enumerate() {
         if let Item::Decl { ty, line, col, .. } = it {
+            let before = statics.len();
             if let Err(e) = checker.check_type_ctx(ty, &mut statics, *line, *col) {
                 statics.push(e);
+            }
+            for e in &mut statics[before..] {
+                if e.file.is_none() {
+                    e.file = Some(file_of[idx]);
+                }
             }
         }
     }
 
     // pase 4 (RFC 0003): firmas de funciones y forma del programa
-    let funcs = match checker.pass_signatures(&items, &mut statics) {
+    let funcs = match checker.pass_signatures(&items, &file_of, &mut statics) {
         Ok(f) => Some(f),
         Err(e) => {
             statics.push(e);
@@ -3524,22 +3745,32 @@ pub fn run(src: &str) -> Checked {
         );
         err.help = Some(
             "move the expressions into 'main'".to_string());
+        err.file = items
+            .iter()
+            .position(|it| matches!(it, Item::Expr(_)))
+            .map(|i| file_of[i]);
         statics.push(err);
     }
 
     // pase 5: cuerpos de las funciones
     if statics.is_empty() {
         if let Some(funcs) = &funcs {
-            for it in &items {
+            for (idx, it) in items.iter().enumerate() {
                 if let Item::Fundef {
                     name, params, ret, body, line, col, len, ..
                 } = it
                 {
+                    let before = statics.len();
                     if let Err(e) = checker.check_fundef(
                         name, params, ret.as_ref(), body, funcs,
                         &mut statics, *line, *col, *len,
                     ) {
                         statics.push(e);
+                    }
+                    for e in &mut statics[before..] {
+                        if e.file.is_none() {
+                            e.file = Some(file_of[idx]);
+                        }
                     }
                 }
             }
@@ -3555,11 +3786,17 @@ pub fn run(src: &str) -> Checked {
         if let Some(f) = &funcs {
             env.funcs = f.clone();
         }
-        for it in &items {
+        for (idx, it) in items.iter().enumerate() {
             if let Item::Expr(e) = it {
+                let before = statics.len();
                 match checker.check_expr(e, &mut env, &mut statics) {
                     Ok(_t) => exprs.push(e.clone()),
                     Err(err) => statics.push(err),
+                }
+                for e in &mut statics[before..] {
+                    if e.file.is_none() {
+                        e.file = Some(file_of[idx]);
+                    }
                 }
             }
         }

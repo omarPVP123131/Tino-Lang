@@ -449,7 +449,8 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                     && matches!(
                         nm.as_str(),
                         "channel" | "send" | "recv" | "shared" | "permit"
-                            | "reclaim" | "get" | "set"
+                            | "reclaim" | "get" | "set" | "push" | "read"
+                            | "save" | "text"
                     )
                 {
                     let cargs: Vec<&Node> = match &node.kind {
@@ -501,6 +502,26 @@ pub fn typeof_(node: &Node, env: &Env, v: &V) -> Ty {
                                 Ty::Any
                             }
                         }
+                        "push" if !cargs.is_empty() => {
+                            let r = terr(env, cargs[0]);
+                            let mut elem = match r {
+                                Ty::List(e) => *e,
+                                _ => Ty::Any,
+                            };
+                            if cargs.len() > 1 {
+                                let t1 = typeof_(cargs[1], env, v);
+                                if !matches!(
+                                    subset3(&t1, &elem, aliases),
+                                    Trit::Yes
+                                ) {
+                                    elem = Ty::union(elem, t1);
+                                }
+                            }
+                            Ty::List(Box::new(elem))
+                        }
+                        "read" => Ty::Base("Bytes".into()),
+                        "save" => Ty::None_,
+                        "text" => Ty::Base("Text".into()),
                         _ => Ty::Any,
                     };
                 }
@@ -2481,6 +2502,7 @@ pub fn enumerate_sites<'a>(
             }
             Item::Expr(n) => visit(n, "top", 0, &mut sites, funcs),
             Item::Decl { .. } => {}
+            Item::Use { .. } => {}
         }
     }
     sites

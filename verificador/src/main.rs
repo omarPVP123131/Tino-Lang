@@ -44,7 +44,8 @@ fn has_app_footer() -> bool {
         return false;
     }
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && &magic == FOOTER_MAGIC
+    f.read_exact(&mut magic).is_ok()
+        && (&magic == FOOTER_MAGIC || &magic == FOOTER_MAGIC2)
 }
 
 fn main() {
@@ -80,7 +81,7 @@ fn main() {
     }
     let cert_text = String::from_utf8_lossy(&blobs[0]).into_owned();
     let target = blobs.get(2).map(|b| b.as_slice());
-    match cert::verify(&cert_text, &blobs[1], target) {
+    match cert::verify(&cert_text, &blobs[1], target, &rest[1], None) {
         Ok(()) => exit(0),
         Err(reason) => {
             eprintln!("error: certificate does not verify: {reason}");
@@ -95,7 +96,42 @@ fn main() {
 /// 8 bytes de magia + 6 enteros uint64 LE (offset/largo de la carga,
 /// el certificado y la fuente), para unos 56 bytes en total.
 const FOOTER_MAGIC: &[u8; 8] = b"TINOAPP1";
+/// Pie con seccion de fuentes de varios archivos (RFC 0008).
+const FOOTER_MAGIC2: &[u8; 8] = b"TINOAPP2";
 pub const FOOTER_LEN: usize = 56;
+
+/// Seccion de fuentes con modulos (RFC 0008): conteo u32 y, por
+/// archivo, largo u32 + ruta + largo u32 + texto (principal primero).
+fn parse_section(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut pos: usize = 0;
+    let mut take = |n: usize| -> Result<&[u8], String> {
+        let end = pos
+            .checked_add(n)
+            .ok_or("corrupt application footer")?;
+        let s = bytes.get(pos..end).ok_or("corrupt application footer")?;
+        pos = end;
+        Ok(s)
+    };
+    let count = {
+        let b = take(4)?;
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for _ in 0..count {
+        let dl = {
+            let b = take(4)?;
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+        };
+        let disp = String::from_utf8_lossy(take(dl)?).into_owned();
+        let tl = {
+            let b = take(4)?;
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+        };
+        let text = String::from_utf8_lossy(take(tl)?).into_owned();
+        out.push((disp, text));
+    }
+    Ok(out)
+}
 
 fn u64le(b: &[u8]) -> u64 {
     let mut a = [0u8; 8];
@@ -106,7 +142,12 @@ fn u64le(b: &[u8]) -> u64 {
 fn launch() -> Result<std::convert::Infallible, String> {
     let exe = std::fs::read("/proc/self/exe")
         .map_err(|_| "cannot read application file".to_string())?;
-    if exe.len() < FOOTER_LEN || &exe[exe.len() - FOOTER_LEN..exe.len() - FOOTER_LEN + 8] != FOOTER_MAGIC {
+    if exe.len() < FOOTER_LEN
+        || !matches!(
+            &exe[exe.len() - FOOTER_LEN..exe.len() - FOOTER_LEN + 8],
+            m if m == FOOTER_MAGIC || m == FOOTER_MAGIC2
+        )
+    {
         return Err("not a Tino application".to_string());
     }
     let foot = &exe[exe.len() - FOOTER_LEN..];
@@ -121,9 +162,30 @@ fn launch() -> Result<std::convert::Infallible, String> {
     };
     let payload = slice(offs[0], offs[1])?.to_vec();
     let cert_bytes = slice(offs[2], offs[3])?.to_vec();
-    let source = slice(offs[4], offs[5])?.to_vec();
+    let section = slice(offs[4], offs[5])?.to_vec();
     let cert_text = String::from_utf8_lossy(&cert_bytes).into_owned();
-    if let Err(reason) = cert::verify(&cert_text, &source, Some(&payload)) {
+    let magic2 = &exe[exe.len() - FOOTER_LEN..exe.len() - FOOTER_LEN + 8]
+        == FOOTER_MAGIC2;
+    let (source, source_name, embedded): (
+        Vec<u8>,
+        String,
+        Option<Vec<(String, String)>>,
+    ) = if magic2 {
+        let files = parse_section(&section)?;
+        let first = files.first().ok_or("corrupt application footer")?;
+        let name = first.0.clone();
+        let src = first.1.clone().into_bytes();
+        (src, name, Some(files[1..].to_vec()))
+    } else {
+        (section, String::new(), None)
+    };
+    if let Err(reason) = cert::verify(
+        &cert_text,
+        &source,
+        Some(&payload),
+        &source_name,
+        embedded.as_deref(),
+    ) {
         return Err(format!("certificate does not verify: {reason}"));
     }
     exec_payload(&payload)

@@ -1317,6 +1317,9 @@ struct CertRec {
     sites: Vec<CertSite>,
     entries: Vec<CertEntry>,
     overflow: Option<(i64, i64)>,
+    /// hashes sha256 de los modulos del programa (RFC 0008);
+    /// Some activa el certificado v2
+    modules: Option<Vec<String>>,
 }
 
 thread_local! {
@@ -1325,6 +1328,7 @@ thread_local! {
         sites: Vec::new(),
         entries: Vec::new(),
         overflow: None,
+        modules: None,
     });
 }
 
@@ -1335,7 +1339,14 @@ pub fn cert_begin() {
         r.sites.clear();
         r.entries.clear();
         r.overflow = None;
+        r.modules = None;
     });
+}
+
+/// Activa el certificado v2 con los hashes de los archivos modulo
+/// en su orden de carga (sin el principal), RFC 0008 seccion 3.
+pub fn cert_set_modules(mods: Vec<String>) {
+    CERT.with(|c| c.borrow_mut().modules = Some(mods));
 }
 
 pub fn cert_ctx_push(name: &str) {
@@ -2094,12 +2105,24 @@ pub fn cert_build(src: &[u8], target: Option<&[u8]>) -> Result<String, (i64, i64
         Some(b) => crate::sha256::sha256_hex(b),
         None => "none".to_string(),
     };
+    let modules: Option<Vec<String>> =
+        CERT.with(|c| c.borrow().modules.clone());
     let mut lines: Vec<String> = vec![
-        "TINO-CERT-1".to_string(),
+        if modules.is_some() {
+            "TINO-CERT-2".to_string()
+        } else {
+            "TINO-CERT-1".to_string()
+        },
         format!("source-sha256 {}", crate::sha256::sha256_hex(src)),
         format!("target-sha256 {tgt}"),
-        format!("entries {}", uniq.len()),
     ];
+    if let Some(mods) = &modules {
+        lines.push(format!("modules {}", mods.len()));
+        for (i, h) in mods.iter().enumerate() {
+            lines.push(format!("module {} {h}", i + 1));
+        }
+    }
+    lines.push(format!("entries {}", uniq.len()));
     let mut n = 0usize;
     for ((ln, col, kind, name), idxs) in &groups {
         for i in idxs {
@@ -3663,7 +3686,7 @@ pub fn frag_len(node: &Node) -> usize {
 }
 
 fn frag_err(node: &Node, note: &str) -> StaticError {
-    StaticError {
+    StaticError { file: None,
         msg: "contract is outside the provable fragment".to_string(),
         line: node.line,
         col: node.col,

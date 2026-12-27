@@ -116,14 +116,20 @@ fn hexline(lines: &[String], i: usize, tag: &str) -> Result<Option<String>, ()> 
     Ok(Some(v.to_string()))
 }
 
-/// Analiza el certificado (espejo estricto de _parse_cert).
-pub fn parse_cert(text: &str) -> Result<(String, Option<String>, Vec<Entry>), ()> {
+/// Analiza el certificado (espejo estricto de _parse_cert, con la
+/// cabecera de modulos de TINO-CERT-2 del RFC 0008).
+pub fn parse_cert(
+    text: &str,
+) -> Result<(String, Option<String>, Vec<Entry>, Option<Vec<String>>), ()> {
     if !text.ends_with('\n') {
         return Err(());
     }
     let mut lines: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
     lines.pop();
-    if lines.len() < 5 || lines[0] != "TINO-CERT-1" || lines[lines.len() - 1] != "end" {
+    if lines.len() < 5
+        || !(lines[0] == "TINO-CERT-1" || lines[0] == "TINO-CERT-2")
+        || lines[lines.len() - 1] != "end"
+    {
         return Err(());
     }
     if lines.iter().any(|l| l.is_empty()) {
@@ -131,7 +137,38 @@ pub fn parse_cert(text: &str) -> Result<(String, Option<String>, Vec<Entry>), ()
     }
     let src_hash = hexline(&lines, 1, "source-sha256")?.unwrap();
     let tgt_hash = hexline(&lines, 2, "target-sha256")?;
-    let n: i64 = lines[3]
+    let mut i: usize = 3;
+    let mut module_hashes: Option<Vec<String>> = None;
+    if lines[0] == "TINO-CERT-2" {
+        let m: i64 = lines[i]
+            .strip_prefix("modules ")
+            .ok_or(())?
+            .parse()
+            .map_err(|_| ())?;
+        if m < 0 {
+            return Err(());
+        }
+        i += 1;
+        let mut hs: Vec<String> = Vec::new();
+        for k in 1..=m {
+            let parts: Vec<&str> =
+                lines.get(i).ok_or(())?.split(' ').collect();
+            if parts.len() != 3 || parts[0] != "module" || parts[1] != k.to_string() {
+                return Err(());
+            }
+            let h = parts[2];
+            if h.len() != 64
+                || !h.chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+            {
+                return Err(());
+            }
+            hs.push(h.to_string());
+            i += 1;
+        }
+        module_hashes = Some(hs);
+    }
+    let n: i64 = lines[i]
         .strip_prefix("entries ")
         .ok_or(())?
         .parse()
@@ -140,7 +177,7 @@ pub fn parse_cert(text: &str) -> Result<(String, Option<String>, Vec<Entry>), ()
         return Err(());
     }
     let mut entries: Vec<Entry> = Vec::new();
-    let mut i: usize = 4;
+    i += 1;
     for k in 0..n as usize {
         if i + 3 >= lines.len() || lines[i] != format!("entry e{k}") {
             return Err(());
@@ -213,7 +250,7 @@ pub fn parse_cert(text: &str) -> Result<(String, Option<String>, Vec<Entry>), ()
     if i != lines.len() - 1 {
         return Err(());
     }
-    Ok((src_hash, tgt_hash, entries))
+    Ok((src_hash, tgt_hash, entries, module_hashes))
 }
 
 /// La combinacion Farkas deriva una contradiccion (espejo de _v_arith_ok):
@@ -335,13 +372,153 @@ fn parse_source(
 
 /// Verifica un certificado. Ok(()) si verifica; Err(razon) si no
 /// (mensajes de la seccion 5 del RFC 0006). Espejo de `verify`.
+/// Normaliza una ruta en forma lexica (para deduplicar en modo
+/// incrustado, donde no hay disco: `a/../b` y `b` son la misma clave).
+fn normalize_lexical(p: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut out: Vec<String> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.last().map(|s| s != "..").unwrap_or(false) {
+                    out.pop();
+                } else {
+                    out.push("..".to_string());
+                }
+            }
+            Component::RootDir => out.push(String::new()),
+            Component::Normal(s) => {
+                out.push(s.to_string_lossy().into_owned())
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+    out.join("/")
+}
+
+/// Estado de la expansion de modulos del verificador (RFC 0008):
+/// DFS con deduplicacion; en modo incrustado consume los archivos
+/// de la aplicacion instalada en el mismo orden DFS.
+struct Expander<'a> {
+    files: Vec<(String, String)>,
+    parsed: Vec<Vec<Item>>,
+    seen: HashSet<String>,
+    embedded: Option<&'a [(String, String)]>,
+    next_emb: usize,
+}
+
+impl<'a> Expander<'a> {
+    fn visit(
+        &mut self,
+        display: String,
+        text: String,
+        key: String,
+    ) -> Result<(), ()> {
+        self.files.push((display.clone(), text.clone()));
+        self.parsed
+            .push(tino::parser::parse(&text).map_err(|_| ())?);
+        self.seen.insert(key);
+        let uses: Vec<String> = self.parsed[self.files.len() - 1]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Use { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        for rel in uses {
+            let dir = std::path::Path::new(&display)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            let cand = dir.join(&rel);
+            let (disp2, text2, key2) = match self.embedded {
+                Some(emb) => {
+                    let key2 = normalize_lexical(&cand);
+                    if self.seen.contains(&key2) {
+                        continue;
+                    }
+                    let pair = emb.get(self.next_emb).ok_or(())?;
+                    self.next_emb += 1;
+                    (pair.0.clone(), pair.1.clone(), key2)
+                }
+                None => {
+                    let key2 = std::fs::canonicalize(&cand)
+                        .unwrap_or_else(|_| cand.clone())
+                        .to_string_lossy()
+                        .into_owned();
+                    if self.seen.contains(&key2) {
+                        continue;
+                    }
+                    let bytes = std::fs::read(&cand).map_err(|_| ())?;
+                    let text2 =
+                        String::from_utf8(bytes).map_err(|_| ())?;
+                    (cand.to_string_lossy().into_owned(), text2, key2)
+                }
+            };
+            self.visit(disp2, text2, key2)?;
+        }
+        Ok(())
+    }
+}
+
+/// Items expandidos y textos de los modulos en orden de carga
+/// (espejo de _expand_items del verificador Python).
+fn expand_items(
+    main_display: &str,
+    main_text: &str,
+    embedded: Option<&[(String, String)]>,
+) -> Result<(Vec<Item>, Vec<String>), ()> {
+    let mut ex = Expander {
+        files: Vec::new(),
+        parsed: Vec::new(),
+        seen: HashSet::new(),
+        embedded,
+        next_emb: 0,
+    };
+    let key0 = match embedded {
+        Some(_) => normalize_lexical(std::path::Path::new(main_display)),
+        None => std::fs::canonicalize(main_display)
+            .unwrap_or_else(|_| std::path::PathBuf::from(main_display))
+            .to_string_lossy()
+            .into_owned(),
+    };
+    ex.visit(main_display.to_string(), main_text.to_string(), key0)?;
+    let mut items: Vec<Item> = Vec::new();
+    for idx in 0..ex.files.len() {
+        for it in &ex.parsed[idx] {
+            match it {
+                Item::Use { .. } => continue,
+                Item::Decl { .. } => items.push(it.clone()),
+                Item::Fundef { name, .. } => {
+                    if idx > 0 && name == "main" {
+                        return Err(());
+                    }
+                    items.push(it.clone());
+                }
+                Item::Expr(_) => {
+                    if idx > 0 {
+                        return Err(());
+                    }
+                    items.push(it.clone());
+                }
+            }
+        }
+    }
+    let modules: Vec<String> =
+        ex.files[1..].iter().map(|f| f.1.clone()).collect();
+    Ok((items, modules))
+}
+
 pub fn verify(
     cert_text: &str,
     source: &[u8],
     target: Option<&[u8]>,
+    source_name: &str,
+    embedded: Option<&[(String, String)]>,
 ) -> Result<(), String> {
-    let (src_hash, tgt_hash, entries) =
-        parse_cert(cert_text).map_err(|_| "malformed certificate".to_string())?;
+    let (src_hash, tgt_hash, entries, module_hashes) = parse_cert(cert_text)
+        .map_err(|_| "malformed certificate".to_string())?;
     if tino::sha256::sha256_hex(source) != src_hash {
         return Err("source hash mismatch".to_string());
     }
@@ -356,8 +533,32 @@ pub fn verify(
     }
     let text = std::str::from_utf8(source)
         .map_err(|_| "malformed certificate".to_string())?;
-    let items = tino::parser::parse(text)
+    let main_items = tino::parser::parse(text)
         .map_err(|_| "malformed certificate".to_string())?;
+    let uses_main = main_items
+        .iter()
+        .any(|it| matches!(it, Item::Use { .. }));
+    let items: Vec<Item> = if module_hashes.is_some() || uses_main {
+        // RFC 0008: el verificador carga los mismos archivos y
+        // comprueba cada hash; no cree en la lista del certificado.
+        let (expanded, modules) = expand_items(source_name, text, embedded)
+            .map_err(|_| "malformed certificate".to_string())?;
+        let hashes = match &module_hashes {
+            Some(h) => h,
+            None => return Err("malformed certificate".to_string()),
+        };
+        if modules.len() != hashes.len() {
+            return Err("malformed certificate".to_string());
+        }
+        for (mtext, h) in modules.iter().zip(hashes.iter()) {
+            if &tino::sha256::sha256_hex(mtext.as_bytes()) != h {
+                return Err("module hash mismatch".to_string());
+            }
+        }
+        expanded
+    } else {
+        main_items
+    };
     let (aliases, atom_ids, funcs) = parse_source(&items);
     let atoms_rev: HashMap<i64, String> =
         atom_ids.iter().map(|(k, x)| (*x, k.clone())).collect();

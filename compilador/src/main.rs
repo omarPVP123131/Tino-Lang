@@ -4,8 +4,10 @@
 //! the output is a static x86-64 Linux ELF written by hand.
 //! Comments in Spanish, identifiers in English (P8).
 
+use tino::parser::Item;
 use tino::{check, codegen, contract};
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -50,7 +52,8 @@ fn cmd_compile(args: &[String]) {
         src_path.strip_suffix(".tino").unwrap_or(&src_path).to_string()
     });
 
-    let (_bytes, image, cert_text) = compile_source(&src_path);
+    let (_bytes, _section, image, cert_text) =
+        compile_source(&src_path);
     let cert_path = format!("{out_path}.tinocert");
     if let Err(e) = std::fs::write(&cert_path, &cert_text) {
         eprintln!("error: cannot write {cert_path}: {e}");
@@ -71,9 +74,10 @@ fn cmd_compile(args: &[String]) {
 }
 
 /// Lee, chequea, genera el ELF y construye el certificado.
-/// Devuelve (bytes de la fuente, imagen ELF, texto del certificado).
+/// Devuelve (bytes del principal, seccion de fuentes para instalar,
+/// imagen ELF, texto del certificado).
 /// Ante cualquier error estatico imprime y sale con 2 (como siempre).
-fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, String) {
+fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
     let bytes = match std::fs::read(src_path) {
         Ok(b) => b,
         Err(e) => {
@@ -96,6 +100,7 @@ fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, String) {
             let lossy = String::from_utf8_lossy(&bytes);
             let disp: Vec<&str> = lossy.split('\n').collect();
             let err = check::StaticError {
+                file: None,
                 msg: "source is not valid UTF-8".to_string(),
                 line,
                 col,
@@ -112,11 +117,39 @@ fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, String) {
     };
 
     let lines: Vec<&str> = src.split('\n').collect();
+    // RFC 0008: expansion de modulos antes de chequear (DFS con
+    // deduplicacion por ruta canonica; ciclos permitidos).
+    let mut loader = Loader::new();
+    if let Err((e, fi)) = loader.load(src_path, &src) {
+        let f = &loader.files[fi];
+        let flines: Vec<&str> = f.text.split('\n').collect();
+        eprintln!("{}", check::render(&e, &f.display, &flines));
+        exit(2);
+    }
+    let (items, file_of) = match loader.expand() {
+        Ok(v) => v,
+        Err((e, fi)) => {
+            let f = &loader.files[fi];
+            let flines: Vec<&str> = f.text.split('\n').collect();
+            eprintln!("{}", check::render(&e, &f.display, &flines));
+            exit(2);
+        }
+    };
     contract::cert_begin();
-    let checked = check::run(&src);
+    if loader.files.len() > 1 {
+        let hashes: Vec<String> = loader.files[1..]
+            .iter()
+            .map(|f| tino::sha256::sha256_hex(f.text.as_bytes()))
+            .collect();
+        contract::cert_set_modules(hashes);
+    }
+    let checked = check::run_files(items, file_of);
     if !checked.statics.is_empty() {
         for e in &checked.statics {
-            eprintln!("{}", check::render(e, src_path, &lines));
+            let fi = e.file.unwrap_or(0);
+            let f = &loader.files[fi];
+            let flines: Vec<&str> = f.text.split('\n').collect();
+            eprintln!("{}", check::render(e, &f.display, &flines));
         }
         exit(2);
     }
@@ -132,6 +165,7 @@ fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, String) {
         Ok(t) => t,
         Err((line, col)) => {
             let err = check::StaticError {
+                file: None,
                 msg: "certificate exceeds verifier bounds".to_string(),
                 line: line as usize,
                 col: col as usize,
@@ -146,7 +180,213 @@ fn compile_source(src_path: &str) -> (Vec<u8>, Vec<u8>, String) {
             exit(2);
         }
     };
-    (bytes, image, cert_text)
+    // Seccion de fuentes de la aplicacion instalada: sin modulos es
+    // la fuente tal cual (pie TINOAPP1); con modulos, conteo + cada
+    // fuente con su largo (pie TINOAPP2, RFC 0008 seccion 3).
+    let section: Vec<u8> = if loader.files.len() > 1 {
+        let mut v: Vec<u8> = Vec::new();
+        v.extend(&(loader.files.len() as u32).to_le_bytes());
+        for f in &loader.files {
+            v.extend(&(f.display.len() as u32).to_le_bytes());
+            v.extend(f.display.as_bytes());
+            v.extend(&(f.text.len() as u32).to_le_bytes());
+            v.extend(f.text.as_bytes());
+        }
+        v
+    } else {
+        bytes.clone()
+    };
+    (bytes, section, image, cert_text)
+}
+
+/// Error estatico de un modulo que no es solo declaraciones.
+fn only_decl_error(line: usize, col: usize) -> check::StaticError {
+    check::StaticError {
+        msg: "only declarations may be imported".to_string(),
+        line,
+        col,
+        length: 1,
+        note: None,
+        help: Some(
+            "a module file holds only declarations; move the statements              into a function"
+                .to_string(),
+        ),
+        file: None,
+    }
+}
+
+/// Un archivo cargado por el cargador de modulos (RFC 0008).
+struct LoadedFile {
+    display: String,
+    text: String,
+    items: Vec<Item>,
+}
+
+/// Carga el principal y sus modulos en DFS (primera aparicion),
+/// deduplicando por ruta canonica. Espejo del cargador del interprete.
+struct Loader {
+    files: Vec<LoadedFile>,
+    index: HashMap<PathBuf, usize>,
+}
+
+impl Loader {
+    fn new() -> Loader {
+        Loader {
+            files: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        main_path: &str,
+        main_text: &str,
+    ) -> Result<(), (check::StaticError, usize)> {
+        let key = std::fs::canonicalize(main_path)
+            .unwrap_or_else(|_| PathBuf::from(main_path));
+        self.visit(
+            main_path.to_string(),
+            main_text.to_string(),
+            key,
+        )?;
+        Ok(())
+    }
+
+    fn visit(
+        &mut self,
+        display: String,
+        text: String,
+        key: PathBuf,
+    ) -> Result<usize, (check::StaticError, usize)> {
+        let idx = self.files.len();
+        self.files.push(LoadedFile {
+            display: display.clone(),
+            text: text.clone(),
+            items: Vec::new(),
+        });
+        self.index.insert(key, idx);
+        let items =
+            tino::parser::parse(&text).map_err(|e| (e, idx))?;
+        self.files[idx].items = items;
+        let uses: Vec<(String, usize, usize)> = self.files[idx]
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Use { path, line, col } => {
+                    Some((path.clone(), *line, *col))
+                }
+                _ => None,
+            })
+            .collect();
+        for (rel, uline, ucol) in uses {
+            let dir = Path::new(&display)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            let cand = dir.join(&rel);
+            let key2 = std::fs::canonicalize(&cand)
+                .unwrap_or_else(|_| cand.clone());
+            if self.index.contains_key(&key2) {
+                continue;
+            }
+            let bytes = std::fs::read(&cand).map_err(|_| {
+                (
+                    check::StaticError {
+                        msg: format!("cannot read module '{rel}'"),
+                        line: uline,
+                        col: ucol,
+                        length: rel.len() + 6,
+                        note: None,
+                        help: Some(
+                            "check the path relative to this file"
+                                .to_string(),
+                        ),
+                        file: Some(idx),
+                    },
+                    idx,
+                )
+            })?;
+            let text2 = match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(e) => {
+                    let valid = e.utf8_error().valid_up_to();
+                    let all = e.as_bytes();
+                    let line = all[..valid]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count()
+                        + 1;
+                    let col = match all[..valid].iter().rposition(|&c| c == b'\n')
+                    {
+                        Some(k) => valid - k,
+                        None => valid + 1,
+                    };
+                    return Err((
+                        check::StaticError {
+                            msg: "source is not valid UTF-8".to_string(),
+                            line,
+                            col,
+                            length: 1,
+                            note: Some(format!(
+                                "invalid byte 0x{:02x}",
+                                all[valid]
+                            )),
+                            help: Some(
+                                "Tino source must be UTF-8 encoded                                  (RFC 0002, section 2)"
+                                    .to_string(),
+                            ),
+                            file: Some(idx),
+                        },
+                        idx,
+                    ));
+                }
+            };
+            let disp2 = cand.to_string_lossy().into_owned();
+            self.visit(disp2, text2, key2)?;
+        }
+        Ok(idx)
+    }
+
+    /// Items expandidos (sin los `use`) con el indice de archivo de
+    /// cada uno. Los modulos solo aportan declaraciones (RFC 0008).
+    fn expand(
+        &self,
+    ) -> Result<(Vec<Item>, Vec<usize>), (check::StaticError, usize)> {
+        let mut items: Vec<Item> = Vec::new();
+        let mut file_of: Vec<usize> = Vec::new();
+        for (idx, f) in self.files.iter().enumerate() {
+            for it in &f.items {
+                match it {
+                    Item::Use { .. } => continue,
+                    Item::Decl { .. } => {
+                        items.push(it.clone());
+                        file_of.push(idx);
+                    }
+                    Item::Fundef { name, line, col, .. } => {
+                        if idx > 0 && name == "main" {
+                            return Err((
+                                only_decl_error(*line, *col),
+                                idx,
+                            ));
+                        }
+                        items.push(it.clone());
+                        file_of.push(idx);
+                    }
+                    Item::Expr(e) => {
+                        if idx > 0 {
+                            return Err((
+                                only_decl_error(e.line, e.col),
+                                idx,
+                            ));
+                        }
+                        items.push(it.clone());
+                        file_of.push(idx);
+                    }
+                }
+            }
+        }
+        Ok((items, file_of))
+    }
 }
 
 // ------------------------------------------------------------ verificador
@@ -243,7 +483,8 @@ fn cmd_run(rest: &[String]) -> ! {
     }
     let verifier = require_verifier();
     let src_path = rest[0].clone();
-    let (_bytes, image, cert_text) = compile_source(&src_path);
+    let (_bytes, _section, image, cert_text) =
+        compile_source(&src_path);
     let pair = temp_pair();
     write_executable(&pair.0, &image);
     if let Err(e) = std::fs::write(&pair.1, &cert_text) {
@@ -307,11 +548,13 @@ fn cmd_verify(rest: &[String]) -> ! {
     }
 }
 
-/// Pie de 56 bytes de una aplicacion instalada (RFC 0006 §4).
-fn app_footer(payload_off: u64, payload_len: u64, cert_off: u64,
-              cert_len: u64, source_off: u64, source_len: u64) -> [u8; 56] {
+/// Pie de 56 bytes de una aplicacion instalada (RFC 0006 §4; la
+/// magia TINOAPP2 marca la seccion de fuentes con modulos, RFC 0008).
+fn app_footer(magic: &[u8; 8], payload_off: u64, payload_len: u64,
+              cert_off: u64, cert_len: u64, source_off: u64,
+              source_len: u64) -> [u8; 56] {
     let mut f = [0u8; 56];
-    f[..8].copy_from_slice(b"TINOAPP1");
+    f[..8].copy_from_slice(magic);
     let vals = [payload_off, payload_len, cert_off, cert_len, source_off, source_len];
     for (i, v) in vals.iter().enumerate() {
         f[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
@@ -352,7 +595,8 @@ fn cmd_install(rest: &[String]) -> ! {
             exit(2);
         }
     };
-    let (src_bytes, image, cert_text) = compile_source(&src_path);
+    let (_main_bytes, section, image, cert_text) =
+        compile_source(&src_path);
     // Verificar antes de escribir nada (RFC 0006 §4).
     let pair = temp_pair();
     write_executable(&pair.0, &image);
@@ -385,16 +629,22 @@ fn cmd_install(rest: &[String]) -> ! {
     let cert_off = payload_off + payload_len;
     let cert_len = cert_text.len() as u64;
     let source_off = cert_off + cert_len;
-    let source_len = src_bytes.len() as u64;
+    let source_len = section.len() as u64;
+    let magic: &[u8; 8] = if cert_text.starts_with("TINO-CERT-2") {
+        b"TINOAPP2"
+    } else {
+        b"TINOAPP1"
+    };
     let mut app: Vec<u8> = Vec::with_capacity(
-        template.len() + image.len() + cert_text.len() + src_bytes.len() + 56,
+        template.len() + image.len() + cert_text.len() + section.len() + 56,
     );
     app.extend_from_slice(&template);
     app.extend_from_slice(&image);
     app.extend_from_slice(cert_text.as_bytes());
-    app.extend_from_slice(&src_bytes);
+    app.extend_from_slice(&section);
     app.extend_from_slice(&app_footer(
-        payload_off, payload_len, cert_off, cert_len, source_off, source_len,
+        magic, payload_off, payload_len, cert_off, cert_len, source_off,
+        source_len,
     ));
     let out = Path::new(&out_path);
     let mut fh = match std::fs::File::create(out) {

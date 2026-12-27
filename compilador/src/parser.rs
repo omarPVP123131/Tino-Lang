@@ -130,8 +130,9 @@ impl Node {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Item {
+    Use { path: String, line: usize, col: usize },
     Decl { name: String, ty: Ty, line: usize, col: usize },
     Expr(Node),
     Fundef { name: String, params: Vec<Param>, ret: Option<Ty>,
@@ -193,6 +194,7 @@ impl<'a> Parser<'a> {
         let t = self.next();
         if !t.is_op(op) {
             return Err(StaticError {
+                file: None,
                 msg: format!("expected '{op}', found {}", show_tok(&t)),
                 line: t.line,
                 col: t.col,
@@ -221,8 +223,24 @@ impl<'a> Parser<'a> {
             if matches!(t.t, Tok::Dedent) {
                 return Err(self.err_here("unexpected dedent", &t));
             }
+            // use "ruta": modulo (RFC 0008); solo al nivel superior
+            if matches!(&t.t, Tok::Id(ref w) if w == "use")
+                && matches!(&self.peek(1).t, Tok::Text(_))
+            {
+                self.next(); // 'use'
+                let pt = self.next();
+                let path = match &pt.t {
+                    Tok::Text(s) => s.clone(),
+                    _ => String::new(),
+                };
+                items.push(Item::Use {
+                    path,
+                    line: t.line,
+                    col: t.col,
+                });
+                self.expect_end()?;
             // fundef: nombre ( ... ) [: tipo] nl indent
-            if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op("(")
+            } else if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op("(")
                 && self.fundef_ahead()
             {
                 items.push(self.parse_fundef()?);
@@ -243,6 +261,7 @@ impl<'a> Parser<'a> {
             } else if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op(":") {
                 let name = match &t.t { Tok::Id(w) => w.clone(), _ => String::new() };
                 return Err(StaticError {
+                    file: None,
                     msg: "variable declaration outside of a function".to_string(),
                     line: t.line,
                     col: t.col,
@@ -259,6 +278,7 @@ impl<'a> Parser<'a> {
                 let name = match &name_tok.t { Tok::Id(w) => w.clone(), _ => String::new() };
                 if crate::check::is_reserved(&name) {
                     return Err(StaticError {
+                        file: None,
                         msg: format!("'{name}' is a reserved name"),
                         line: name_tok.line,
                         col: name_tok.col,
@@ -273,6 +293,7 @@ impl<'a> Parser<'a> {
                 }
                 if !self.type_ahead() {
                     return Err(StaticError {
+                        file: None,
                         msg: "variable declaration outside of a function"
                             .to_string(),
                         line: name_tok.line,
@@ -305,6 +326,7 @@ impl<'a> Parser<'a> {
 
     fn err_here(&self, msg: &str, t: &Token) -> StaticError {
         StaticError {
+            file: None,
             msg: msg.to_string(),
             line: t.line,
             col: t.col,
@@ -367,6 +389,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         Err(StaticError {
+            file: None,
             msg: format!("expected end of line, found {}", show_tok(&t)),
             line: t.line,
             col: t.col,
@@ -381,6 +404,7 @@ impl<'a> Parser<'a> {
     fn reserved_err(&self, t: &Token) -> StaticError {
         let name = match &t.t { Tok::Id(w) => w.clone(), _ => String::new() };
         StaticError {
+            file: None,
             msg: format!("'{name}' is a reserved name"),
             line: t.line,
             col: t.col,
@@ -518,6 +542,7 @@ impl<'a> Parser<'a> {
                 // la nl la consumio una estructura anidada
             } else {
                 return Err(StaticError {
+                    file: None,
                     msg: format!(
                         "expected end of line, found {}", show_tok(&nt)),
                     line: nt.line,
@@ -557,6 +582,19 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Node, StaticError> {
         let t = self.peek(0).clone();
+        if matches!(&t.t, Tok::Id(w) if w == "use")
+            && matches!(&self.peek(1).t, Tok::Text(_))
+        {
+            return Err(StaticError {
+                file: None,
+                msg: "'use' only at top level".to_string(),
+                line: t.line,
+                col: t.col,
+                length: 3,
+                note: None,
+                help: None,
+            });
+        }
         if let Tok::Id(w) = &t.t {
             let w = w.clone();
             match w.as_str() {
@@ -617,6 +655,7 @@ impl<'a> Parser<'a> {
                 }
                 "requires" | "ensures" => {
                     return Err(StaticError {
+                        file: None,
                         msg: format!(
                             "'{w}' must come right after a function header"),
                         line: t.line,
@@ -735,6 +774,7 @@ impl<'a> Parser<'a> {
             // funcion anidada: error estatico
             if self.peek(1).is_op("(") && self.fundef_ahead() {
                 return Err(StaticError {
+                    file: None,
                     msg: "nested function declarations are not allowed"
                         .to_string(),
                     line: t.line,
@@ -754,6 +794,7 @@ impl<'a> Parser<'a> {
                 1
             };
             return Err(StaticError {
+                file: None,
                 msg: "invalid assignment target".to_string(),
                 line: e.line,
                 col: e.col,
@@ -799,6 +840,7 @@ impl<'a> Parser<'a> {
             els = Some(self.parse_block()?);
         } else if is_expr {
             return Err(StaticError {
+                file: None,
                 msg: "an 'if' used as a value needs an 'else' branch"
                     .to_string(),
                 line: if_tok.line,
@@ -960,6 +1002,7 @@ impl<'a> Parser<'a> {
                             Tok::Id(n) => n.clone(),
                             _ => {
                                 return Err(StaticError {
+                                    file: None,
                                     msg: "expected field name".to_string(),
                                     line: f.line,
                                     col: f.col,
@@ -997,6 +1040,7 @@ impl<'a> Parser<'a> {
                 }
                 if args.len() != 1 {
                     return Err(StaticError {
+                        file: None,
                         msg: "grouped type needs exactly one type".to_string(),
                         line: t.line,
                         col: t.col,
@@ -1026,6 +1070,7 @@ impl<'a> Parser<'a> {
                         Tok::Int(h) => h,
                         _ => {
                             return Err(StaticError {
+                                file: None,
                                 msg: "range end must be an integer".to_string(),
                                 line: hi_tok.line,
                                 col: hi_tok.col,
@@ -1043,6 +1088,7 @@ impl<'a> Parser<'a> {
                     return Ok(Ty::Range { lo: *v, hi, closed });
                 }
                 Err(StaticError {
+                    file: None,
                     msg: "integer literal is not a type".to_string(),
                     line: t.line,
                     col: t.col,
@@ -1079,6 +1125,7 @@ impl<'a> Parser<'a> {
                     let w = self.next();
                     if !w.is_id("where") {
                         return Err(StaticError {
+                            file: None,
                             msg: "expected 'where'".to_string(),
                             line: w.line,
                             col: w.col,
@@ -1097,6 +1144,7 @@ impl<'a> Parser<'a> {
                 Ok(Ty::Name(name.clone(), t.line, t.col))
             }
             _ => Err(StaticError {
+                file: None,
                 msg: format!("expected a type, found {}", show_tok(&t)),
                 line: t.line,
                 col: t.col,
@@ -1234,6 +1282,7 @@ impl<'a> Parser<'a> {
                     Tok::Id(n) => n.clone(),
                     _ => {
                         return Err(StaticError {
+                            file: None,
                             msg: "expected name after '.'".to_string(),
                             line: nxt.line,
                             col: nxt.col,
@@ -1335,6 +1384,7 @@ impl<'a> Parser<'a> {
                         Tok::Id(w) => w.clone(),
                         _ => {
                             return Err(StaticError {
+                                file: None,
                                 msg: "expected a parameter name after 'old('"
                                     .to_string(),
                                 line: t.line,
@@ -1361,6 +1411,7 @@ impl<'a> Parser<'a> {
                             Tok::Id(n) => n.clone(),
                             _ => {
                                 return Err(StaticError {
+                                    file: None,
                                     msg: "expected field name in constructor"
                                         .to_string(),
                                     line: f.line,
@@ -1451,6 +1502,7 @@ impl<'a> Parser<'a> {
                 Ok(Node::new(Kind::List { elems }, t.line, t.col))
             }
             _ => Err(StaticError {
+                file: None,
                 msg: format!("expected an expression, found {}", show_tok(&t)),
                 line: t.line,
                 col: t.col,

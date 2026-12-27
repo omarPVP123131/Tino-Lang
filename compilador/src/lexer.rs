@@ -67,7 +67,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                         q += 1;
                     }
                     if q < n && ch[q] == '\t' {
-                        return Err(StaticError {
+                        return Err(StaticError { file: None,
                             msg: "tabs are not allowed for indentation"
                                 .to_string(),
                             line: scan_line,
@@ -119,7 +119,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                             });
                         }
                         if *indents.last().unwrap() != ind {
-                            return Err(StaticError {
+                            return Err(StaticError { file: None,
                                 msg: "inconsistent indentation".to_string(),
                                 line: scan_line,
                                 col: 1,
@@ -166,7 +166,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             let word: String = ch[i..j].iter().collect();
             let first = word.chars().next().unwrap_or(' ');
             if first.is_alphabetic() || first == '_' {
-                return Err(StaticError {
+                return Err(StaticError { file: None,
                     msg: format!("identifiers must be ASCII, found '{word}'"),
                     line: start_line,
                     col: start_col,
@@ -179,7 +179,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                     ),
                 });
             }
-            return Err(StaticError {
+            return Err(StaticError { file: None,
                 msg: format!("unknown character '{}'", first),
                 line: start_line,
                 col: start_col,
@@ -203,7 +203,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             let mut buf: Vec<char> = Vec::new();
             loop {
                 if p >= n || ch[p] == '\n' {
-                    return Err(StaticError {
+                    return Err(StaticError { file: None,
                         msg: "unterminated string".to_string(),
                         line: start_line,
                         col: start_col,
@@ -220,7 +220,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                 }
                 if d == '\\' {
                     if p + 1 >= n {
-                        return Err(StaticError {
+                        return Err(StaticError { file: None,
                             msg: "bad escape".to_string(),
                             line,
                             col,
@@ -238,7 +238,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                         'x' => {
                             let h: String = ch[p + 2..(p + 4).min(n)].iter().collect();
                             let v = u8::from_str_radix(&h, 16).map_err(|_| {
-                                StaticError {
+                                StaticError { file: None,
                                     msg: "bad escape".to_string(),
                                     line,
                                     col,
@@ -252,7 +252,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                             col += 2;
                         }
                         _ => {
-                            return Err(StaticError {
+                            return Err(StaticError { file: None,
                                 msg: format!("unknown escape '\\{e}'"),
                                 line,
                                 col,
@@ -275,7 +275,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                 for c in buf {
                     let v = c as u32;
                     if v > 0xFF {
-                        return Err(StaticError {
+                        return Err(StaticError { file: None,
                             msg: "invalid byte in bytes literal".to_string(),
                             line: start_line,
                             col: start_col,
@@ -354,7 +354,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
                     k += 1;
                 }
                 let word: String = ch[i..k].iter().collect();
-                return Err(StaticError {
+                return Err(StaticError { file: None,
                     msg: format!("identifiers must be ASCII, found '{word}'"),
                     line,
                     col: start_col,
@@ -382,7 +382,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             continue;
         }
         if c == '!' && i + 1 < n && ch[i + 1] == '=' {
-            return Err(StaticError {
+            return Err(StaticError { file: None,
                 msg: "unknown symbol \"!=\"".to_string(),
                 line,
                 col,
@@ -403,7 +403,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, StaticError> {
             col += 1;
             continue;
         }
-        return Err(StaticError {
+        return Err(StaticError { file: None,
             msg: format!("unknown symbol '{c}'"),
             line,
             col,

@@ -297,6 +297,12 @@ impl Asm {
         v.extend(s.as_bytes());
         self.str_blob(v)
     }
+    fn bytes_blob(&mut self, bs: &[u8]) -> String {
+        let mut v = Vec::new();
+        v.extend(&(bs.len() as u64).to_le_bytes());
+        v.extend(bs);
+        self.str_blob(v)
+    }
     fn atom_id(&mut self, name: &str) -> i32 {
         let id = match self.atom_map.get(name) {
             Some(&i) => i,
@@ -419,6 +425,7 @@ fn error_block(msg: &str, _path: &str, _src: &str) -> String {
 
 fn internal(msg: &str) -> StaticError {
     StaticError {
+        file: None,
         msg: msg.to_string(),
         line: 1,
         col: 1,
@@ -435,6 +442,7 @@ fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
         "p_int" => "q_int".into(),
         "p_bool" => "q_bool".into(),
         "p_text" => "q_text".into(),
+        "p_bytes" => "q_bytes".into(),
         "p_atom" => "q_atom".into(),
         "p_chan" => "q_chan".into(),
         "p_cap" => "q_cap".into(),
@@ -468,6 +476,7 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Base(b) if b == "Int" => "p_int".into(),
         Ty::Base(b) if b == "Bool" => "p_bool".into(),
         Ty::Base(b) if b == "Text" => "p_text".into(),
+        Ty::Base(b) if b == "Bytes" => "p_bytes".into(),
         Ty::Chan(_) => "p_chan".into(),
         Ty::Shared(_) | Ty::Permit(_) => "p_cap".into(),
         _ => "p_int".into(),
@@ -483,7 +492,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
             printable(&resolve(t, aliases), aliases)
         }
         Ty::Range { .. } => true,
-        Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text"),
+        Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
         Ty::Where { base, .. } => printable(base, aliases),
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
         Ty::Union(x, y) | Ty::Inter(x, y) => {
@@ -500,6 +509,7 @@ fn check_printable(t: &Ty, aliases: &Aliases, e: &Node) -> Result<(), StaticErro
         return Ok(());
     }
     Err(StaticError {
+        file: None,
         msg: format!(
             "the compiler cannot print a value of type {} yet",
             crate::types::render(&t, aliases, false)
@@ -1000,6 +1010,18 @@ fn heap_alloc(a: &mut Asm, n: i64) {
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
 }
 
+/// Escribe el byte de cl en stdout (1 byte); pisa rax/rcx/rdx/rsi/rdi/r11.
+fn emit_write_byte(a: &mut Asm) {
+    a.b.extend(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    a.b.extend(&[0x88, 0x0C, 0x24]); // mov [rsp], cl
+    a.b.extend(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.mov_edx(1);
+    a.mov_edi(1);
+    a.mov_eax(1);
+    a.syscall();
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+}
+
 /// ¿El tipo es un agregado que se copia al asignar? (RFC 0004, 3)
 fn is_aggregate(ty: &Ty, aliases: &Aliases) -> bool {
     matches!(resolve(ty, aliases), Ty::List(_) | Ty::Struct(_))
@@ -1327,8 +1349,9 @@ impl Asm {
                 Lit::Float(_) => {
                     return Err(unsupported(e, "Real values are not compiled yet"));
                 }
-                Lit::Bytes(_) => {
-                    return Err(unsupported(e, "Bytes values are not compiled yet"));
+                Lit::Bytes(bs) => {
+                    let lbl = self.bytes_blob(bs);
+                    self.movabs_rax_label(&lbl);
                 }
                 Lit::None_ => return Err(unsupported(e, "none is not compiled yet")),
             },
@@ -1516,9 +1539,12 @@ impl Asm {
             }
             Kind::Call { f, args } => {
                 let conc_name = self.conc_builtin_name(f);
+                let lib_name = self.lib_builtin_name(f);
                 let is_print = matches!(&f.kind, Kind::Var(nm) if nm == "print");
                 if let Some(cn) = &conc_name {
                     self.emit_conc(cn, e, args, frame, ctx, aliases)?;
+                } else if let Some(ln) = &lib_name {
+                    self.emit_lib(ln, e, args, frame, ctx, aliases)?;
                 } else if is_print && !ctx.user_print {
                     for (i, arg) in args.iter().enumerate() {
                         if i > 0 {
@@ -2380,7 +2406,8 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
-            Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text" => {
+            Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text"
+                || b == "Bytes" => {
                 self.mov_rax_imm32(1)
             }
             // Chan/Shared/Permit (RFC 0007): el valor nace de su unico
@@ -2495,6 +2522,7 @@ fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError>
 
 fn unsupported(e: &Node, what: &str) -> StaticError {
     StaticError {
+        file: None,
         msg: format!("the compiler does not support this yet: {what}"),
         line: e.line,
         col: e.col,
@@ -2579,6 +2607,7 @@ fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
         Value::Atom(name) => a.atom_id(name) as u64,
         Value::Text(_) => {
             return Err(StaticError {
+                file: None,
                 msg: "the compiler does not support this yet: \
                       lists of Text are not compiled yet"
                     .to_string(),
@@ -2753,6 +2782,25 @@ impl Asm {
         }
     }
 
+    /// Como conc_builtin_name pero para la biblioteca general
+    /// (RFC 0008): push/read/save/text sin sombrear.
+    fn lib_builtin_name(&self, f: &Node) -> Option<String> {
+        let name = match &f.kind {
+            Kind::Var(n) => n.clone(),
+            _ => return None,
+        };
+        if f.slot.get() != -1 || f.cap_idx.get() >= 0 {
+            return None;
+        }
+        if self.user_funcs.contains(&name) || self.atom_map.contains_key(&name) {
+            return None;
+        }
+        match name.as_str() {
+            "push" | "read" | "save" | "text" => Some(name),
+            _ => None,
+        }
+    }
+
     /// Emite una llamada abuiltin de concurrencia; deja el resultado en rax.
     fn emit_conc(
         &mut self,
@@ -2900,6 +2948,83 @@ impl Asm {
         self.mov_ri32(Reg::R8, 1); // depth inicial de la tarea (spec)
         self.mov_ri32(Reg::R9, call.line as i32);
         self.call("r_task_create");
+        Ok(())
+    }
+
+    /// Emite una llamada a la biblioteca general (RFC 0008); el
+    /// resultado queda en rax, como en emit_conc. Los fallos de E/S
+    /// salen por r_fail_io con la ruta real (nunca un valor falso).
+    fn emit_lib(
+        &mut self,
+        name: &str,
+        e: &Node,
+        args: &[Node],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        match name {
+            "push" => {
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.emit(&args[1], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rsi); // valor
+                self.pop_reg(Reg::Rdi); // lista
+                self.call("r_list_push"); // rax = lista nueva
+            }
+            "read" => {
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rdi); // ruta
+                self.push_reg(Reg::Rdi); // guardarla para el fallo
+                self.call("r_read_file"); // rax = Bytes o 0
+                self.pop_reg(Reg::Rdi); // la ruta otra vez
+                self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                let ok = self.label();
+                self.jcc(5, &ok); // jne: leyo bien
+                self.mov_ri32(Reg::Rsi, e.line as i32);
+                let pre = self.str_blob(b"cannot read ".to_vec());
+                self.movabs_rax_label(&pre);
+                self.mov_rr(Reg::Rdx, Reg::Rax);
+                self.mov_ri32(Reg::Rcx, 12);
+                self.call("r_fail_io"); // no retorna
+                self.mark(&ok);
+            }
+            "save" => {
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.emit(&args[1], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rsi); // datos
+                self.pop_reg(Reg::Rdi); // ruta
+                self.push_reg(Reg::Rdi); // guardarla para el fallo
+                self.call("r_save_file"); // rax = 0 ok, 1 error
+                self.pop_reg(Reg::Rdi); // la ruta otra vez
+                self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                let ok = self.label();
+                self.jcc(4, &ok); // je: escribio bien
+                self.mov_ri32(Reg::Rsi, e.line as i32);
+                let pre = self.str_blob(b"cannot write ".to_vec());
+                self.movabs_rax_label(&pre);
+                self.mov_rr(Reg::Rdx, Reg::Rax);
+                self.mov_ri32(Reg::Rcx, 13);
+                self.call("r_fail_io"); // no retorna
+                self.mark(&ok);
+                self.mov_rax_imm32(0); // none
+            }
+            "text" => {
+                self.emit(&args[0], frame, ctx, aliases)?;
+                self.pop_reg(Reg::Rax); // puntero a los Bytes
+                self.push_reg(Reg::Rax); // guardarlo: es el resultado
+                self.mov_rr(Reg::Rdi, Reg::Rax);
+                self.call("r_utf8_ok"); // rax = 1 valido, 0 no
+                self.pop_reg(Reg::Rcx); // el puntero otra vez
+                self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                let fail = self.new_fail(
+                    &format!("invalid UTF-8 (line {})", e.line),
+                    ctx.upto,
+                );
+                self.jcc(4, &fail); // je: UTF-8 invalido
+                self.mov_rr(Reg::Rax, Reg::Rcx);
+            }
+            _ => return Err(internal("lib builtin: name")),
+        }
         Ok(())
     }
 }
@@ -3820,6 +3945,453 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.mov_eax(1);
     a.syscall();
     a.pop_rax();
+    a.b.push(0xC3); // ret
+
+    // ---- biblioteca general (RFC 0008): r_alloc, r_list_push,
+    // ---- r_read_file, r_save_file, r_utf8_ok, r_fail_io, p_bytes/q_bytes
+
+    // r_alloc: rdi = bytes -> rax (bump del heap, alineado a 8);
+    // pisa rcx/rdx/rax.
+    a.mark("r_alloc");
+    a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
+    a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
+    a.b.extend(&[0x48, 0x8B, 0x11]); // mov rdx, [rcx]
+    a.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+    a.b.extend(&[0x48, 0x83, 0xC7, 0x07]); // add rdi, 7
+    a.b.extend(&[0x48, 0x83, 0xE7, 0xF8]); // and rdi, -8
+    a.b.extend(&[0x48, 0x01, 0xFA]); // add rdx, rdi
+    a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    a.b.push(0xC3); // ret
+
+    // r_list_push: rdi = lista, rsi = elemento -> rax = lista nueva
+    // (copia pura: la original queda intacta, como en el interprete).
+    a.mark("r_list_push");
+    a.b.extend(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] = n
+    a.b.extend(&[0x48, 0x8D, 0x48, 0x01]); // lea rcx, [rax+1]
+    a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8
+    a.b.extend(&[0x49, 0x89, 0xF8]); // mov r8, rdi
+    a.b.extend(&[0x49, 0x89, 0xF1]); // mov r9, rsi
+    a.b.extend(&[0x49, 0x89, 0xCA]); // mov r10, rcx
+    a.b.extend(&[0x48, 0x89, 0xD7]); // mov rdi, rdx (tamano)
+    a.call("r_alloc"); // rax = destino
+    a.b.extend(&[0x4C, 0x89, 0x10]); // mov [rax], r10
+    a.b.extend(&[0x49, 0x8D, 0x70, 0x08]); // lea rsi, [r8+8]
+    a.b.extend(&[0x48, 0x8D, 0x50, 0x08]); // lea rdx, [rax+8]
+    a.b.extend(&[0x49, 0x8D, 0x4A, 0xFF]); // lea rcx, [r10-1]
+    let lp_cp = a.label();
+    let lp_fin = a.label();
+    a.mark(&lp_cp);
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+    a.jcc(4, &lp_fin); // je
+    a.b.extend(&[0x4C, 0x8B, 0x1E]); // mov r11, [rsi]
+    a.b.extend(&[0x4C, 0x89, 0x1A]); // mov [rdx], r11
+    a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8
+    a.b.extend(&[0x48, 0xFF, 0xC9]); // dec rcx
+    a.jmp(&lp_cp);
+    a.mark(&lp_fin);
+    a.b.extend(&[0x4C, 0x89, 0x0A]); // mov [rdx], r9
+    a.b.push(0xC3); // ret
+
+    // r_utf8_ok: rdi = Bytes -> rax 1 (UTF-8 valido) o 0.
+    a.mark("r_utf8_ok");
+    a.b.extend(&[0x48, 0x8B, 0x0F]); // mov rcx, [rdi] = n
+    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
+    a.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8 (i)
+    let u_next = a.label();
+    let u_bad = a.label();
+    let u_ok = a.label();
+    let u_two = a.label();
+    let u_three = a.label();
+    let u_cont = a.label();
+    let u_cpok = a.label();
+    a.mark(&u_next);
+    a.b.extend(&[0x49, 0x39, 0xC8]); // cmp r8, rcx
+    a.jcc(3, &u_ok); // jae: fin, valido
+    a.b.extend(&[0x44, 0x0F, 0xB6, 0x0E]); // movzx r9d, byte [rsi]
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x49, 0xFF, 0xC0]); // inc r8
+    a.b.extend(&[0x41, 0x80, 0xF9, 0x80]); // cmp r9b, 0x80
+    a.jcc(2, &u_next); // jb: ascii
+    a.b.extend(&[0x41, 0x80, 0xF9, 0xC2]); // cmp r9b, 0xC2
+    a.jcc(2, &u_bad); // jb: 80..C1 no inician secuencia
+    a.b.extend(&[0x41, 0x80, 0xF9, 0xE0]); // cmp r9b, 0xE0
+    a.jcc(2, &u_two); // jb: C2..DF
+    a.b.extend(&[0x41, 0x80, 0xF9, 0xF0]); // cmp r9b, 0xF0
+    a.jcc(2, &u_three); // jb: E0..EF
+    a.b.extend(&[0x41, 0x80, 0xF9, 0xF5]); // cmp r9b, 0xF5
+    a.jcc(3, &u_bad); // jae: >= F5
+    // F0..F4: 3 continuaciones, min 0x10000, cp = b & 7
+    a.b.extend(&[0x41, 0xBA, 0x03, 0x00, 0x00, 0x00]); // mov r10d, 3
+    a.b.extend(&[0x45, 0x89, 0xCB]); // mov r11d, r9d
+    a.b.extend(&[0x41, 0x83, 0xE3, 0x07]); // and r11d, 7
+    a.b.extend(&[0xBA, 0x00, 0x00, 0x01, 0x00]); // mov edx, 0x10000
+    a.jmp(&u_cont);
+    a.mark(&u_two); // C2..DF: 1 continuacion, min 0x80, cp = b & 0x1F
+    a.b.extend(&[0x41, 0xBA, 0x01, 0x00, 0x00, 0x00]); // mov r10d, 1
+    a.b.extend(&[0x45, 0x89, 0xCB]); // mov r11d, r9d
+    a.b.extend(&[0x41, 0x83, 0xE3, 0x1F]); // and r11d, 0x1F
+    a.b.extend(&[0xBA, 0x80, 0x00, 0x00, 0x00]); // mov edx, 0x80
+    a.jmp(&u_cont);
+    a.mark(&u_three); // E0..EF: 2 continuaciones, min 0x800, cp = b & 0xF
+    a.b.extend(&[0x41, 0xBA, 0x02, 0x00, 0x00, 0x00]); // mov r10d, 2
+    a.b.extend(&[0x45, 0x89, 0xCB]); // mov r11d, r9d
+    a.b.extend(&[0x41, 0x83, 0xE3, 0x0F]); // and r11d, 0x0F
+    a.b.extend(&[0xBA, 0x00, 0x08, 0x00, 0x00]); // mov edx, 0x800
+    a.mark(&u_cont);
+    a.b.extend(&[0x45, 0x85, 0xD2]); // test r10d, r10d
+    a.jcc(4, &u_cpok); // je: secuencia completa
+    a.b.extend(&[0x49, 0x39, 0xC8]); // cmp r8, rcx
+    a.jcc(3, &u_bad); // jae: truncado
+    a.b.extend(&[0x44, 0x0F, 0xB6, 0x0E]); // movzx r9d, byte [rsi]
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x49, 0xFF, 0xC0]); // inc r8
+    a.b.extend(&[0x41, 0x80, 0xF9, 0x80]); // cmp r9b, 0x80
+    a.jcc(2, &u_bad); // jb: no es continuacion
+    a.b.extend(&[0x41, 0x80, 0xF9, 0xC0]); // cmp r9b, 0xC0
+    a.jcc(7, &u_bad); // ja: no es continuacion
+    a.b.extend(&[0x41, 0xC1, 0xE3, 0x06]); // shl r11d, 6
+    a.b.extend(&[0x44, 0x89, 0xC8]); // mov eax, r9d
+    a.b.extend(&[0x83, 0xE0, 0x3F]); // and eax, 0x3F
+    a.b.extend(&[0x41, 0x01, 0xC3]); // add r11d, eax
+    a.b.extend(&[0x41, 0xFF, 0xCA]); // dec r10d
+    a.jmp(&u_cont);
+    a.mark(&u_cpok);
+    a.b.extend(&[0x41, 0x39, 0xD3]); // cmp r11d, edx
+    a.jcc(2, &u_bad); // jb: bajo el minimo (sobreancho)
+    a.b.extend(&[0x41, 0x81, 0xFB, 0xFF, 0xFF, 0x10, 0x00]); // cmp r11d, 0x10FFFF
+    a.jcc(7, &u_bad); // ja: fuera de rango
+    a.b.extend(&[0x41, 0x81, 0xFB, 0x00, 0xD8, 0x00, 0x00]); // cmp r11d, 0xD800
+    a.jcc(2, &u_next); // jb: no es surrogado
+    a.b.extend(&[0x41, 0x81, 0xFB, 0x00, 0xE0, 0x00, 0x00]); // cmp r11d, 0xE000
+    a.jcc(2, &u_bad); // jb: surrogado
+    a.jmp(&u_next);
+    a.mark(&u_ok);
+    a.b.extend(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    a.b.push(0xC3); // ret
+    a.mark(&u_bad);
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.b.push(0xC3); // ret
+
+    // r_fail_io: rdi = ruta (Text), esi = linea, rdx = prefijo,
+    // rcx = largo del prefijo. Escribe el error y sale con 1.
+    a.mark("r_fail_io");
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x41, 0x89, 0xF4]); // mov r12d, esi
+    a.b.extend(&[0x49, 0x89, 0xD0]); // mov r8, rdx
+    a.b.extend(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+    let f_err = a.str_blob(b"error: ".to_vec());
+    let f_quote = a.str_blob(b"'".to_vec());
+    let f_line = a.str_blob(b"' (line ".to_vec());
+    let f_post = a.str_blob(b")\n".to_vec());
+    let mut f_write = |a: &mut Asm, label: &str, len: i32| {
+        a.movabs_rax_label(label);
+        a.mov_rr(Reg::Rsi, Reg::Rax);
+        a.mov_edx(len);
+        a.mov_edi(2);
+        a.mov_eax(1);
+        a.syscall();
+    };
+    f_write(a, &f_err, 7);
+    a.b.extend(&[0x4C, 0x89, 0xC6]); // mov rsi, r8
+    a.b.extend(&[0x4C, 0x89, 0xCA]); // mov rdx, r9
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    f_write(a, &f_quote, 1);
+    a.b.extend(&[0x48, 0x8D, 0x73, 0x08]); // lea rsi, [rbx+8]
+    a.b.extend(&[0x48, 0x8B, 0x13]); // mov rdx, [rbx]
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    f_write(a, &f_line, 8);
+    a.b.extend(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+    a.lea_mem(Reg::Rsi, Reg::Rsp, 32);
+    a.b.extend(&[0x4C, 0x89, 0xE0]); // mov rax, r12
+    a.movabs_r64(Reg::Rcx, 10);
+    let f_conv = a.label();
+    a.mark(&f_conv);
+    a.mov_ri32(Reg::Rdx, 0);
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
+    a.add_ri32(Reg::Rdx, 0x30);
+    a.add_ri32(Reg::Rsi, -1);
+    a.b.extend(&[0x88, 0x16]); // mov [rsi], dl
+    a.test_rr(Reg::Rax, Reg::Rax);
+    a.jcc(5, &f_conv); // jne
+    a.lea_mem(Reg::Rdx, Reg::Rsp, 32);
+    a.sub_rr(Reg::Rdx, Reg::Rsi);
+    a.mov_edi(2);
+    a.mov_eax(1);
+    a.syscall();
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
+    f_write(a, &f_post, 2);
+    a.mov_edi(1);
+    a.mov_eax(60);
+    a.syscall();
+
+    // r_read_file: rdi = ruta (Text) -> rax = Bytes o 0 si falla.
+    // Lee el archivo completo; el tamano viene de fstat.
+    a.mark("r_read_file");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.push_reg(Reg::R15);
+    a.b.extend(&[0x4C, 0x8B, 0x3F]); // mov r15, [rdi] (largo de la ruta)
+    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
+    a.b.extend(&[0x4C, 0x89, 0xF8]); // mov rax, r15
+    a.b.extend(&[0x48, 0x8D, 0x78, 0x01]); // lea rdi, [rax+1]
+    a.call("r_alloc");
+    a.b.extend(&[0x48, 0x89, 0xC3]); // mov rbx, rax (copia NUL)
+    a.b.extend(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    a.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    let rd_cp = a.label();
+    let rd_cpd = a.label();
+    a.mark(&rd_cp);
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+    a.jcc(4, &rd_cpd); // je
+    a.b.extend(&[0x8A, 0x06]); // mov al, [rsi]
+    a.b.extend(&[0x88, 0x02]); // mov [rdx], al
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x48, 0xFF, 0xC2]); // inc rdx
+    a.b.extend(&[0x48, 0xFF, 0xC9]); // dec rcx
+    a.jmp(&rd_cp);
+    a.mark(&rd_cpd);
+    a.b.extend(&[0xC6, 0x02, 0x00]); // mov byte [rdx], 0
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.b.extend(&[0x31, 0xF6]); // xor esi, esi (O_RDONLY)
+    a.b.extend(&[0x31, 0xD2]); // xor edx, edx
+    a.b.extend(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+    a.syscall();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    let rd_ret0 = a.label();
+    let rd_ferr = a.label();
+    let rd_rerr = a.label();
+    let rd_done = a.label();
+    let rd_pops = a.label();
+    a.jcc(8, &rd_ret0); // js: sin fd que cerrar
+    a.b.extend(&[0x49, 0x89, 0xC4]); // mov r12, rax (fd)
+    a.b.extend(&[0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00]); // sub rsp, 160
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0x48, 0x89, 0xE6]); // mov rsi, rsp
+    a.b.extend(&[0xB8, 0x05, 0x00, 0x00, 0x00]); // mov eax, 5 (fstat)
+    a.syscall();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc(8, &rd_ferr); // js
+    a.b.extend(&[0x4C, 0x8B, 0xB4, 0x24, 0x30, 0x00, 0x00, 0x00]); // mov r14, [rsp+48]
+    a.b.extend(&[0x48, 0x81, 0xC4, 0xA0, 0x00, 0x00, 0x00]); // add rsp, 160
+    a.b.extend(&[0x49, 0x8D, 0x7E, 0x08]); // lea rdi, [r14+8]
+    a.call("r_alloc");
+    a.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax (buffer)
+    a.b.extend(&[0x4D, 0x8D, 0x7D, 0x08]); // lea r15, [r13+8] (cursor)
+    let rd_loop = a.label();
+    a.mark(&rd_loop);
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(4, &rd_done); // je: completo
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax (read)
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0x4C, 0x89, 0xFE]); // mov rsi, r15
+    a.b.extend(&[0x4C, 0x89, 0xF2]); // mov rdx, r14
+    a.syscall();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc(8, &rd_rerr); // js: error de lectura
+    a.jcc(4, &rd_done); // je: EOF antes (archivo encogido)
+    a.b.extend(&[0x49, 0x01, 0xC7]); // add r15, rax
+    a.b.extend(&[0x49, 0x29, 0xC6]); // sub r14, rax
+    a.jmp(&rd_loop);
+    a.mark(&rd_done);
+    a.b.extend(&[0x4C, 0x89, 0xF8]); // mov rax, r15
+    a.b.extend(&[0x4C, 0x29, 0xE8]); // sub rax, r13
+    a.b.extend(&[0x48, 0x83, 0xE8, 0x08]); // sub rax, 8
+    a.b.extend(&[0x49, 0x89, 0x45, 0x00]); // mov [r13], rax
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // mov eax, 3 (close)
+    a.syscall();
+    a.b.extend(&[0x4C, 0x89, 0xE8]); // mov rax, r13
+    a.jmp(&rd_pops);
+    a.mark(&rd_ferr);
+    a.b.extend(&[0x48, 0x81, 0xC4, 0xA0, 0x00, 0x00, 0x00]); // add rsp, 160
+    a.mark(&rd_rerr);
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // mov eax, 3 (close)
+    a.syscall();
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.jmp(&rd_pops);
+    a.mark(&rd_ret0);
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.mark(&rd_pops);
+    a.pop_reg(Reg::R15);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+
+    // r_save_file: rdi = ruta (Text), rsi = datos (Bytes)
+    // -> rax 0 (escribio) o 1 (fallo). Crea/trunca, como open 'wb'.
+    a.mark("r_save_file");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R15);
+    a.b.extend(&[0x49, 0x89, 0xF5]); // mov r13, rsi (datos)
+    a.b.extend(&[0x49, 0x83, 0xC5, 0x08]); // add r13, 8 (cursor)
+    a.b.extend(&[0x4C, 0x8B, 0x3E]); // mov r15, [rsi] (restante)
+    a.b.extend(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] (largo de la ruta)
+    a.b.extend(&[0x49, 0x89, 0xC4]); // mov r12, rax
+    a.b.extend(&[0x48, 0x8D, 0x77, 0x08]); // lea rsi, [rdi+8]
+    a.b.extend(&[0x48, 0x8D, 0x78, 0x01]); // lea rdi, [rax+1]
+    a.call("r_alloc");
+    a.b.extend(&[0x48, 0x89, 0xC3]); // mov rbx, rax (copia NUL)
+    a.b.extend(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
+    a.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    let sv_cp = a.label();
+    let sv_cpd = a.label();
+    a.mark(&sv_cp);
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+    a.jcc(4, &sv_cpd); // je
+    a.b.extend(&[0x8A, 0x06]); // mov al, [rsi]
+    a.b.extend(&[0x88, 0x02]); // mov [rdx], al
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x48, 0xFF, 0xC2]); // inc rdx
+    a.b.extend(&[0x48, 0xFF, 0xC9]); // dec rcx
+    a.jmp(&sv_cp);
+    a.mark(&sv_cpd);
+    a.b.extend(&[0xC6, 0x02, 0x00]); // mov byte [rdx], 0
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.b.extend(&[0xBE, 0x41, 0x02, 0x00, 0x00]); // mov esi, 0x241
+    a.b.extend(&[0xBA, 0xA4, 0x01, 0x00, 0x00]); // mov edx, 0o644
+    a.b.extend(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+    a.syscall();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    let sv_err1 = a.label();
+    let sv_werr = a.label();
+    let sv_wok = a.label();
+    let sv_pops = a.label();
+    a.jcc(8, &sv_err1); // js
+    a.b.extend(&[0x49, 0x89, 0xC4]); // mov r12, rax (fd)
+    let sv_loop = a.label();
+    a.mark(&sv_loop);
+    a.b.extend(&[0x4D, 0x85, 0xFF]); // test r15, r15
+    a.jcc(4, &sv_wok); // je: escrito todo
+    a.b.extend(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (write)
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0x4C, 0x89, 0xEE]); // mov rsi, r13
+    a.b.extend(&[0x4C, 0x89, 0xFA]); // mov rdx, r15
+    a.syscall();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc(14, &sv_werr); // jle: error o sin avance
+    a.b.extend(&[0x49, 0x01, 0xC5]); // add r13, rax
+    a.b.extend(&[0x49, 0x29, 0xC7]); // sub r15, rax
+    a.jmp(&sv_loop);
+    a.mark(&sv_wok);
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // mov eax, 3 (close)
+    a.syscall();
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.jmp(&sv_pops);
+    a.mark(&sv_werr);
+    a.b.extend(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+    a.b.extend(&[0xB8, 0x03, 0x00, 0x00, 0x00]); // mov eax, 3 (close)
+    a.syscall();
+    a.b.extend(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    a.jmp(&sv_pops);
+    a.mark(&sv_err1);
+    a.b.extend(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+    a.mark(&sv_pops);
+    a.pop_reg(Reg::R15);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+
+    // p_bytes / q_bytes: rdi = Bytes; formato b"..." del interprete
+    // (escapes de cert fmt: comilla y barra; 32..126 crudo; \xNN).
+    // p_ agrega el salto de linea; q_ no. Cursor en rbx, fin en r12,
+    // tabla hex en r13, bandera en r14d.
+    a.mark("p_bytes");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.b.extend(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    let by_body = a.label();
+    a.jmp(&by_body);
+    a.mark("q_bytes");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.b.extend(&[0x31, 0xD2]); // xor edx, edx
+    a.mark(&by_body);
+    a.b.extend(&[0x41, 0x89, 0xD6]); // mov r14d, edx
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi]
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.b.extend(&[0x49, 0x01, 0xDC]); // add r12, rbx
+    let hexlbl = a.str_blob(b"0123456789abcdef".to_vec());
+    a.movabs_rax_label(&hexlbl);
+    a.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax
+    a.b.extend(&[0xB1, 0x62]); // mov cl, 'b'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x22]); // mov cl, '"'
+    emit_write_byte(a);
+    let by_loop = a.label();
+    let by_fin = a.label();
+    let by_esc = a.label();
+    let by_hex = a.label();
+    a.mark(&by_loop);
+    a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
+    a.jcc(3, &by_fin); // jae
+    a.b.extend(&[0x48, 0x0F, 0xB6, 0x0B]); // movzx ecx, byte [rbx]
+    a.b.extend(&[0x48, 0xFF, 0xC3]); // inc rbx
+    a.b.extend(&[0x80, 0xF9, 0x22]); // cmp cl, '"'
+    a.jcc(4, &by_esc); // je
+    a.b.extend(&[0x80, 0xF9, 0x5C]); // cmp cl, '\'
+    a.jcc(4, &by_esc); // je
+    a.b.extend(&[0x80, 0xF9, 0x20]); // cmp cl, 0x20
+    a.jcc(2, &by_hex); // jb
+    a.b.extend(&[0x80, 0xF9, 0x7E]); // cmp cl, 0x7E
+    a.jcc(7, &by_hex); // ja
+    emit_write_byte(a);
+    a.jmp(&by_loop);
+    a.mark(&by_esc);
+    a.b.extend(&[0x41, 0x89, 0xC8]); // mov r8d, ecx
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
+    emit_write_byte(a);
+    a.b.extend(&[0x44, 0x89, 0xC1]); // mov ecx, r8d
+    emit_write_byte(a);
+    a.jmp(&by_loop);
+    a.mark(&by_hex);
+    a.b.extend(&[0x41, 0x89, 0xC8]); // mov r8d, ecx
+    a.b.extend(&[0xB1, 0x5C]); // mov cl, '\'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x78]); // mov cl, 'x'
+    emit_write_byte(a);
+    a.b.extend(&[0x44, 0x89, 0xC0]); // mov eax, r8d
+    a.b.extend(&[0xC1, 0xE8, 0x04]); // shr eax, 4
+    a.b.extend(&[0x49, 0x0F, 0xB6, 0x4C, 0x05, 0x00]); // movzx ecx, [r13+rax]
+    emit_write_byte(a);
+    a.b.extend(&[0x44, 0x89, 0xC0]); // mov eax, r8d
+    a.b.extend(&[0x83, 0xE0, 0x0F]); // and eax, 15
+    a.b.extend(&[0x49, 0x0F, 0xB6, 0x4C, 0x05, 0x00]); // movzx ecx, [r13+rax]
+    emit_write_byte(a);
+    a.jmp(&by_loop);
+    a.mark(&by_fin);
+    a.b.extend(&[0xB1, 0x22]); // mov cl, '"'
+    emit_write_byte(a);
+    a.b.extend(&[0x45, 0x85, 0xF6]); // test r14d, r14d
+    let by_out = a.label();
+    a.jcc(4, &by_out); // je: sin salto (q_)
+    a.b.extend(&[0xB1, 0x0A]); // mov cl, '\n'
+    emit_write_byte(a);
+    a.mark(&by_out);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
     a.b.push(0xC3); // ret
 }
 
