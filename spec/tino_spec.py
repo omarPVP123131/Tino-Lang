@@ -2587,10 +2587,16 @@ def check_lib_call(name, e, aliases, statics):
             raise type_mismatch(args[0], ta, {"k": "list", "elem": t_any()},
                                 aliases, "'push' needs a list")
         tv = check_expr(args[1], aliases, CHECK["types"], statics)
+        if _type_is_linear(tv, aliases):
+            raise StaticError(
+                "linear value cannot be stored in a list",
+                args[1].get("line", e["line"]),
+                args[1].get("col", e["col"]), 1,
+                help="move the value instead of storing it in a list")
         if subset3(tv, elem, aliases) == "yes":
             out_elem = elem
         else:
-            out_elem = t_union(elem, tv)
+            out_elem = union_node(elem, tv)
         return {"k": "list", "elem": out_elem}
     if name == "read":
         _conc_arity(name, e, 1)

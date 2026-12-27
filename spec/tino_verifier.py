@@ -300,7 +300,7 @@ def _typeof(node, env, V):
                     if len(cargs) > 1:
                         t1 = _typeof(cargs[1], env, V)
                         if ts.subset3(t1, elem, V.aliases) != "yes":
-                            elem = ts.t_union(elem, t1)
+                            elem = ts.union_node(elem, t1)
                     return {"k": "list", "elem": elem}
                 if nm == "read":
                     return {"k": "base", "name": "Bytes"}
