@@ -1538,6 +1538,7 @@ impl<'a> Checker<'a> {
         let bytest = Ty::Base("Bytes".into());
         match name {
             "push" => {
+                e.lib_push.set(true);
                 self.conc_arity(name, e, args.len(), 2)?;
                 let ta = self.check_expr(&args[0], env, statics)?;
                 let r = resolve(&ta, self.aliases);

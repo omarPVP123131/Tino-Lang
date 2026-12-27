@@ -528,5 +528,45 @@ class TestAnclasPosicion(RustBase):
                 self.assertEqual((rc_c, err_c), (rc_s, err_s))
 
 
+class TestGuardasLista(RustBase):
+    """T-0023: guardas de pertenencia de lista y mensajes no constantes."""
+
+    CASOS = {
+        "push_mal": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, \"a\")\n    print(ys)\n",
+        "push_ok": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, 2)\n    print(ys)\n",
+        "push_entero_en_textos": "main(): none\n    xs: [Text] = [\"a\"]\n"
+        "    ys: [Text] = push(xs, 1)\n    print(ys)\n",
+        "push_variable_mal": "f(s: Text): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, s)\n    print(ys)\nmain(): none\n"
+        "    f(\"a\")\n",
+        "retorno_literal_mal": "f(b: Bool): [Int]\n    if b\n"
+        "        return [1]\n    return [\"neg\"]\nmain(): none\n"
+        "    print(f(false))\n",
+        "retorno_variable_mal": "f(xs: [Text]): [Int]\n    return xs\n"
+        "main(): none\n    print(f([\"a\"]))\n",
+        "retorno_variable_ok": "f(xs: [Int]): [Int]\n    return xs\n"
+        "main(): none\n    print(f([1]))\n",
+        "anidada_mal": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [[Int]] = [xs, push(xs, \"a\")]\n    print(ys)\n",
+        "rango_mal": "main(): none\n    xs: [1..5] = [1]\n"
+        "    ys: [1..5] = push(xs, 9)\n    print(ys)\n",
+        "struct_literal_mal": "P = (x: Int)\nf(b: Bool): [Int]\n"
+        "    if b\n        return [1]\n    return [P(x: \"a\")]\n"
+        "main(): none\n    print(f(false))\n",
+        "bytes_literal_mal": "f(b: Bool): [Int]\n    if b\n"
+        "        return [1]\n    return [b\"\\xff\"]\nmain(): none\n"
+        "    print(f(false))\n",
+    }
+
+    def test_guardas_de_lista(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,8 +32,72 @@ enum Value {
     Int(i64),
     Bool(bool),
     Text(String),
+    Bytes(Vec<u8>),
     Atom(String),
     NoneVal,
+    Real(f64),
+    List(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+    Struct(String, Vec<(String, Value)>),
+}
+
+/// repr de un f64 como el de Python (el fmt del espec): digitos cortos
+/// (los de Rust con {:e}, que tambien son los mas cortos que round-trip)
+/// y notacion fija si -4 < decpt <= 16, exponencial si no, con e±NN.
+fn py_real_repr(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    let neg = v < 0.0;
+    let s = format!("{:e}", v.abs()); // "d.ddddde<exp>" o "de<exp>"
+    let (mant, exp_s) = s.split_once('e').unwrap();
+    let exp: i64 = exp_s.parse().unwrap();
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let decpt = exp + 1; // digitos antes del punto decimal
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if decpt > -4 && decpt <= 16 {
+        if decpt >= digits.len() as i64 {
+            out.push_str(&digits);
+            for _ in 0..(decpt - digits.len() as i64) {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else if decpt > 0 {
+            let d = decpt as usize;
+            out.push_str(&digits[..d]);
+            out.push('.');
+            out.push_str(&digits[d..]);
+        } else {
+            out.push_str("0.");
+            for _ in 0..(-decpt) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if exp >= 0 { '+' } else { '-' });
+        let ae = exp.abs();
+        if ae < 10 {
+            out.push('0');
+        }
+        out.push_str(&ae.to_string());
+    }
+    out
 }
 
 impl Value {
@@ -41,9 +105,42 @@ impl Value {
         match self {
             Value::Int(v) => v.to_string(),
             Value::Bool(b) => if *b { "true".into() } else { "false".into() },
-            Value::Text(s) => format!("\"{s}\""),
+            Value::Text(s) => format!(
+                "\"{}\"",
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+            ),
+            Value::Bytes(bs) => {
+                let inner: String = bs
+                    .iter()
+                    .map(|&c| {
+                        if (32..127).contains(&c) && c != b'"' && c != b'\\' {
+                            (c as char).to_string()
+                        } else {
+                            format!("\\x{c:02x}")
+                        }
+                    })
+                    .collect();
+                format!("b\"{inner}\"")
+            }
             Value::Atom(n) => n.clone(),
             Value::NoneVal => "none".into(),
+            Value::Real(f) => py_real_repr(*f),
+            Value::List(xs) => {
+                let inner: Vec<String> = xs.iter().map(|x| x.fmt()).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Map(ps) => {
+                let inner: Vec<String> =
+                    ps.iter().map(|(k, v)| format!("{}: {}", k.fmt(), v.fmt())).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Struct(n, fs) => {
+                let inner: Vec<String> =
+                    fs.iter().map(|(f, v)| format!("{f}: {}", v.fmt())).collect();
+                format!("{n}({})", inner.join(", "))
+            }
         }
     }
 }
@@ -105,6 +202,9 @@ struct Asm {
     lbl_n: usize,
     list_printers: Vec<(String, Ty)>,
     list_seen: std::collections::HashSet<String>,
+    /// impresoras de listas mixtas para mensajes de guarda (T-0023):
+    /// (etiqueta, tipo de la rama puntero, etiqueta escalar)
+    mix_printers: Vec<(String, Ty, String)>,
 }
 
 impl Asm {
@@ -125,6 +225,7 @@ impl Asm {
             lbl_n: 0,
             list_printers: Vec::new(),
             list_seen: std::collections::HashSet::new(),
+            mix_printers: Vec::new(),
         }
     }
     fn here(&self) -> usize {
@@ -1261,6 +1362,18 @@ pub fn compile(
         emit_list_printer(&mut a, &lname, &lelem, aliases);
         li += 1;
     }
+    // ---- impresoras mixtas de guardas (pueden registrar listas nuevas)
+    let mut mi = 0;
+    while mi < a.mix_printers.len() {
+        let (mname, mpt, msc) = a.mix_printers[mi].clone();
+        emit_mix_list_printer(&mut a, &mname, &mpt, &msc, aliases);
+        mi += 1;
+        while li < a.list_printers.len() {
+            let (lname, lelem) = a.list_printers[li].clone();
+            emit_list_printer(&mut a, &lname, &lelem, aliases);
+            li += 1;
+        }
+    }
 
     // ---- rodata: booleanos
     a.rodata.push((".Strue".into(), b"true".to_vec()));
@@ -1282,6 +1395,8 @@ pub fn compile(
             None => a.b.extend(&0u64.to_le_bytes()),
         }
     }
+
+    a.mark(".etext");
 
     // ---- parches
     for (pos, lbl) in std::mem::take(&mut a.rel) {
@@ -1800,7 +1915,8 @@ impl Asm {
                 None => {
                     self.emit(a, frame, ctx, aliases)?;
                     self.pop_rax();
-                    self.emit_fits(Reg::Rax, ty, frame, ctx, aliases)?;
+                    let ht = a.ty();
+                    self.emit_fits_h(Reg::Rax, ty, Some(&ht), frame, ctx, aliases)?;
                 }
             },
             Kind::Index { a, idx } => {
@@ -2106,8 +2222,92 @@ impl Asm {
         if let Some(g) = e.guard.borrow().clone() {
             self.emit_guard(e, &g, frame, ctx, aliases)?;
             self.test_rax();
-            let fail = self.new_fail(&guard_msg(e, &g, aliases)?, ctx.upto);
-            self.jcc(4, &fail); // je: no pertenece
+            match guard_msg(e, &g, aliases) {
+                Ok(msg) => {
+                    let fail = self.new_fail(&msg, ctx.upto);
+                    self.jcc(4, &fail); // je: no pertenece
+                }
+                Err(_) => {
+                    // T-0023b: valor no constante: el mensaje se arma en
+                    // runtime (r9 = valor original, preservado por
+                    // emit_fits). dup2(2,1) deja stderr donde escriben
+                    // las impresoras; se restaura al salir.
+                    let plan = match plan_guard_printer(self, &e.ty(), &g, aliases) {
+                        Some(pl) => pl,
+                        None => {
+                            return Err(unsupported(
+                                e,
+                                "guard message needs a constant value",
+                            ));
+                        }
+                    };
+                    let dyn_l = self.label();
+                    let end_l = self.label();
+                    self.jcc(4, &dyn_l); // je: no pertenece
+                    self.jmp(&end_l);
+                    self.mark(&dyn_l);
+                    let pre = self.str_blob(b"error: value ".to_vec());
+                    self.mov_rsi_label(&pre);
+                    self.mov_edx(13);
+                    self.mov_edi(2);
+                    self.mov_eax(1);
+                    self.syscall();
+                    self.b.extend(&[0x41, 0x55]); // push r13
+                    self.mov_edi(1);
+                    self.mov_eax(32); // dup(1)
+                    self.syscall();
+                    self.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax
+                    self.mov_edi(2);
+                    self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+                    self.mov_eax(33); // dup2(2, 1)
+                    self.syscall();
+                    match &plan {
+                        GuardPrint::Label(pr) => {
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call(pr);
+                        }
+                        GuardPrint::Mixed { scalar, ptr_ty } => {
+                            let pl = q_printer_nested(ptr_ty, aliases);
+                            let ptr_l = self.label();
+                            let fin_l = self.label();
+                            let sc_l = self.label();
+                            self.mov_rax_r9();
+                            emit_ptr_class_jump(self, &ptr_l, &sc_l);
+                            self.mark(&sc_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call(scalar);
+                            self.jmp(&fin_l);
+                            self.mark(&ptr_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call(&pl);
+                            self.mark(&fin_l);
+                        }
+                    }
+                    self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+                    self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+                    self.mov_eax(33); // dup2(r13, 1)
+                    self.syscall();
+                    self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+                    self.mov_eax(3); // close(r13)
+                    self.syscall();
+                    self.b.extend(&[0x41, 0x5D]); // pop r13
+                    let suf = format!(
+                        " does not fit {} (line {})\n",
+                        crate::types::render(&g, aliases, true),
+                        e.line
+                    );
+                    let sufl = self.str_blob(suf.clone().into_bytes());
+                    self.mov_rsi_label(&sufl);
+                    self.mov_edx(suf.len() as i32);
+                    self.mov_edi(2);
+                    self.mov_eax(1);
+                    self.syscall();
+                    self.mov_edi(1);
+                    self.mov_eax(60); // exit(1)
+                    self.syscall();
+                    self.mark(&end_l);
+                }
+            }
             self.mov_rax_r9(); // valor original (emit_fits lo preserva)
         }
         self.push_rax();
@@ -3009,7 +3209,7 @@ impl Asm {
             self.load_mem(Reg::Rcx, Reg::Rax, 24); // queue
             self.add_rr(Reg::Rcx, Reg::Rdx);
             self.load_mem(Reg::Rax, Reg::Rcx, 0); // valor encolado
-            self.emit_fits(Reg::Rax, &ge, frame, ctx, aliases)?;
+            self.emit_fits_h(Reg::Rax, &ge, Some(&se), frame, ctx, aliases)?;
             self.test_rax();
             self.jcc(4, &false_l); // je: no pertenece
             self.load_mem(Reg::Rax, Reg::Rsp, 0);
@@ -3045,11 +3245,11 @@ impl Asm {
             self.push_reg(Reg::R9);
             self.load_mem(Reg::Rax, Reg::R9, 0); // bloque
             self.load_mem(Reg::Rax, Reg::Rax, 0); // valor guardado
-            let r = self.emit_fits(Reg::Rax, &ge, frame, ctx, aliases);
+            let r = self.emit_fits_h(Reg::Rax, &ge, Some(&se), frame, ctx, aliases);
             self.pop_reg(Reg::R9); // restaura el handle en r9
             return r;
         }
-        self.emit_fits(Reg::Rax, g, frame, ctx, aliases)
+        self.emit_fits_h(Reg::Rax, g, Some(&src_t), frame, ctx, aliases)
     }
 
     /// rax = 0/1 segun el valor (en src) pertenece a t. Preserva R9.
@@ -3057,6 +3257,26 @@ impl Asm {
         &mut self,
         src: Reg,
         t: &Ty,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        self.emit_fits_h(src, t, None, frame, ctx, aliases)
+    }
+
+    /// Como emit_fits, con el tipo estatico del valor como pista
+    /// (`hint`): si el origen es una union con ramas de la otra clase
+    /// de representacion (escalar/puntero), la pertenencia a un tipo
+    /// base se discrimina por clase (T-0023). Sin pista (o sin mezcla
+    /// de clases) manda la construccion: base = siempre 1, como antes.
+    /// Los enteros >= 0x400000 fingen puntero a esa clase: es el precio
+    /// de no llevar tags (la misma limitacion que T-0002).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fits_h(
+        &mut self,
+        src: Reg,
+        t: &Ty,
+        hint: Option<&Ty>,
         frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
@@ -3089,8 +3309,30 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text"
-                || b == "Bytes" => {
-                self.mov_rax_imm32(1)
+                || b == "Bytes" || b == "Real" => {
+                // T-0023: discriminacion por clase solo con pista de
+                // union mezclada (escalar <-> puntero). Bool/Real
+                // comparten clase con Int: sin discriminador posible.
+                let want_ptr = matches!(b.as_str(), "Text" | "Bytes");
+                let mixed = hint.map(|h| {
+                    erased_mix(h, aliases, want_ptr)
+                }).unwrap_or(false);
+                if mixed && matches!(b.as_str(), "Int" | "Text" | "Bytes") {
+                    self.mov_rax_r9();
+                    self.cmp_rax_imm(BASE as i64);
+                    if want_ptr {
+                        self.jcc(12, &false_l); // jl: parece escalar
+                    } else {
+                        self.jcc(13, &false_l); // jge: parece puntero
+                    }
+                    self.mov_rax_imm32(1);
+                    self.jmp(&end_l);
+                    self.mark(&false_l);
+                    self.mov_rax_imm32(0);
+                    self.mark(&end_l);
+                } else {
+                    self.mov_rax_imm32(1)
+                }
             }
             Ty::None_ => {
                 self.mov_rax_r9();
@@ -3102,16 +3344,29 @@ impl Asm {
             // constructor (channel/shared/permit) ya chequeado; como en
             // Base, la pertenencia se da por construccion
             Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) | Ty::Func(..) => {
-                self.mov_rax_imm32(1)
+                let mixed = hint.map(|h| erased_mix(h, aliases, true))
+                    .unwrap_or(false);
+                if mixed {
+                    self.mov_rax_r9();
+                    self.cmp_rax_imm(BASE as i64);
+                    self.jcc(12, &false_l); // jl: parece escalar
+                    self.mov_rax_imm32(1);
+                    self.jmp(&end_l);
+                    self.mark(&false_l);
+                    self.mov_rax_imm32(0);
+                    self.mark(&end_l);
+                } else {
+                    self.mov_rax_imm32(1)
+                }
             }
             Ty::Union(x, y) => {
                 let try_b = self.label();
-                self.emit_fits(Reg::R9, x, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, x, hint, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &try_b); // je: probar la otra rama
                 self.jmp(&end_l);
                 self.mark(&try_b);
-                self.emit_fits(Reg::R9, y, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, y, hint, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.jmp(&end_l);
@@ -3120,10 +3375,10 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Inter(x, y) => {
-                self.emit_fits(Reg::R9, x, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, x, hint, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
-                self.emit_fits(Reg::R9, y, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, y, hint, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.mov_rax_imm32(1);
@@ -3133,7 +3388,7 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Where { base, pred, .. } => {
-                self.emit_fits(Reg::R9, base, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, base, hint, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.store_rbp(frame.pred, Reg::R9);
@@ -3148,6 +3403,48 @@ impl Asm {
                 self.mov_rax_imm32(1);
                 self.jmp(&end_l);
                 self.mark(&false_l);
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+            }
+            Ty::List(elem, ..) => {
+                // T-0023: recorrer [len][e0..] probando cada elemento
+                // contra elem. [rsp]=i, [rsp+8]=ptr (r9 se restaura al
+                // salir: el contrato de emit_fits preserva R9).
+                let loop_l = self.label();
+                let true_l = self.label();
+                let false_l = self.label();
+                self.push_reg(Reg::R9); // ptr
+                self.mov_rax_imm32(0);
+                self.push_rax(); // i = 0
+                self.mark(&loop_l);
+                self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+                self.load_mem(Reg::Rcx, Reg::Rcx, 0); // len
+                self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
+                self.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.jcc(3, &true_l); // jae: i >= len -> pertenece
+                self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ptr
+                self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
+                self.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+                self.add_rr(Reg::Rcx, Reg::Rax);
+                self.load_mem(Reg::Rax, Reg::Rcx, 8); // elemento i
+                let eh = hint.and_then(|h| list_elem_hint(h, aliases));
+                self.emit_fits_h(
+                    Reg::Rax, elem, eh.as_ref(), frame, ctx, aliases,
+                )?;
+                self.test_rax();
+                self.jcc(4, &false_l); // je: un elemento no pertenece
+                self.load_mem(Reg::Rax, Reg::Rsp, 0);
+                self.add_ri32(Reg::Rax, 1);
+                self.store_mem(Reg::Rsp, Reg::Rax, 0);
+                self.jmp(&loop_l);
+                self.mark(&true_l);
+                self.pop_rax(); // i
+                self.pop_reg(Reg::R9); // ptr original
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&false_l);
+                self.pop_rax();
+                self.pop_reg(Reg::R9);
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
@@ -3220,6 +3517,303 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
     }
 }
 
+/// ¿El tipo `hint` (una union, tipicamente) contiene ramas de la
+/// clase contraria a la buscada? Clase escalar: Int/Bool/rangos/
+/// none/atomos. Clase puntero: Text/Bytes/listas/mapas/structs/
+/// handles/funciones. `want_ptr` = la clase del tipo destino.
+/// Tipo de elemento del hint para la guarda de lista: si el hint es
+/// una union de listas, union de sus elementos (T-0023).
+fn list_elem_hint(hint: &Ty, aliases: &Aliases) -> Option<Ty> {
+    fn walk(t: &Ty, aliases: &Aliases, acc: &mut Option<Ty>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, acc, depth + 1);
+                walk(&b, aliases, acc, depth + 1);
+            }
+            Ty::List(se, ..) => {
+                *acc = Some(match acc.take() {
+                    None => (*se).clone(),
+                    Some(prev) => Ty::union(prev, (*se).clone()),
+                });
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, acc, depth + 1),
+            _ => {}
+        }
+    }
+    let mut acc = None;
+    walk(hint, aliases, &mut acc, 0);
+    acc
+}
+
+fn erased_mix(hint: &Ty, aliases: &Aliases, want_ptr: bool) -> bool {
+    fn has(t: &Ty, aliases: &Aliases, want_ptr_t: bool, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                has(&a, aliases, want_ptr_t, depth + 1)
+                    || has(&b, aliases, want_ptr_t, depth + 1)
+            }
+            Ty::Where { base, .. } => has(&base, aliases, want_ptr_t, depth + 1),
+            Ty::Base(b) => {
+                matches!(b.as_str(), "Text" | "Bytes") == want_ptr_t
+            }
+            Ty::Range { .. } | Ty::Never | Ty::None_ => !want_ptr_t,
+            Ty::Name(..) => !want_ptr_t, // atomo: escalar
+            _ => want_ptr_t,
+        }
+    }
+    // discrimina si el hint puede traer valores de la clase opuesta
+    // (p.ej. origen [Text] contra destino [Int] en una guarda de lista)
+    has(hint, aliases, !want_ptr, 0)
+}
+
+/// Despacho por clase para un tipo union mixto: (etiqueta escalar,
+/// tipo de la unica rama puntero). None si no hay mezcla utilizable
+/// (mas de una rama puntero, Any, Real sin impremir todavia...).
+fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
+    fn flatten(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                flatten(&a, aliases, out, depth + 1);
+                flatten(&b, aliases, out, depth + 1);
+            }
+            Ty::Where { base, .. } => flatten(&base, aliases, out, depth + 1),
+            other => out.push(other),
+        }
+    }
+    let mut branches = Vec::new();
+    flatten(t, aliases, &mut branches, 0);
+    let mut ptr_branch: Option<Ty> = None;
+    let mut scalar_labels: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for b in &branches {
+        match b {
+            Ty::Base(n) if n == "Text" || n == "Bytes" => {
+                if ptr_branch.is_some() {
+                    return None;
+                }
+                ptr_branch = Some(b.clone());
+            }
+            Ty::Base(n) if n == "Int" => {
+                scalar_labels.insert("q_int".into());
+            }
+            Ty::Base(n) if n == "Bool" => {
+                scalar_labels.insert("q_bool".into());
+            }
+            Ty::Base(_) => return None,
+            Ty::Range { .. } => {
+                scalar_labels.insert("q_int".into());
+            }
+            Ty::None_ => {
+                scalar_labels.insert("q_none".into());
+            }
+            Ty::Never => {}
+            Ty::Name(..) => {
+                scalar_labels.insert("q_atom".into());
+            }
+            Ty::Any => return None,
+            _ => {
+                if ptr_branch.is_some() {
+                    return None;
+                }
+                ptr_branch = Some(b.clone());
+            }
+        }
+    }
+    let pt = ptr_branch?;
+    if !printable(&pt, aliases) || scalar_labels.is_empty() {
+        return None;
+    }
+    let label = if scalar_labels.len() == 1 {
+        scalar_labels.into_iter().next().unwrap()
+    } else if scalar_labels.contains("q_int") {
+        "q_int".into()
+    } else {
+        return None;
+    };
+    Some((label, pt))
+}
+
+/// Registra (si falta) la impresora de lista mixta y devuelve su etiqueta.
+fn register_mix_printer(a: &mut Asm, ptr_elem: &Ty, scalar: &str, aliases: &Aliases) -> String {
+    register_print_ty(a, ptr_elem, aliases);
+    let mut seen = std::collections::HashSet::new();
+    let key = format!("{}_{}", ty_key(ptr_elem, aliases, &mut seen), scalar);
+    let clean: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("q_mixlist_{clean}");
+    if !a.mix_printers.iter().any(|(n, _, _)| *n == name) {
+        a.mix_printers.push((name.clone(), ptr_elem.clone(), scalar.to_string()));
+    }
+    name
+}
+
+/// q_mixlist_*: como la impresora de listas pero cada elemento se
+/// despacho por clase (>= BASE puntero, < BASE escalar). Solo q_ (sin
+/// salto): se usa dentro del mensaje de guarda dinamico.
+fn emit_mix_list_printer(a: &mut Asm, name: &str, ptr_elem: &Ty, scalar: &str, aliases: &Aliases) {
+    register_print_ty(a, ptr_elem, aliases);
+    // si la rama puntero es una lista de union mixta, se imprime con
+    // su propia impresora mixta (recursion acotada por la dedup)
+    let el = match resolve(ptr_elem, aliases) {
+        Ty::List(pe, ..) => match mixed_dispatch(&pe, aliases) {
+            Some((s2, pt2)) => register_mix_printer(a, &pt2, &s2, aliases),
+            None => q_printer_nested(ptr_elem, aliases),
+        },
+        _ => q_printer_nested(ptr_elem, aliases),
+    };
+    a.mark(name);
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi] = len
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.b.extend(&[0x49, 0x89, 0xDD]); // mov r13, rbx (inicio)
+    a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8]
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    let lp_loop = a.label();
+    let lp_done = a.label();
+    let lp_first = a.label();
+    a.mark(&lp_loop);
+    a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
+    a.jcc(3, &lp_done); // jae
+    a.b.extend(&[0x4C, 0x39, 0xEB]); // cmp rbx, r13
+    a.jcc(4, &lp_first); // je: primero, sin separador
+    a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+    emit_write_byte(a);
+    a.mark(&lp_first);
+    a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
+    a.b.extend(&[0x48, 0x89, 0xF8]); // mov rax, rdi
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    let cptr = a.label();
+    let cfin = a.label();
+    let csc = a.label();
+    emit_ptr_class_jump(a, &cptr, &csc);
+    a.mark(&csc);
+    a.call(scalar);
+    a.jmp(&cfin);
+    a.mark(&cptr);
+    a.call(&el);
+    a.mark(&cfin);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.jmp(&lp_loop);
+    a.mark(&lp_done);
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// Salta a `ptr_l` si rax es un puntero valido (rodata/heap del
+/// propio binario) y a `scalar_l` si no. Nunca dereferencia: acota el
+/// despacho por clase de los mensajes de guarda (T-0023) para que un
+/// entero grande (que finge puntero ante la guarda) no crashee al
+/// imprimirse como texto.
+fn emit_ptr_class_jump(a: &mut Asm, ptr_l: &str, scalar_l: &str) {
+    a.cmp_rax_imm(BASE as i64);
+    a.jcc(12, scalar_l); // jl: < BASE (o negativo) -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .etext via relocacion absoluta
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".etext".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(6, ptr_l); // jbe: dentro del segmento de codigo/rodata
+    a.cmp_rax_imm(HEAP_START as i64);
+    a.jcc(2, scalar_l); // jb: hueco sin mapear entre segmentos
+    a.cmp_rax_imm((HEAP_START + HEAP_SIZE) as i64);
+    a.jcc(3, scalar_l); // jae: pasado el heap -> escalar
+    a.jmp(ptr_l);
+}
+
+/// Plan de impresion para el mensaje de guarda dinamico.
+enum GuardPrint {
+    Label(String),
+    Mixed { scalar: String, ptr_ty: Ty },
+}
+
+/// Si `t` es una union de listas (o una lista), [union de elementos].
+fn all_list_elem_union(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    fn walk(t: &Ty, aliases: &Aliases, acc: &mut Option<Ty>, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, acc, depth + 1) && walk(&b, aliases, acc, depth + 1)
+            }
+            Ty::List(se, ..) => {
+                *acc = Some(match acc.take() {
+                    None => (*se).clone(),
+                    Some(prev) => Ty::union(prev, (*se).clone()),
+                });
+                true
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, acc, depth + 1),
+            _ => false,
+        }
+    }
+    let mut acc = None;
+    if walk(t, aliases, &mut acc, 0) {
+        acc.map(|e| Ty::List(Box::new(e), 0, 0))
+    } else {
+        None
+    }
+}
+
+fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Option<GuardPrint> {
+    let src_r = resolve(src, aliases);
+    let dst_r = resolve(dst, aliases);
+    if let (Ty::List(se, ..), Ty::List(..)) = (&src_r, &dst_r) {
+        if let Some((scalar, pt)) = mixed_dispatch(se, aliases) {
+            let label = register_mix_printer(a, &pt, &scalar, aliases);
+            return Some(GuardPrint::Label(label));
+        }
+        // union de listas: la rama es [union de elementos] y adentro
+        // despacha la impresora mixta recursiva
+        if let Some(pt) = all_list_elem_union(se, aliases) {
+            let label = register_mix_printer(a, &pt, "q_int", aliases);
+            return Some(GuardPrint::Label(label));
+        }
+    }
+    if printable(src, aliases) {
+        register_print_ty(a, src, aliases);
+        return Some(GuardPrint::Label(q_printer_for(src, aliases)));
+    }
+    if let Some((scalar, pt)) = mixed_dispatch(src, aliases) {
+        register_print_ty(a, &pt, aliases);
+        return Some(GuardPrint::Mixed { scalar, ptr_ty: pt });
+    }
+    if printable(dst, aliases) {
+        register_print_ty(a, dst, aliases);
+        return Some(GuardPrint::Label(q_printer_for(dst, aliases)));
+    }
+    None
+}
+
 fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
     match resolve(t, aliases) {
         Ty::Range { .. } => 0,
@@ -3289,20 +3883,80 @@ fn const_eval(e: &Node) -> Option<Value> {
             Lit::Int(v) => Some(Value::Int(*v)),
             Lit::Bool(b) => Some(Value::Bool(*b)),
             Lit::Text(s) => Some(Value::Text(s.clone())),
+            Lit::Bytes(b) => Some(Value::Bytes(b.clone())),
+            Lit::Float(f) => Some(Value::Real(*f)),
             Lit::None_ => Some(Value::NoneVal),
-            _ => None,
         },
+        Kind::List { elems } => {
+            let mut out = Vec::new();
+            for x in elems {
+                out.push(const_eval(x)?);
+            }
+            Some(Value::List(out))
+        }
+        Kind::Map { pairs } => {
+            // espejo del dict del espec: llave repetida reemplaza el
+            // valor y conserva la primera posicion
+            let mut out: Vec<(Value, Value)> = Vec::new();
+            for (kx, vx) in pairs {
+                let k = const_eval(kx)?;
+                let v = const_eval(vx)?;
+                if let Some(slot) = out.iter_mut().find(|(ok, _)| ok.fmt() == k.fmt()) {
+                    slot.1 = v;
+                } else {
+                    out.push((k, v));
+                }
+            }
+            Some(Value::Map(out))
+        }
+        Kind::Ctor { name, args } => {
+            let mut out = Vec::new();
+            for a in args {
+                out.push((a.name.clone(), const_eval(&a.v)?));
+            }
+            Some(Value::Struct(name.clone(), out))
+        }
         Kind::Var(_) => match e.ty.borrow().clone()? {
             Ty::Name(n, _, _) => Some(Value::Atom(n)),
             _ => None,
         },
         Kind::Neg { a } => match const_eval(a)? {
             Value::Int(v) => Some(Value::Int(v.wrapping_neg())),
+            Value::Real(f) => Some(Value::Real(-f)),
             _ => None,
         },
         Kind::Bin { op, a, b } => {
             let x = const_eval(a)?;
             let y = const_eval(b)?;
+            let num = |v: &Value| match v {
+                Value::Int(i) => Some((*i as f64, false)),
+                Value::Real(f) => Some((*f, true)),
+                _ => None,
+            };
+            if let (Some((xf, xr)), Some((yf, yr))) = (num(&x), num(&y)) {
+                if xr || yr {
+                    return Some(match op.as_str() {
+                        "+" => Value::Real(xf + yf),
+                        "-" => Value::Real(xf - yf),
+                        "*" => Value::Real(xf * yf),
+                        "/" => Value::Real(xf / yf),
+                        "%" => {
+                            let mut r = xf % yf;
+                            if r != 0.0 && (r < 0.0) != (yf < 0.0) {
+                                r += yf;
+                            }
+                            Value::Real(r)
+                        }
+                        "==" => Value::Bool(xf == yf),
+                        "<>" => Value::Bool(xf != yf),
+                        "<" => Value::Bool(xf < yf),
+                        "<=" => Value::Bool(xf <= yf),
+                        ">" => Value::Bool(xf > yf),
+                        ">=" => Value::Bool(xf >= yf),
+                        _ => return None,
+                    });
+                }
+            }
             match (op.as_str(), x, y) {
                 ("+", Value::Int(p), Value::Int(q)) => Some(Value::Int(p + q)),
                 ("-", Value::Int(p), Value::Int(q)) => Some(Value::Int(p - q)),
@@ -3335,6 +3989,40 @@ fn const_eval(e: &Node) -> Option<Value> {
                 (">=", Value::Int(p), Value::Int(q)) => Some(Value::Bool(p >= q)),
                 ("==", Value::Bool(p), Value::Bool(q)) => Some(Value::Bool(p == q)),
                 ("<>", Value::Bool(p), Value::Bool(q)) => Some(Value::Bool(p != q)),
+                ("+", Value::Text(p), Value::Text(q)) => {
+                    Some(Value::Text(format!("{p}{q}")))
+                }
+                _ => None,
+            }
+        }
+        Kind::Call { args, .. } if e.lib_push.get() && args.len() == 2 => {
+            match const_eval(&args[0])? {
+                Value::List(mut xs) => {
+                    xs.push(const_eval(&args[1])?);
+                    Some(Value::List(xs))
+                }
+                _ => None,
+            }
+        }
+        Kind::Index { a, idx } => {
+            let base = const_eval(a)?;
+            let iv = const_eval(idx)?;
+            match (base, iv) {
+                (Value::List(xs), Value::Int(i)) => {
+                    let n = xs.len() as i64;
+                    let real = if i < 0 { i + n } else { i };
+                    if (0..n).contains(&real) {
+                        Some(xs[real as usize].clone())
+                    } else {
+                        None
+                    }
+                }
+                (Value::Map(ps), k) => Some(
+                    ps.iter()
+                        .find(|(ok, _)| ok.fmt() == k.fmt())
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::NoneVal),
+                ),
                 _ => None,
             }
         }
@@ -3344,28 +4032,6 @@ fn const_eval(e: &Node) -> Option<Value> {
         },
         _ => None,
     }
-}
-
-fn value_bits(v: &Value, a: &mut Asm) -> Result<u64, StaticError> {
-    Ok(match v {
-        Value::Int(i) => *i as u64,
-        Value::Bool(b) => *b as u64,
-        Value::Atom(name) => a.atom_id(name) as u64,
-        Value::NoneVal => 0,
-        Value::Text(_) => {
-            return Err(StaticError {
-                file: None,
-                msg: "the compiler does not support this yet: \
-                      lists of Text are not compiled yet"
-                    .to_string(),
-                line: 1,
-                col: 1,
-                length: 1,
-                note: None,
-                help: None,
-            })
-        }
-    })
 }
 
 // --------------------------------------------------------------- RFC 0007

@@ -105,6 +105,9 @@ pub struct Node {
     pub cap_idx: Cell<i32>,
     /// origen de cada captura al crear el cierre: (0, slot) | (1, idx)
     pub cap_src: RefCell<Option<Vec<(i8, i32)>>>,
+    /// la llamada es el `push` de biblioteca (no uno del usuario):
+    /// permite plegarla en const_eval para mensajes de guarda (T-0023)
+    pub lib_push: Cell<bool>,
 }
 
 impl Node {
@@ -123,6 +126,7 @@ impl Node {
             slot: Cell::new(-1),
             cap_idx: Cell::new(-1),
             cap_src: RefCell::new(None),
+            lib_push: Cell::new(false),
         }
     }
     pub fn ty(&self) -> Ty {
