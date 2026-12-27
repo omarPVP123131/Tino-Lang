@@ -1,0 +1,37 @@
+# T-0023 — Guardas de pertenencia de lista sin comprobar (rc 2 en 1:1)
+
+- Estado: abierto
+- Prioridad: media
+- Tipo: cobertura / paridad de diagnósticos
+- RFC relacionado: RFC 0002 §6 (guarda Check), RFC 0008 §2 (`push`)
+
+## Resumen
+
+Dos caras de la misma guarda no implementada en `emit_fits` para
+tipos lista:
+
+```tino
+main(): none
+    xs: [Int] = [1]
+    ys: [Int] = push(xs, "a")
+    print(ys)
+```
+
+- Espec: rc 1, `value [1, "a"] does not fit [Int] (line 3)`.
+- Compilado: rc 2, `runtime membership check for this type is not
+  compiled yet` anclado en `1:1` (un nodo dummy), no en la sentencia.
+
+Caso hermano: un retorno cuyo valor no es constante y no cabe en el
+tipo declarado muere en compilación con `guard message needs a
+constant value` donde el espec da el error de runtime con el valor
+formateado (`if_else_cadenas`: `return ["neg"]` en una función
+`Text`).
+
+## Resolución
+
+Pendiente. Dos piezas: (a) `emit_fits` para `[T]` recorriendo la
+lista y probando cada elemento; (b) mensajes de guarda para valores
+no constantes de los tipos ya soportados (formatear el valor en
+runtime o evaluar el literal compuesto en tiempo de compilación
+cuando sea literal). Hasta entonces, ambos casos son rc 2 limpio,
+nunca salida falsa — pero el ancla `1:1` del primero es mala UX.
