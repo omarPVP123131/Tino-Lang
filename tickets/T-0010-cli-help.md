@@ -25,4 +25,4 @@ Commit `5d46a4c`: `--help`/`-h`/`help` imprimen el usage por stdout con
 rc 0. Sin argumentos sigue siendo rc 2 por stderr (uso incorrecto, no
 una petición de ayuda).
 
-Pruebas: `tests/spec/test_regression_rust.py::TestAyuda`.
+Pruebas: `tests/spec/test_regression_rust.py::TestHelp`.

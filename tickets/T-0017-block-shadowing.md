@@ -31,4 +31,4 @@ también ante error; las asignaciones a variables exteriores sí
 persisten. El doble sombreado en el mismo bloque sigue siendo el
 error estático de siempre (lo corta el chequeador, no esto).
 
-Pruebas: `test_regression.py::TestSombraBloque`.
+Pruebas: `test_regression.py::TestShadowBlock`.

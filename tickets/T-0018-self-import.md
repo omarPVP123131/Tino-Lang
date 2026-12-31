@@ -31,5 +31,5 @@ cargador (en el espec y en su verificador); los verificadores aceptan
 v1 cuando la expansión no aporta módulos reales. Mismo comportamiento
 en los tres cargadores.
 
-Pruebas: `test_regression.py::TestCliEspec::test_autoimportacion_deduplica`
+Pruebas: `test_regression.py::TestCliSpec::test_self_import_deduplicates`
 (src del principal = su propio módulo; certificado `TINO-CERT-1`).

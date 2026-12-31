@@ -30,4 +30,4 @@ propaga `Err` y se detiene.
 Cerrado en `2a118c5`: recuperación por sentencia en ambos chequeadores;
 la reproducción del ticket produce los tres errores con stderr idéntico
 en espec y compilado (verificado en la auditoría 2026-12-21).
-Pruebas: `test_todos_los_errores` / `test_tres_mensajes_exactos`.
+Pruebas: `test_all_the_errors` / `test_three_messages_exact`.

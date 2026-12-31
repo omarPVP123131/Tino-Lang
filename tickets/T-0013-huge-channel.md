@@ -28,6 +28,6 @@ Commit `f0ebb0f`: la cola nace con como mucho 16 slots en un campo
 (tope `cap`) linealizando los valores vivos, y `send`/`recv` indexan
 por `alloc`, no por `cap`. Crear el canal ya no asigna según `cap`.
 
-Pruebas: `test_regression_rust.py::TestCanalEnorme` (capacidad enorme
+Pruebas: `test_regression_rust.py::TestChannelHuge` (capacidad enorme
 solo impresa, crecimiento a 100 con entrega en orden, emisor
 bloqueado despertado al recibir).

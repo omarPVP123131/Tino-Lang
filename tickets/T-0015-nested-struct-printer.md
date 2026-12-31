@@ -35,4 +35,4 @@ el nombre canónico del constructor (`R = Q` imprime `Q`; los gemelos
 conservan el suyo) con una clave estructural determinista (ordenada,
 sin depender del `HashMap`) para las estructuras crudas residuales.
 
-Pruebas: `test_regression_rust.py::TestStructAnidado`.
+Pruebas: `test_regression_rust.py::TestStructNested`.

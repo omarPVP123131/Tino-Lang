@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "reference"))
 import tino_spec  # noqa: E402
 import tino_verifier  # noqa: E402
 
-EJEMPLO = """f(x: Int): Int
+EXAMPLE = """f(x: Int): Int
   requires x > 0
   ensures result == x
   return x
@@ -36,7 +36,7 @@ main()
     print(g(5))
 """
 
-MIENTRAS = """f(x: Int): Int
+WHILE = """f(x: Int): Int
     requires x > 0
     x * 10
 envolver(n: Int): Int
@@ -104,15 +104,15 @@ def drop_entries(cert, pred):
     return "\n".join(lines)
 
 
-class TestEmision(unittest.TestCase):
-    def test_ejemplo_emite_y_verifica(self):
-        out, code, cert = emitting(EJEMPLO)
+class TestEmission(unittest.TestCase):
+    def test_example_emits_and_verifies(self):
+        out, code, cert = emitting(EXAMPLE)
         self.assertEqual((code, out), (0, ["1"]))
         self.assertIsNotNone(cert)
         self.assertTrue(cert.startswith("TINO-CERT-1\n"))
         self.assertTrue(cert.endswith("end\n"))
         self.assertIn("entries 3\n", cert)
-        self.assertIsNone(verify(cert, EJEMPLO))
+        self.assertIsNone(verify(cert, EXAMPLE))
 
     def test_finproof(self):
         out, code, cert = emitting(FINPROOF)
@@ -123,12 +123,12 @@ class TestEmision(unittest.TestCase):
             cert, lambda b: b.startswith("site finproof"))
         self.assertIsNotNone(verify(stripped, FINPROOF))
 
-    def test_bucle_y_retorno_implicito(self):
-        _out, code, cert = emitting(MIENTRAS)
+    def test_loop_and_return_implicit(self):
+        _out, code, cert = emitting(WHILE)
         self.assertEqual(code, 0)
-        self.assertIsNone(verify(cert, MIENTRAS))
+        self.assertIsNone(verify(cert, WHILE))
 
-    def test_error_estatico_no_emite(self):
+    def test_error_static_not_emits(self):
         src = """f(x: Int): Int
     requires x > 0
     ensures result > 100
@@ -140,53 +140,53 @@ main()
         self.assertEqual(code, 2)
         self.assertIsNone(cert)
 
-    def test_sin_cert_no_hay_texto(self):
+    def test_without_cert_there_is_no_text(self):
         # con _CERT_ON apagado el texto queda a None (comportamiento
         # histórico del intérprete intacto)
         tino_spec._CERT_ON = False
         tino_spec._CERT_TEXT = None
-        _res, _st, _rt, code = tino_spec.run_source(EJEMPLO, "p.tino")
+        _res, _st, _rt, code = tino_spec.run_source(EXAMPLE, "p.tino")
         self.assertEqual(code, 0)
         self.assertIsNone(tino_spec._CERT_TEXT)
 
 
-class TestRechazos(unittest.TestCase):
+class TestRejections(unittest.TestCase):
     def setUp(self):
-        _out, _code, cert = emitting(EJEMPLO)
+        _out, _code, cert = emitting(EXAMPLE)
         self.cert = cert
 
-    def test_peso_manipulado(self):
+    def test_weight_tampered(self):
         bad = self.cert.replace("weights 1 1 0 0", "weights 1 0 0 0", 1)
         self.assertNotEqual(bad, self.cert)
-        self.assertIsNotNone(verify(bad, EJEMPLO))
+        self.assertIsNotNone(verify(bad, EXAMPLE))
 
-    def test_hipotesis_manipulada(self):
+    def test_hypothesis_tampered(self):
         bad = self.cert.replace("hyp clause:g -1*old:y <= -1",
                                 "hyp clause:g -2*old:y <= -1", 1)
         self.assertNotEqual(bad, self.cert)
-        self.assertIsNotNone(verify(bad, EJEMPLO))
+        self.assertIsNotNone(verify(bad, EXAMPLE))
 
-    def test_fuente_manipulada(self):
-        reason = verify(self.cert, EJEMPLO.replace("x > 0", "x > 1", 1))
+    def test_source_tampered(self):
+        reason = verify(self.cert, EXAMPLE.replace("x > 0", "x > 1", 1))
         self.assertIsNotNone(reason)
         self.assertIn("source hash", reason)
 
-    def test_entrada_borrada(self):
+    def test_entry_deleted(self):
         stripped = drop_entries(
             self.cert,
             lambda b: b.startswith("site call f"))
-        self.assertIsNotNone(verify(stripped, EJEMPLO))
+        self.assertIsNotNone(verify(stripped, EXAMPLE))
 
-    def test_malformado(self):
-        self.assertEqual(verify(self.cert[:40], EJEMPLO),
+    def test_malformed(self):
+        self.assertEqual(verify(self.cert[:40], EXAMPLE),
                          "malformed certificate")
         self.assertEqual(verify(self.cert.replace("\nend\n", "\n"),
-                                EJEMPLO), "malformed certificate")
+                                EXAMPLE), "malformed certificate")
 
-    def test_path_manipulado(self):
+    def test_path_tampered(self):
         bad = self.cert.replace("path g\n", "path g if:3:T\n", 1)
         self.assertNotEqual(bad, self.cert)
-        self.assertIsNotNone(verify(bad, EJEMPLO))
+        self.assertIsNotNone(verify(bad, EXAMPLE))
 
 
 if __name__ == "__main__":

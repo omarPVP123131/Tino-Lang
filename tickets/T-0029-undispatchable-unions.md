@@ -33,4 +33,4 @@ Las tres anteriores.
 
 Pendiente (parcialmente imposible sin tags; el caso dos-puntero admite
 despacho por segmento si se decide invertir en él).
-Pruebas del rechazo actual: `TestAuditoriaCola::test_rechazos_restantes`.
+Pruebas del rechazo actual: `TestAuditTail::test_rejections_remaining`.

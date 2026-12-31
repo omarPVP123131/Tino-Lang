@@ -15,8 +15,8 @@ def run(src):
     return tino_spec.run_source(src, "prog.tino")
 
 
-class TestDemostrables(unittest.TestCase):
-    def test_relacion_lineal_withdraw(self):
+class TestProvable(unittest.TestCase):
+    def test_relation_linear_withdraw(self):
         # el ejemplo del RFC 0005, seccion 1: requires/ensures relacionales
         # con parametro 'change' (final) y old() (entrada)
         res, st, rt, code = run("""
@@ -35,7 +35,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["70 70"]))
 
-    def test_intervalo_por_tipo(self):
+    def test_interval_by_type(self):
         # el intervalo del tipo del parametro demuestra el requires al llamar
         # y el ensures al retornar
         res, st, rt, code = run("""
@@ -49,7 +49,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["21"]))
 
-    def test_ensures_por_intervalo_de_tipo(self):
+    def test_ensures_by_interval_of_type(self):
         res, st, rt, code = run("""
 f(amount: 1..1000000): Int
   ensures result > 0
@@ -59,7 +59,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["21"]))
 
-    def test_por_rama_absoluto(self):
+    def test_by_branch_absolute(self):
         # la condicion de cada rama entra como restriccion
         res, st, rt, code = run("""
 absoluto(x: Int): Int
@@ -72,7 +72,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["5 7"]))
 
-    def test_while_refinamiento(self):
+    def test_while_refinement(self):
         # dentro de 'while n > 0 ...' el requires estricto es demostrable
         res, st, rt, code = run("""
 f(x: Int): Int
@@ -104,7 +104,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["120"]))
 
-    def test_result_refinado_al_llamar(self):
+    def test_result_refined_when_called(self):
         # las cotas de 'result' del callee acotan la llamada en el llamador
         res, st, rt, code = run("""
 absoluto(x: Int): Int
@@ -122,7 +122,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["14"]))
 
-    def test_bool_negar(self):
+    def test_bool_negate(self):
         res, st, rt, code = run("""
 negar(change flag: Bool): Bool
   requires flag == true
@@ -136,7 +136,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["false false"]))
 
-    def test_atomo(self):
+    def test_atom(self):
         res, st, rt, code = run("""
 Color = Rojo | Azul
 es_rojo(c: Color): Bool
@@ -148,7 +148,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["true"]))
 
-    def test_len_literal_y_local(self):
+    def test_len_literal_and_local(self):
         res, st, rt, code = run("""
 primero(xs: [Int]): Int
   requires xs.len > 0
@@ -168,7 +168,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["7"]))
 
-    def test_len_texto(self):
+    def test_len_text(self):
         res, st, rt, code = run("""
 largo(s: Text): Int
   requires s.len >= 0
@@ -179,7 +179,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["4"]))
 
-    def test_in_rango(self):
+    def test_in_range(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x in 1..10
@@ -191,7 +191,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["12"]))
 
-    def test_where_en_el_tipo(self):
+    def test_where_in_the_type(self):
         res, st, rt, code = run("""
 Positivo = x: Int where x > 0
 f(n: Positivo): Int
@@ -202,7 +202,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["3"]))
 
-    def test_fnlit_llama_contrato(self):
+    def test_fnlit_calls_contract(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x > 0
@@ -214,7 +214,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["44"]))
 
-    def test_main_con_contrato(self):
+    def test_main_with_contract(self):
         res, st, rt, code = run("""
 main()
   ensures result == none
@@ -222,7 +222,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["1"]))
 
-    def test_sin_contratos_no_cambia(self):
+    def test_without_contracts_not_changes(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   x - 100
@@ -232,8 +232,8 @@ main()
         self.assertEqual((code, res), (0, ["-97"]))
 
 
-class TestErroresDeLlamada(unittest.TestCase):
-    def test_refutado_en_la_llamada(self):
+class TestErrorsOfCall(unittest.TestCase):
+    def test_refuted_in_the_call(self):
         res, st, rt, code = run("""
 withdraw(change balance: Int, amount: Int): Int
   requires amount > 0
@@ -248,7 +248,7 @@ main()
         self.assertIn("'requires' of 'withdraw' is provably false here",
                       st[0])
 
-    def test_no_demostrable_golden(self):
+    def test_not_provable_golden(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x > 0
@@ -268,7 +268,7 @@ main()
             "   = help: make the argument values provably satisfy it: "
             "narrow their types or values")
 
-    def test_tras_change_se_resetea(self):
+    def test_after_change_itself_resets(self):
         # tras withdraw(change b, ...), b pierde su forma: ya no se puede
         # demostrar f(b) aunque b valga 40 en ejecucion
         res, st, rt, code = run("""
@@ -289,7 +289,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("cannot prove 'requires' of 'f' at this call", st[0])
 
-    def test_solo_entero_desconocido(self):
+    def test_only_integer_unknown(self):
         # x >= 0 y x <> 0 no implican x >= 1 sobre los racionales:
         # desconocido honesto, no demostrable
         res, st, rt, code = run("""
@@ -306,7 +306,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("cannot prove 'requires' of 'f' at this call", st[0])
 
-    def test_atomo_refutado(self):
+    def test_atom_refuted(self):
         res, st, rt, code = run("""
 Color = Rojo | Azul
 es_rojo(c: Color): Bool
@@ -319,7 +319,7 @@ main()
         self.assertIn("'requires' of 'es_rojo' is provably false here",
                       st[0])
 
-    def test_fnlit_no_demostrable(self):
+    def test_fnlit_not_provable(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x > 0
@@ -333,8 +333,8 @@ main()
         self.assertIn("cannot prove 'requires' of 'f' at this call", st[0])
 
 
-class TestErroresDeRetorno(unittest.TestCase):
-    def test_no_demostrable_golden(self):
+class TestErrorsOfReturn(unittest.TestCase):
+    def test_not_provable_golden(self):
         res, st, rt, code = run("""
 mal(x: Int): Int
   ensures result >= 0
@@ -352,7 +352,7 @@ main()
             "   = help: return a value that provably satisfies it, "
             "or strengthen 'requires'")
 
-    def test_refutado_en_el_retorno(self):
+    def test_refuted_in_the_return(self):
         res, st, rt, code = run("""
 mal(x: Int): Int
   ensures result < 0
@@ -364,7 +364,7 @@ main()
         self.assertIn("'ensures' of 'mal' is provably false at this return",
                       st[0])
 
-    def test_implicito_no_demostrable(self):
+    def test_implicit_not_provable(self):
         res, st, rt, code = run("""
 mal(x: Int): Int
   ensures result < 0
@@ -376,7 +376,7 @@ main()
         self.assertIn("cannot prove 'ensures' of 'mal' at the end of "
                       "the function", st[0])
 
-    def test_implicito_refutado(self):
+    def test_implicit_refuted(self):
         res, st, rt, code = run("""
 mal(x: Int): Int
   ensures result > 0
@@ -388,7 +388,7 @@ main()
         self.assertIn("'ensures' of 'mal' is provably false at the end "
                       "of the function", st[0])
 
-    def test_old_no_demostrable(self):
+    def test_old_not_provable(self):
         res, st, rt, code = run("""
 f(change x: Int): Int
   ensures old(x) > 100
@@ -403,7 +403,7 @@ main()
                       st[0])
 
 
-class TestFragmento(unittest.TestCase):
+class TestFragment(unittest.TestCase):
     def test_division_golden(self):
         res, st, rt, code = run("""
 f(x: Int): Int
@@ -424,7 +424,7 @@ main()
             "literals, +, -, *, comparisons, and, or, not, 'in' with a "
             "range, and .len")
 
-    def test_modulo(self):
+    def test_module(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x % 2 == 0
@@ -436,7 +436,7 @@ main()
         self.assertIn("division and modulo are not allowed in contracts",
                       st[0])
 
-    def test_indice(self):
+    def test_index(self):
         res, st, rt, code = run("""
 f(xs: [Int]): Int
   requires xs[0] > 0
@@ -447,7 +447,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("indexing is not allowed in contracts", st[0])
 
-    def test_llamada(self):
+    def test_call(self):
         res, st, rt, code = run("""
 g(x: Int): Int
   x
@@ -460,7 +460,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("calls are not allowed in contracts", st[0])
 
-    def test_campo_no_len(self):
+    def test_field_not_len(self):
         res, st, rt, code = run("""
 Punto = (x: Int, y: Int)
 f(p: Punto): Int
@@ -472,7 +472,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("only '.len' is allowed in contracts", st[0])
 
-    def test_result_en_requires(self):
+    def test_result_in_requires(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires result > 0
@@ -483,7 +483,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("'result' is only allowed in 'ensures'", st[0])
 
-    def test_old_en_requires(self):
+    def test_old_in_requires(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires old(x) > 0
@@ -494,7 +494,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("'old' is only allowed in 'ensures'", st[0])
 
-    def test_old_desconocido(self):
+    def test_old_unknown(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   ensures old(zmx) > 0
@@ -517,7 +517,7 @@ main()
         self.assertIn("contracts over Real, Text and Bytes are not "
                       "allowed yet", st[0])
 
-    def test_texto(self):
+    def test_text(self):
         res, st, rt, code = run("""
 f(s: Text): Bool
   requires s == "a"
@@ -529,7 +529,7 @@ main()
         self.assertIn("contracts over Real, Text and Bytes are not "
                       "allowed yet", st[0])
 
-    def test_opcional(self):
+    def test_optional(self):
         res, st, rt, code = run("""
 f(x: Int | none): Int
   requires x > 0
@@ -541,7 +541,7 @@ main()
         self.assertIn("contracts over optional values are not "
                       "allowed yet", st[0])
 
-    def test_in_no_rango(self):
+    def test_in_not_range(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x in Int
@@ -553,7 +553,7 @@ main()
         self.assertIn("only ranges are allowed after 'in' in contracts",
                       st[0])
 
-    def test_literal_lista(self):
+    def test_literal_list(self):
         res, st, rt, code = run("""
 f(xs: [Int]): Bool
   requires xs == [1]
@@ -565,7 +565,7 @@ main()
         self.assertIn("this expression is not allowed in contracts",
                       st[0])
 
-    def test_len_change_en_ensures(self):
+    def test_len_change_in_ensures(self):
         res, st, rt, code = run("""
 f(change xs: [Int]): Int
   ensures xs.len > 0
@@ -577,7 +577,7 @@ main()
         self.assertIn("'len' of a 'change' parameter is only allowed "
                       "through 'old(p)' in 'ensures'", st[0])
 
-    def test_clausula_no_bool(self):
+    def test_clause_not_bool(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x + 1
@@ -589,7 +589,7 @@ main()
         self.assertIn("cannot be a value of Bool", st[0])
         self.assertIn("'requires' must be a Bool expression", st[0])
 
-    def test_fuera_de_sitio_cuerpo(self):
+    def test_outside_of_site_body(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   y = x + 1
@@ -603,7 +603,7 @@ main()
                       "header", st[0])
         self.assertIn("anonymous functions cannot have contracts", st[0])
 
-    def test_fuera_de_sitio_fnlit(self):
+    def test_outside_of_site_fnlit(self):
         res, st, rt, code = run("""
 main()
   g = (x: Int): Int
@@ -615,7 +615,7 @@ main()
         self.assertIn("'requires' must come right after a function "
                       "header", st[0])
 
-    def test_como_valor(self):
+    def test_as_value(self):
         res, st, rt, code = run("""
 f(x: Int): Int
   requires x > 0
@@ -629,7 +629,7 @@ main()
                       "as a value", st[0])
         self.assertIn("call 'f' by name", st[0])
 
-    def test_result_reservado(self):
+    def test_result_reserved(self):
         res, st, rt, code = run("""
 f(result: Int): Int
   result

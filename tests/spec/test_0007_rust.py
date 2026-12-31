@@ -36,7 +36,7 @@ main(): none
     print(r)
 """
 
-PROD_CERO = """prod(c: Chan(Int)): none
+PROD_ZERO = """prod(c: Chan(Int)): none
     send(c, 1)
     print(10)
     send(c, 2)
@@ -68,7 +68,7 @@ main(): none
     spawn consumer(c)
 """
 
-DOS_EMISORES = """emisor(c: Chan(Int), v: Int): none
+TWO_SENDERS = """emisor(c: Chan(Int), v: Int): none
     send(c, v)
 
 main(): none
@@ -79,7 +79,7 @@ main(): none
     print(recv(c))
 """
 
-CANAL_DE_CANALES = """inner(c: Chan(Int)): none
+CHANNEL_OF_CHANNELS = """inner(c: Chan(Int)): none
     send(c, 33)
 
 main(): none
@@ -91,7 +91,7 @@ main(): none
     print(recv(got))
 """
 
-MAIN_PRIMERO = """slow(c: Chan(Int)): none
+MAIN_FIRST = """slow(c: Chan(Int)): none
     v: Int = recv(c)
     print(v * 10)
 
@@ -107,12 +107,12 @@ DEADLOCK = """main(): none
     print(recv(c))
 """
 
-CAP_NEGATIVA = """main(): none
+CAP_NEGATIVE = """main(): none
     c: Chan(Int) = channel(-1)
     print(1)
 """
 
-PERMIT_IDA_VUELTA = """worker(p: Permit(Int), back: Chan(Permit(Int))): none
+PERMIT_ROUND_TRIP_RETURN = """worker(p: Permit(Int), back: Chan(Permit(Int))): none
     set(p, get(p) + 1)
     send(back, p)
 
@@ -126,7 +126,7 @@ main(): none
     print(get(s2))
 """
 
-PERMIT_BUCLE = """worker(p: Permit(Int), back: Chan(Permit(Int))): none
+PERMIT_LOOP = """worker(p: Permit(Int), back: Chan(Permit(Int))): none
     set(p, get(p) + 10)
     send(back, p)
 
@@ -149,7 +149,7 @@ GET_SET = """main(): none
     print(get(s) + 1)
 """
 
-ENVIAR_HANDLE = """main(): none
+SEND_HANDLE = """main(): none
     c: Chan(Shared(Int)) = channel(1)
     s: Shared(Int) = shared(3)
     send(c, s)
@@ -157,7 +157,7 @@ ENVIAR_HANDLE = """main(): none
     print(get(s2))
 """
 
-GET_COPIA = """main(): none
+GET_COPY = """main(): none
     s: Shared([Int]) = shared([1, 2])
     xs: [Int] = get(s)
     xs[0] = 99
@@ -174,7 +174,7 @@ SPAWN_LITERAL = """main(): none
     print(0)
 """
 
-SPAWN_DESDE_TAREA = """inner(c: Chan(Int)): none
+SPAWN_FROM_TASK = """inner(c: Chan(Int)): none
     send(c, 7)
 
 outer(c: Chan(Int)): none
@@ -200,7 +200,7 @@ main(): none
     print(recv(c))
 """
 
-ERROR_EN_TAREA = """worker(c: Chan(Int)): none
+ERROR_IN_TASK = """worker(c: Chan(Int)): none
     print(1)
     print(1 / 0)
 
@@ -211,29 +211,29 @@ main(): none
     print(recv(c))
 """
 
-EJECUCION = [
+EXECUTION = [
     ("pingpong", PINGPONG),
-    ("prod_cero", PROD_CERO),
+    ("prod_cero", PROD_ZERO),
     ("prod_cap", PROD_CAP),
-    ("dos_emisores", DOS_EMISORES),
-    ("canal_de_canales", CANAL_DE_CANALES),
-    ("main_primero", MAIN_PRIMERO),
+    ("dos_emisores", TWO_SENDERS),
+    ("canal_de_canales", CHANNEL_OF_CHANNELS),
+    ("main_primero", MAIN_FIRST),
     ("deadlock", DEADLOCK),
-    ("cap_negativa", CAP_NEGATIVA),
-    ("permit_ida_vuelta", PERMIT_IDA_VUELTA),
-    ("permit_bucle", PERMIT_BUCLE),
+    ("cap_negativa", CAP_NEGATIVE),
+    ("permit_ida_vuelta", PERMIT_ROUND_TRIP_RETURN),
+    ("permit_bucle", PERMIT_LOOP),
     ("get_set", GET_SET),
-    ("enviar_handle", ENVIAR_HANDLE),
-    ("get_copia", GET_COPIA),
+    ("enviar_handle", SEND_HANDLE),
+    ("get_copia", GET_COPY),
     ("spawn_literal", SPAWN_LITERAL),
-    ("spawn_desde_tarea", SPAWN_DESDE_TAREA),
+    ("spawn_desde_tarea", SPAWN_FROM_TASK),
     ("spawn_recursivo", SPAWN_RECURSIVO),
-    ("error_en_tarea", ERROR_EN_TAREA),
+    ("error_en_tarea", ERROR_IN_TASK),
 ]
 
 # ---- programas con error estatico: (nombre, texto) ----
 
-ESTATICOS = [
+STATIC = [
     ("uso_tras_send", """main(): none
     c: Chan(Int) = channel(1)
     x: Int = 3
@@ -306,7 +306,7 @@ main(): none
 
 # Un sitio spawn y un sitio call sobre la misma funcion: borrar la
 # entrada spawn debe contar como obligacion sin cubrir.
-DOS_SITIOS = """worker(x: Int): Int
+TWO_SITIOS = """worker(x: Int): Int
     requires x > 0
     return x
 
@@ -399,16 +399,16 @@ class RustBase(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def escribir(self, nombre, contenido):
-        p = os.path.join(self.tmp, nombre)
-        mode = "wb" if isinstance(contenido, bytes) else "w"
+    def write(self, name, content):
+        p = os.path.join(self.tmp, name)
+        mode = "wb" if isinstance(content, bytes) else "w"
         with open(p, mode) as fh:
-            fh.write(contenido)
+            fh.write(content)
         return p
 
-    def compilar_rust(self, src_text, nombre="prog.tino"):
-        src = self.escribir(nombre, src_text)
-        exe = os.path.join(self.tmp, nombre[:-5])
+    def compile_rust(self, src_text, name="prog.tino"):
+        src = self.write(name, src_text)
+        exe = os.path.join(self.tmp, name[:-5])
         rc, _out, err = run([self.tino, src, "-o", exe])
         return src, exe, exe + ".tinocert", rc, err
 
@@ -420,21 +420,21 @@ class RustBase(unittest.TestCase):
         return cert
 
     @staticmethod
-    def nucleo(texto):
-        return [ln for ln in texto.splitlines()
+    def core(text):
+        return [ln for ln in text.splitlines()
                 if not ln.startswith("target-sha256 ")]
 
-    def leer(self, ruta):
-        with open(ruta, encoding="utf-8") as fh:
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
             return fh.read()
 
 
-class TestParidadEjecucion(RustBase):
-    def test_salidas_identicas(self):
-        for nombre, texto in EJECUCION:
-            with self.subTest(programa=nombre):
-                src, exe, _cert, rc, err = self.compilar_rust(
-                    texto, nombre + ".tino")
+class TestParityExecution(RustBase):
+    def test_outputs_identical(self):
+        for name, text in EXECUTION:
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile_rust(
+                    text, name + ".tino")
                 self.assertEqual(rc, 0, err)
                 rc_c, out_c, err_c = run([exe])
                 rc_s, out_s, err_s = run([sys.executable, SPEC, src])
@@ -442,15 +442,15 @@ class TestParidadEjecucion(RustBase):
                                  (rc_s, out_s, err_s))
 
 
-class TestParidadEstatica(RustBase):
-    def test_errores_estaticos(self):
+class TestParityStatic(RustBase):
+    def test_errors_static(self):
         # Mismo codigo (2), misma salida vacia y mismo mensaje (la
         # primera linea): la columna del error de lineal-en-lista y el
         # corte de linea del texto de ayuda ya diferian antes del RFC.
-        for nombre, texto in ESTATICOS:
-            with self.subTest(programa=nombre):
-                src, exe, _cert, rc, err_c = self.compilar_rust(
-                    texto, nombre + ".tino")
+        for name, text in STATIC:
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err_c = self.compile_rust(
+                    text, name + ".tino")
                 self.assertEqual(rc, 2, err_c)
                 self.assertFalse(os.path.exists(exe))
                 rc_s, out_s, err_s = run([sys.executable, SPEC, src])
@@ -460,30 +460,30 @@ class TestParidadEstatica(RustBase):
                                  err_s.splitlines()[0])
 
 
-class TestCertificadoSpawn(RustBase):
-    def _preparar(self, texto=SPAWN_OK, nombre="spawncert"):
-        src, exe, cert_r, rc, err = self.compilar_rust(
-            texto, nombre + ".tino")
+class TestCertificateSpawn(RustBase):
+    def _prepare(self, text=SPAWN_OK, name="spawncert"):
+        src, exe, cert_r, rc, err = self.compile_rust(
+            text, name + ".tino")
         self.assertEqual(rc, 0, err)
         return src, exe, cert_r
 
-    def rechaza_ambos(self, cert_texto, src, exe, nombre):
-        cert_p = self.escribir(nombre + ".cert", cert_texto)
-        rc, _o, _e = run([self.verify, cert_p, src, exe])
-        self.assertEqual(rc, 1, f"{nombre}: tino-verify acepto")
+    def rejects_both(self, cert_text, src, exe, name):
+        cert_p = self.write(name + ".cert", cert_text)
+        rc, _o, _and = run([self.verify, cert_p, src, exe])
+        self.assertEqual(rc, 1, f"{name}: tino-verify acepto")
         src_bytes = open(src, "rb").read()
         tgt_bytes = open(exe, "rb").read()
         self.assertIsNotNone(
-            tino_verifier.verify(cert_texto, src_bytes, tgt_bytes),
-            f"{nombre}: el verificador del espec acepto")
+            tino_verifier.verify(cert_text, src_bytes, tgt_bytes),
+            f"{name}: el verificador del espec acepto")
 
-    def test_nucleo_identico_y_aceptado(self):
-        src, exe, cert_r = self._preparar()
-        cert_txt = self.leer(cert_r)
+    def test_core_identical_and_accepted(self):
+        src, exe, cert_r = self._prepare()
+        cert_txt = self.read(cert_r)
         self.assertIn("site spawn worker", cert_txt)
         cert_s = self.cert_spec(src)
-        self.assertEqual(self.nucleo(cert_txt),
-                         self.nucleo(self.leer(cert_s)))
+        self.assertEqual(self.core(cert_txt),
+                         self.core(self.read(cert_s)))
         rc, _o, err = run([self.verify, cert_r, src, exe])
         self.assertEqual(rc, 0, err)
         rc, _o, err = run([self.verify, cert_s, src])
@@ -493,54 +493,54 @@ class TestCertificadoSpawn(RustBase):
         self.assertIsNone(
             tino_verifier.verify(cert_txt, src_bytes, tgt_bytes))
         self.assertIsNone(
-            tino_verifier.verify(self.leer(cert_s), src_bytes))
+            tino_verifier.verify(self.read(cert_s), src_bytes))
 
-    def test_entrada_spawn_borrada(self):
-        src, exe, cert_r = self._preparar(DOS_SITIOS, "dos-sitios")
-        cert = self.leer(cert_r)
+    def test_entry_spawn_deleted(self):
+        src, exe, cert_r = self._prepare(TWO_SITIOS, "dos-sitios")
+        cert = self.read(cert_r)
         self.assertIn("site spawn worker", cert)
         self.assertIn("site call worker", cert)
-        roto = drop_entries(
+        broken = drop_entries(
             cert, lambda b: b.startswith("site spawn"))
-        cert_p = self.escribir("sin-spawn.cert", roto)
+        cert_p = self.write("sin-spawn.cert", broken)
         rc, _o, err = run([self.verify, cert_p, src, exe])
         self.assertEqual(rc, 1)
         self.assertIn("is not covered", err)
         razon = tino_verifier.verify(
-            roto, open(src, "rb").read(), open(exe, "rb").read())
+            broken, open(src, "rb").read(), open(exe, "rb").read())
         self.assertIsNotNone(razon)
         self.assertIn("is not covered", razon)
 
-    def test_meta_manipulada(self):
-        src, exe, cert_r = self._preparar()
-        cert = self.leer(cert_r)
+    def test_meta_tampered(self):
+        src, exe, cert_r = self._prepare()
+        cert = self.read(cert_r)
         self.assertIn("goal 0 <= -1", cert)
-        self.rechaza_ambos(cert.replace("goal 0 <= -1", "goal 0 <= 0"),
+        self.rejects_both(cert.replace("goal 0 <= -1", "goal 0 <= 0"),
                            src, exe, "meta")
 
-    def test_sitio_cambiado_a_call(self):
-        src, exe, cert_r = self._preparar()
-        cert = self.leer(cert_r)
-        self.rechaza_ambos(
+    def test_site_changed_to_call(self):
+        src, exe, cert_r = self._prepare()
+        cert = self.read(cert_r)
+        self.rejects_both(
             cert.replace("site spawn worker", "site call worker"),
             src, exe, "sitio")
 
-    def test_ruta_manipulada(self):
-        src, exe, cert_r = self._preparar()
-        cert = self.leer(cert_r)
+    def test_path_tampered(self):
+        src, exe, cert_r = self._prepare()
+        cert = self.read(cert_r)
         self.assertIn("path main\n", cert)
-        self.rechaza_ambos(cert.replace("path main\n", "path worker\n"),
+        self.rejects_both(cert.replace("path main\n", "path worker\n"),
                            src, exe, "ruta")
 
 
 class TestCLI(RustBase):
-    def test_run_con_spawn(self):
-        src = self.escribir("prog.tino", SPAWN_OK)
+    def test_run_with_spawn(self):
+        src = self.write("prog.tino", SPAWN_OK)
         rc, out, err = run([self.tino, "run", src])
         self.assertEqual((rc, out), (0, "0\n5\n"), err)
 
-    def test_run_movimiento_no_ejecuta(self):
-        src = self.escribir("prog.tino", ESTATICOS[0][1])
+    def test_run_movement_not_executes(self):
+        src = self.write("prog.tino", STATIC[0][1])
         rc, out, _err = run([self.tino, "run", src])
         self.assertEqual(rc, 2)
         self.assertEqual(out, "")

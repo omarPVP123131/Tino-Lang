@@ -42,4 +42,4 @@ en el mensaje («the reference interpreter prints it; the compiler
 catches up later»), cubierta por las mismas pruebas de rechazo honesto.
 
 Pruebas: `tests/spec/test_regression_rust.py` (clases
-`TestListasYLen`, `TestRechazosHonestos`).
+`TestListsAndLen`, `TestRejectionsHonest`).

@@ -21,6 +21,6 @@ Commit `f0ebb0f`: literales corregidos a un espacio. (El caso de
 captura de T-0009 ya se había resuelto colapsando en el render; el
 resto quedó al descubierto en esta ronda.)
 
-Pruebas: `test_regression_rust.py::TestDiagnosticosCompletos::
-test_permit_sobre_permit_sin_espacios_extra` (stderr completo
+Pruebas: `test_regression_rust.py::TestDiagnosticsComplete::
+test_permit_on_permit_without_spaces_extra` (stderr completo
 idéntico al espec).

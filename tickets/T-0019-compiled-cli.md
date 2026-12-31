@@ -30,4 +30,4 @@ ayuda es uso incorrecto (rc 2, usage por stderr) en `tino` y en
 imprimen el uso por stdout con rc 0. La compilación escribe primero
 el ejecutable nombrado y, si el certificado falla, lo retira.
 
-Pruebas: `test_regression_rust.py::TestCliEscritura`.
+Pruebas: `test_regression_rust.py::TestCliWriting`.

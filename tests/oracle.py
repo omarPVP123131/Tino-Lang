@@ -89,8 +89,8 @@ def main():
                     run([sys.executable, SPEC, rel, "--emit-cert",
                          cert_spec], cwd=REPO)
 
-                    def nucleo(ruta):
-                        with open(ruta) as fh:
+                    def core(path):
+                        with open(path) as fh:
                             return [ln for ln in fh.read().splitlines()
                                     if not ln.startswith("target-sha256 ")]
 
@@ -98,7 +98,7 @@ def main():
                             or not os.path.exists(cert_spec):
                         ok = False
                         detail += "\nfalta certificado (compilador o espec)"
-                    elif nucleo(cert_rust) != nucleo(cert_spec):
+                    elif core(cert_rust) != core(cert_spec):
                         ok = False
                         detail += "\nnucleo del certificado difiere del espec"
                     elif VERIFY_BIN is not None:

@@ -934,17 +934,17 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
 /// (o none)? Se imprime con q_real, que discrimina la forma entera
 /// cruda de los bits f64. Devuelve true solo si algun miembro es Real.
 fn numeric_union_real(t: &Ty, aliases: &Aliases) -> bool {
-    fn miembros(
+    fn members(
         t: &Ty,
         aliases: &Aliases,
         has_real: &mut bool,
     ) -> bool {
         match resolve(t, aliases) {
             Ty::Union(a, b) | Ty::Inter(a, b) => {
-                miembros(&a, aliases, has_real)
-                    && miembros(&b, aliases, has_real)
+                members(&a, aliases, has_real)
+                    && members(&b, aliases, has_real)
             }
-            Ty::Where { base, .. } => miembros(&base, aliases, has_real),
+            Ty::Where { base, .. } => members(&base, aliases, has_real),
             Ty::Base(b) if b == "Int" => true,
             Ty::Base(b) if b == "Real" => {
                 *has_real = true;
@@ -955,7 +955,7 @@ fn numeric_union_real(t: &Ty, aliases: &Aliases) -> bool {
         }
     }
     let mut has_real = false;
-    miembros(t, aliases, &mut has_real) && has_real
+    members(t, aliases, &mut has_real) && has_real
 }
 
 /// Union de listas con elementos numericos compatibles
@@ -963,12 +963,12 @@ fn numeric_union_real(t: &Ty, aliases: &Aliases) -> bool {
 /// impresora de lista (Real si algun miembro lo es: q_real
 /// discrimina la forma de cada elemento en tiempo de ejecucion).
 fn union_list_elem(t: &Ty, aliases: &Aliases) -> Option<Ty> {
-    fn miembros(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) -> bool {
+    fn members(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) -> bool {
         match resolve(t, aliases) {
             Ty::Union(a, b) | Ty::Inter(a, b) => {
-                miembros(&a, aliases, out) && miembros(&b, aliases, out)
+                members(&a, aliases, out) && members(&b, aliases, out)
             }
-            Ty::Where { base, .. } => miembros(&base, aliases, out),
+            Ty::Where { base, .. } => members(&base, aliases, out),
             Ty::List(e, ..) => {
                 out.push((*e).clone());
                 true
@@ -985,7 +985,7 @@ fn union_list_elem(t: &Ty, aliases: &Aliases) -> Option<Ty> {
         }
     }
     let mut elems = Vec::new();
-    if !miembros(t, aliases, &mut elems) || elems.len() < 2 {
+    if !members(t, aliases, &mut elems) || elems.len() < 2 {
         return None;
     }
     if !elems.iter().all(|e| elem_ok(e, aliases)) {
@@ -1017,7 +1017,7 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
             if let Some((scalar, pt)) = mixed_dispatch(&e, aliases) {
-                if !union_has_real_ty(&e, aliases) && !es_o_none(&e, aliases) {
+                if !union_has_real_ty(&e, aliases) && !is_or_none(&e, aliases) {
                     register_mix_printer(a, &pt, &scalar, aliases);
                     register_print_ty(a, &e, aliases);
                     return;
@@ -1053,7 +1053,7 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
                 mixed_dispatch(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
                 if !union_has_real_ty(&Ty::Union(ua.clone(), ub.clone()), aliases)
-                    && !es_o_none(&Ty::Union(ua.clone(), ub.clone()), aliases)
+                    && !is_or_none(&Ty::Union(ua.clone(), ub.clone()), aliases)
                 {
                     let name = mix_scalar_label(
                         &Ty::Union(ua.clone(), ub.clone()),
@@ -5076,7 +5076,7 @@ fn mix_name(pt: &Ty, scalar: &str, aliases: &Aliases) -> String {
 
 /// `T or none` tiene su propia impresora (q_opt_*, centinela 0):
 /// las rutas mixtas no la secuestran.
-fn es_o_none(t: &Ty, aliases: &Aliases) -> bool {
+fn is_or_none(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Union(a, b) => union_none_other(&a, &b).is_some(),
         _ => false,
@@ -5086,7 +5086,7 @@ fn es_o_none(t: &Ty, aliases: &Aliases) -> bool {
 /// Etiqueta de la impresora mixta de lista si el elemento es una
 /// union escalar+puntero imprimible por despacho de clase.
 fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(e, aliases) || es_o_none(e, aliases) {
+    if union_has_real_ty(e, aliases) || is_or_none(e, aliases) {
         return None;
     }
     mixed_dispatch(e, aliases).map(|(scalar, pt)| mix_name(&pt, &scalar, aliases))
@@ -5095,7 +5095,7 @@ fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
 /// Etiqueta de la impresora de escalar mixto si `t` es una union
 /// escalar+puntero imprimible por despacho de clase.
 fn mix_scalar_label(t: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(t, aliases) || es_o_none(t, aliases) {
+    if union_has_real_ty(t, aliases) || is_or_none(t, aliases) {
         return None;
     }
     mixed_dispatch(t, aliases).map(|(scalar, pt)| {

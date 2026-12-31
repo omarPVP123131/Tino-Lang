@@ -86,8 +86,8 @@ class FileBase(unittest.TestCase):
                          source_name=path)
 
 
-class TestModulos(FileBase):
-    def test_uso_basico(self):
+class TestModules(FileBase):
+    def test_use_basic(self):
         self.w("util.tino", """doble(x: Int): Int
     requires x > 0
     return x * 2
@@ -100,7 +100,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_uso_transitivo(self):
+    def test_use_transitive(self):
         self.w("b.tino", """base(): Int
     return 40
 """)
@@ -117,7 +117,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_diamante_una_vez(self):
+    def test_diamond_once(self):
         self.w("d.tino", """cuatro(): Int
     return 4
 """)
@@ -140,7 +140,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["56"]))
 
-    def test_ciclo_mutuo(self):
+    def test_cycle_mutual(self):
         self.w("a.tino", """use "b.tino"
 
 fa(n: Int): Int
@@ -163,7 +163,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["3"]))
 
-    def test_colision_funcion(self):
+    def test_collision_function(self):
         self.w("c1.tino", "f(x: Int): Int\n    return x\n")
         self.w("c2.tino", "f(x: Int): Int\n    return x + 1\n")
         main = self.w("main.tino", """use "c1.tino"
@@ -176,7 +176,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("function 'f' is already defined", st[0])
 
-    def test_colision_tipo(self):
+    def test_collision_type(self):
         self.w("c1.tino", "Punto = (x: Int, y: Int)\n")
         self.w("c2.tino", "Punto = (a: Int, b: Int)\n")
         main = self.w("main.tino", """use "c1.tino"
@@ -189,7 +189,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("type 'Punto' is already defined", st[0])
 
-    def test_modulo_con_sentencias(self):
+    def test_module_with_statements(self):
         self.w("malo.tino", """print(1)
 
 f(x: Int): Int
@@ -204,7 +204,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("only declarations may be imported", st[0])
 
-    def test_modulo_con_main(self):
+    def test_module_with_main(self):
         self.w("prog.tino", """main(): none
     print(1)
 """)
@@ -217,7 +217,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("only declarations may be imported", st[0])
 
-    def test_uso_dentro_de_funcion(self):
+    def test_use_inside_of_function(self):
         main = self.w("main.tino", """main(): none
     use "util.tino"
     print(0)
@@ -226,7 +226,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("'use' only at top level", st[0])
 
-    def test_modulo_ausente(self):
+    def test_module_missing(self):
         main = self.w("main.tino", """use "no-existe.tino"
 
 main(): none
@@ -236,7 +236,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("cannot read module 'no-existe.tino'", st[0])
 
-    def test_alias_y_struct_importados(self):
+    def test_alias_and_struct_imported(self):
         self.w("geo.tino", """Punto = (x: Int, y: Int)
 Origen = Punto
 """)
@@ -249,7 +249,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["7"]))
 
-    def test_contrato_importado(self):
+    def test_contract_imported(self):
         self.w("util.tino", """doble(x: Int): Int
     requires x > 0
     return x * 2
@@ -263,7 +263,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("'requires' of 'doble'", st[0])
 
-    def test_spawn_desde_modulo(self):
+    def test_spawn_from_module(self):
         self.w("worker.tino", """toca(p: Permit(Int),
          back: Chan(Permit(Int))): none
     set(p, get(p) + 1)
@@ -283,7 +283,7 @@ main(): none
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["11", "11"]))
 
-    def test_error_en_modulo_muestra_su_ruta(self):
+    def test_error_in_module_shows_its_path(self):
         self.w("util.tino", """doble(x: Int): Int
     return x + "hola"
 """)
@@ -296,7 +296,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("util.tino", st[0])
 
-    def test_sombrear_push_desde_modulo(self):
+    def test_shadowing_push_from_module(self):
         self.w("mia.tino", """push(xs: [Int], v: Int): [Int]
     return [v]
 """)
@@ -311,11 +311,11 @@ main(): none
         self.assertEqual((code, res), (0, ["1", "5"]))
 
 
-class TestBiblioteca(FileBase):
+class TestLibrary(FileBase):
     def run_inline(self, src):
         return ts.run_source(src, "prog.tino")
 
-    def test_push_basico(self):
+    def test_push_basic(self):
         res, _st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = [1]
     xs = push(xs, 2)
@@ -325,7 +325,7 @@ class TestBiblioteca(FileBase):
 """)
         self.assertEqual((code, res), (0, ["3", "321"]))
 
-    def test_push_pura_no_aliasa(self):
+    def test_push_pure_not_aliases(self):
         res, _st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = [1]
     ys: [Int] = push(xs, 2)
@@ -334,7 +334,7 @@ class TestBiblioteca(FileBase):
 """)
         self.assertEqual((code, res), (0, ["1", "2"]))
 
-    def test_push_en_bucle(self):
+    def test_push_in_loop(self):
         res, _st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = []
     i: Int = 0
@@ -351,7 +351,7 @@ class TestBiblioteca(FileBase):
 """)
         self.assertEqual((code, res), (0, ["10", "5"]))
 
-    def test_push_literal_ensancha(self):
+    def test_push_literal_widens(self):
         res, _st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = push(push([1], 2), 3)
     print(xs.len)
@@ -359,14 +359,14 @@ class TestBiblioteca(FileBase):
 """)
         self.assertEqual((code, res), (0, ["3", "3"]))
 
-    def test_push_needs_a_list(self):
+    def test_push_needs_list(self):
         _res, st, _rt, code = self.run_inline("""main(): none
     print(push(1, 2).len)
 """)
         self.assertEqual(code, 2)
         self.assertIn("'push' needs a list", st[0])
 
-    def test_push_lineal_rechazado(self):
+    def test_push_linear_rejected(self):
         _res, st, _rt, code = self.run_inline("""main(): none
     xs: [Int] = [1]
     print(push(xs, shared(1)).len)
@@ -389,7 +389,7 @@ class TestBiblioteca(FileBase):
         with open(datos, "rb") as fh:
             self.assertEqual(fh.read(), b"hola")
 
-    def test_save_sobrescribe(self):
+    def test_save_overwrites(self):
         datos = os.path.join(self.dir, "datos.bin")
         main = self.w("main.tino", f"""main(): none
     save("{datos}", b"primero")
@@ -399,25 +399,25 @@ class TestBiblioteca(FileBase):
         res, _st, _rt, code = self.run_path(main)
         self.assertEqual((code, res), (0, ["8"]))
 
-    def test_read_ausente(self):
-        ruta = os.path.join(self.dir, "no.bin")
+    def test_read_missing(self):
+        path = os.path.join(self.dir, "no.bin")
         main = self.w("main.tino", f"""main(): none
-    print(text(read("{ruta}")).len)
+    print(text(read("{path}")).len)
 """)
         _res, _st, rt, code = self.run_path(main)
         self.assertEqual(code, 1)
         self.assertEqual(len(rt), 1)
-        self.assertIn(f"cannot read '{ruta}' (line 2)", rt[0])
+        self.assertIn(f"cannot read '{path}' (line 2)", rt[0])
 
-    def test_text_invalido(self):
+    def test_text_invalid(self):
         _res, _st, rt, code = self.run_inline("""main(): none
     print(text(b"\\xff").len)
 """)
         self.assertEqual(code, 1)
         self.assertIn("invalid UTF-8 (line 2)", rt[0])
 
-    def test_tipos_erroneos(self):
-        casos = [
+    def test_types_erroneous(self):
+        cases = [
             ("main(): none\n    b: Bytes = read(1)\n    print(0)\n",
              "'read' needs a Text path"),
             ("main(): none\n    print(text(\"x\").len)\n",
@@ -427,13 +427,13 @@ class TestBiblioteca(FileBase):
             ("main(): none\n    save(1, b\"x\")\n",
              "'save' needs a Text path"),
         ]
-        for src, frag in casos:
+        for src, frag in cases:
             with self.subTest(caso=frag):
                 _res, st, _rt, code = self.run_inline(src)
                 self.assertEqual(code, 2)
                 self.assertIn(frag, st[0])
 
-    def test_sombrear_read_y_push(self):
+    def test_shadowing_read_and_push(self):
         res, _st, _rt, code = self.run_inline("""read(ruta: Text): Bytes
     return b"xy"
 
@@ -448,8 +448,8 @@ main(): none
         self.assertEqual((code, res), (0, ["2", "1"]))
 
 
-class TestCertificado(FileBase):
-    def _programa(self):
+class TestCertificate(FileBase):
+    def _program(self):
         self.w("util.tino", """doble(x: Int): Int
     requires x > 0
     return x * 2
@@ -460,8 +460,8 @@ main(): none
     print(doble(21))
 """)
 
-    def test_v2_emitido_y_aceptado(self):
-        main = self._programa()
+    def test_v2_emitted_and_accepted(self):
+        main = self._program()
         (_res, _st, _rt, code), cert = self.emit_path(main)
         self.assertEqual(code, 0)
         self.assertTrue(cert.startswith("TINO-CERT-2\n"))
@@ -469,7 +469,7 @@ main(): none
         self.assertIn("site call doble", cert)
         self.assertIsNone(self.verify_path(cert, main))
 
-    def test_v1_sin_modulos(self):
+    def test_v1_without_modules(self):
         main = self.w("main.tino", """f(x: Int): Int
     requires x > 0
     return x
@@ -484,8 +484,8 @@ main(): none
             src = fh.read()
         self.assertIsNone(tv.verify(cert, src))
 
-    def test_modulo_alterado_rechaza(self):
-        main = self._programa()
+    def test_module_tampered_rejects(self):
+        main = self._program()
         (_res, _st, _rt, code), cert = self.emit_path(main)
         self.assertEqual(code, 0)
         with open(os.path.join(self.dir, "util.tino"), "a",
@@ -494,25 +494,25 @@ main(): none
         self.assertEqual(self.verify_path(cert, main),
                          "module hash mismatch")
 
-    def test_modulo_borrado_rechaza(self):
-        main = self._programa()
+    def test_module_deleted_rejects(self):
+        main = self._program()
         (_res, _st, _rt, code), cert = self.emit_path(main)
         self.assertEqual(code, 0)
         os.remove(os.path.join(self.dir, "util.tino"))
         self.assertIsNotNone(self.verify_path(cert, main))
 
-    def test_hash_manipulado_rechaza(self):
-        main = self._programa()
+    def test_hash_tampered_rejects(self):
+        main = self._program()
         (_res, _st, _rt, code), cert = self.emit_path(main)
         self.assertEqual(code, 0)
         for ln in cert.splitlines():
             if ln.startswith("module 1 "):
-                roto = cert.replace(ln, "module 1 0" + ln[len("module 1 0"):])
+                broken = cert.replace(ln, "module 1 0" + ln[len("module 1 0"):])
                 break
-        self.assertEqual(self.verify_path(roto, main),
+        self.assertEqual(self.verify_path(broken, main),
                          "module hash mismatch")
 
-    def test_spawn_en_modulo_sin_entrada(self):
+    def test_spawn_in_module_without_entry(self):
         self.w("worker.tino", """trabaja(x: Int): Int
     requires x > 0
     return x
@@ -527,8 +527,8 @@ main(): none
         self.assertEqual(code, 0)
         self.assertIn("site spawn trabaja", cert)
         self.assertIsNone(self.verify_path(cert, main))
-        roto = drop_entries(cert, lambda b: b.startswith("site spawn"))
-        razon = self.verify_path(roto, main)
+        broken = drop_entries(cert, lambda b: b.startswith("site spawn"))
+        razon = self.verify_path(broken, main)
         self.assertIsNotNone(razon)
         self.assertIn("is not covered", razon)
 

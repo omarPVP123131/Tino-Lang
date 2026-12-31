@@ -30,5 +30,5 @@ Commit `5d46a4c`: helper `r_text_len` en codegen que cuenta puntos de
 código UTF-8 (con test de salida en cada vuelta del bucle) para acceso
 `.len` sobre `Text`; el `.len` de otros tipos conserva su ruta.
 
-Pruebas: `tests/spec/test_regression_rust.py::TestListasYLen::
-test_len_texto_cuenta_puntos_de_codigo`.
+Pruebas: `tests/spec/test_regression_rust.py::TestListsAndLen::
+test_len_text_counts_points_of_code`.

@@ -35,4 +35,4 @@ tag de T-0002 (el literal directo sí imprime), y reasignar un
 entero a una variable `none` es rc 2 estático donde el espec acepta
 por su ensanchado `none -> Int` (ver `widen`).
 
-Pruebas: `test_regression_rust.py::TestNoneImprimible`.
+Pruebas: `test_regression_rust.py::TestNonePrintable`.

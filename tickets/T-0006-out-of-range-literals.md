@@ -34,4 +34,4 @@ enteros arbitrarios, y el mensaje lo dice; el espec sigue exacto.
 Esto incluye `-9223372036854775808` como unario menos sobre un literal
 positivo fuera de rango.
 
-Pruebas: `tests/spec/test_regression_rust.py::TestLiteralesYProfundidad`.
+Pruebas: `tests/spec/test_regression_rust.py::TestLiteralsAndDepth`.

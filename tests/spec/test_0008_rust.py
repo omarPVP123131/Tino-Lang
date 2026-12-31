@@ -85,12 +85,12 @@ def drop_entries(cert, pred):
 
 # ---- programas de ejecucion: (nombre, {archivo: texto}) ----
 
-UTIL_DOBLE = """doble(x: Int): Int
+UTIL_DOUBLE = """doble(x: Int): Int
     requires x > 0
     return x * 2
 """
 
-EJECUCION = [
+EXECUTION = [
     ("push_basico", {"main.tino": """main(): none
     xs: [Int] = [1]
     xs = push(xs, 2)
@@ -125,7 +125,7 @@ EJECUCION = [
     print(xs[0].len + xs[1].len * 10)
 """}),
     ("modulo_simple", {
-        "util.tino": UTIL_DOBLE,
+        "util.tino": UTIL_DOUBLE,
         "main.tino": """use "util.tino"
 
 main(): none
@@ -217,7 +217,7 @@ main(): none
 
 # ---- programas estaticos: (nombre, {archivo: texto}) ----
 
-ESTATICOS = [
+STATIC = [
     ("colision_funcion", {
         "c1.tino": "f(x: Int): Int\n    return x\n",
         "c2.tino": "f(x: Int): Int\n    return x + 1\n",
@@ -284,7 +284,7 @@ main(): none
     print(text("x").len)
 """}),
     ("contrato_importado", {
-        "util.tino": UTIL_DOBLE,
+        "util.tino": UTIL_DOUBLE,
         "main.tino": """use "util.tino"
 
 main(): none
@@ -327,20 +327,20 @@ class RustBase(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def escribir(self, nombre, contenido):
-        p = os.path.join(self.tmp, nombre)
-        mode = "wb" if isinstance(contenido, bytes) else "w"
+    def write(self, name, content):
+        p = os.path.join(self.tmp, name)
+        mode = "wb" if isinstance(content, bytes) else "w"
         with open(p, mode) as fh:
-            fh.write(contenido)
+            fh.write(content)
         return p
 
-    def escribir_todos(self, archivos):
-        return {n: self.escribir(n, t) for n, t in archivos.items()}
+    def write_all(self, files):
+        return {n: self.write(n, t) for n, t in files.items()}
 
-    def compilar(self, archivos, principal="main.tino", nombre="prog"):
-        rutas = self.escribir_todos(archivos)
-        src = rutas[principal]
-        exe = os.path.join(self.tmp, nombre)
+    def compile(self, files, principal="main.tino", name="prog"):
+        paths = self.write_all(files)
+        src = paths[principal]
+        exe = os.path.join(self.tmp, name)
         rc, _out, err = run([self.tino, src, "-o", exe])
         return src, exe, exe + ".tinocert", rc, err
 
@@ -352,36 +352,36 @@ class RustBase(unittest.TestCase):
         return cert
 
     @staticmethod
-    def nucleo(texto):
-        return [ln for ln in texto.splitlines()
+    def core(text):
+        return [ln for ln in text.splitlines()
                 if not ln.startswith("target-sha256 ")]
 
-    def leer(self, ruta):
-        with open(ruta, encoding="utf-8") as fh:
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
             return fh.read()
 
-    def correr_ambos(self, archivos, principal="main.tino"):
+    def run_both(self, files, principal="main.tino"):
         """Compila con Rust y corre con ambos; devuelve
         (src, exe, cert_rust, tupla_binario, tupla_espec)."""
-        src, exe, cert, rc, err = self.compilar(archivos, principal)
+        src, exe, cert, rc, err = self.compile(files, principal)
         self.assertEqual(rc, 0, err)
         return src, exe, cert, run([exe]), run([sys.executable, SPEC, src])
 
 
-class TestParidadEjecucion(RustBase):
-    def test_salidas_identicas(self):
-        for nombre, archivos in EJECUCION:
-            with self.subTest(programa=nombre):
-                _src, _exe, _cert, tupla_c, tupla_s = \
-                    self.correr_ambos(archivos)
-                self.assertEqual(tupla_c, tupla_s)
+class TestParityExecution(RustBase):
+    def test_outputs_identical(self):
+        for name, files in EXECUTION:
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both(files)
+                self.assertEqual(tuple_c, tuple_s)
 
 
-class TestParidadEstatica(RustBase):
-    def test_errores_estaticos(self):
-        for nombre, archivos in ESTATICOS:
-            with self.subTest(programa=nombre):
-                src, exe, _cert, rc, err_c = self.compilar(archivos)
+class TestParityStatic(RustBase):
+    def test_errors_static(self):
+        for name, files in STATIC:
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err_c = self.compile(files)
                 self.assertEqual(rc, 2, err_c)
                 self.assertFalse(os.path.exists(exe))
                 rc_s, out_s, err_s = run([sys.executable, SPEC, src])
@@ -391,7 +391,7 @@ class TestParidadEstatica(RustBase):
                                  err_s.splitlines()[0])
 
 
-class TestBibliotecaParidad(RustBase):
+class TestLibraryParity(RustBase):
     def test_save_read_text(self):
         datos = os.path.join(self.tmp, "datos.bin")
         src_text = f"""main(): none
@@ -402,121 +402,121 @@ class TestBibliotecaParidad(RustBase):
     t: Text = text(b"abc")
     print(t.len)
 """
-        _src, _exe, _cert, tupla_c, tupla_s = \
-            self.correr_ambos({"main.tino": src_text})
-        self.assertEqual(tupla_c, tupla_s)
+        _src, _exe, _cert, tuple_c, tuple_s = \
+            self.run_both({"main.tino": src_text})
+        self.assertEqual(tuple_c, tuple_s)
         with open(datos, "rb") as fh:
             self.assertEqual(fh.read(), b"hola \xff mundo")
 
-    def test_read_preexistente(self):
-        datos = self.escribir("previo.bin", b"xyz\x00\xff")
+    def test_read_preexisting(self):
+        datos = self.write("previo.bin", b"xyz\x00\xff")
         src_text = f"""main(): none
     b: Bytes = read("{datos}")
     print(text(b).len)
     print(b)
 """
-        _src, _exe, _cert, tupla_c, tupla_s = \
-            self.correr_ambos({"main.tino": src_text})
-        self.assertEqual(tupla_c, tupla_s)
+        _src, _exe, _cert, tuple_c, tuple_s = \
+            self.run_both({"main.tino": src_text})
+        self.assertEqual(tuple_c, tuple_s)
 
-    def test_read_ausente(self):
-        ruta = os.path.join(self.tmp, "no.bin")
+    def test_read_missing(self):
+        path = os.path.join(self.tmp, "no.bin")
         src_text = f"""main(): none
-    print(text(read("{ruta}")).len)
+    print(text(read("{path}")).len)
 """
-        _src, _exe, _cert, tupla_c, tupla_s = \
-            self.correr_ambos({"main.tino": src_text})
-        self.assertEqual(tupla_c, tupla_s)
-        self.assertEqual(tupla_c[0], 1)
+        _src, _exe, _cert, tuple_c, tuple_s = \
+            self.run_both({"main.tino": src_text})
+        self.assertEqual(tuple_c, tuple_s)
+        self.assertEqual(tuple_c[0], 1)
 
-    def test_text_invalido(self):
+    def test_text_invalid(self):
         src_text = """main(): none
     print(text(b"\\xff").len)
 """
-        _src, _exe, _cert, tupla_c, tupla_s = \
-            self.correr_ambos({"main.tino": src_text})
-        self.assertEqual(tupla_c, tupla_s)
-        self.assertEqual(tupla_c[0], 1)
+        _src, _exe, _cert, tuple_c, tuple_s = \
+            self.run_both({"main.tino": src_text})
+        self.assertEqual(tuple_c, tuple_s)
+        self.assertEqual(tuple_c[0], 1)
 
 
-class TestCertificadoV2(RustBase):
-    def _preparar(self):
-        archivos = {"worker.tino": WORKER, "main.tino": MAIN_CERT}
-        src, exe, cert_r, rc, err = self.compilar(archivos)
+class TestCertificateV2(RustBase):
+    def _prepare(self):
+        files = {"worker.tino": WORKER, "main.tino": MAIN_CERT}
+        src, exe, cert_r, rc, err = self.compile(files)
         self.assertEqual(rc, 0, err)
         return src, exe, cert_r
 
-    def rechaza_ambos(self, cert_texto, src, exe):
-        cert_p = self.escribir("mutado.tinocert", cert_texto)
+    def rejects_both(self, cert_text, src, exe):
+        cert_p = self.write("mutado.tinocert", cert_text)
         with open(src, "rb") as fh:
             src_bytes = fh.read()
-        razon = tv.verify(cert_texto, src_bytes, loader=ts._fs_fetch,
+        razon = tv.verify(cert_text, src_bytes, loader=ts._fs_fetch,
                           source_name=src)
         self.assertIsNotNone(razon)
         rc, _out, _err = run([self.tino, "verify", cert_p, src, exe])
         self.assertNotEqual(rc, 0)
 
-    def test_nucleo_v2_igual(self):
-        src, _exe, cert_r = self._preparar()
+    def test_core_v2_equal(self):
+        src, _exe, cert_r = self._prepare()
         cert_s = self.cert_spec(src)
-        texto_r = self.leer(cert_r)
-        texto_s = self.leer(cert_s)
-        self.assertTrue(texto_r.startswith("TINO-CERT-2\n"))
-        self.assertTrue(texto_s.startswith("TINO-CERT-2\n"))
-        self.assertIn("\nmodules 1\nmodule 1 ", texto_r)
-        self.assertEqual(self.nucleo(texto_r), self.nucleo(texto_s))
+        text_r = self.read(cert_r)
+        text_s = self.read(cert_s)
+        self.assertTrue(text_r.startswith("TINO-CERT-2\n"))
+        self.assertTrue(text_s.startswith("TINO-CERT-2\n"))
+        self.assertIn("\nmodules 1\nmodule 1 ", text_r)
+        self.assertEqual(self.core(text_r), self.core(text_s))
 
-    def test_run_con_modulos(self):
-        src, _exe, _cert_r = self._preparar()
+    def test_run_with_modules(self):
+        src, _exe, _cert_r = self._prepare()
         rc_c, out_c, err_c = run([self.tino, "run", src])
         rc_s, out_s, err_s = run([sys.executable, SPEC, src])
         self.assertEqual((rc_c, out_c, err_c), (rc_s, out_s, err_s))
         self.assertEqual(rc_c, 0)
 
-    def test_modulo_alterado_rechaza(self):
-        src, exe, cert_r = self._preparar()
-        texto = self.leer(cert_r)
+    def test_module_tampered_rejects(self):
+        src, exe, cert_r = self._prepare()
+        text = self.read(cert_r)
         with open(os.path.join(self.tmp, "worker.tino"), "a",
                   encoding="utf-8") as fh:
             fh.write("\n")
-        self.rechaza_ambos(texto, src, exe)
+        self.rejects_both(text, src, exe)
 
-    def test_modulo_borrado_rechaza(self):
-        src, exe, cert_r = self._preparar()
-        texto = self.leer(cert_r)
+    def test_module_deleted_rejects(self):
+        src, exe, cert_r = self._prepare()
+        text = self.read(cert_r)
         os.remove(os.path.join(self.tmp, "worker.tino"))
-        self.rechaza_ambos(texto, src, exe)
+        self.rejects_both(text, src, exe)
 
-    def test_hash_manipulado_rechaza(self):
-        src, exe, cert_r = self._preparar()
-        texto = self.leer(cert_r)
-        for ln in texto.splitlines():
+    def test_hash_tampered_rejects(self):
+        src, exe, cert_r = self._prepare()
+        text = self.read(cert_r)
+        for ln in text.splitlines():
             if ln.startswith("module 1 "):
-                roto = texto.replace(
+                broken = text.replace(
                     ln, "module 1 0" + ln[len("module 1 0"):])
                 break
-        self.rechaza_ambos(roto, src, exe)
+        self.rejects_both(broken, src, exe)
 
-    def test_degradado_a_v1_rechaza(self):
-        src, exe, cert_r = self._preparar()
-        texto = self.leer(cert_r)
-        lineas = [ln for ln in texto.splitlines()
+    def test_degraded_to_v1_rejects(self):
+        src, exe, cert_r = self._prepare()
+        text = self.read(cert_r)
+        lines = [ln for ln in text.splitlines()
                   if not ln.startswith("module ")
                   and not ln.startswith("modules ")]
-        lineas[0] = "TINO-CERT-1"
-        roto = "\n".join(lineas) + "\n"
-        self.rechaza_ambos(roto, src, exe)
+        lines[0] = "TINO-CERT-1"
+        broken = "\n".join(lines) + "\n"
+        self.rejects_both(broken, src, exe)
 
-    def test_spawn_sin_entrada_rechaza(self):
-        src, exe, cert_r = self._preparar()
-        texto = self.leer(cert_r)
-        self.assertIn("site spawn trabaja", texto)
-        roto = drop_entries(
-            texto, lambda b: b.startswith("site spawn"))
-        self.rechaza_ambos(roto, src, exe)
+    def test_spawn_without_entry_rejects(self):
+        src, exe, cert_r = self._prepare()
+        text = self.read(cert_r)
+        self.assertIn("site spawn trabaja", text)
+        broken = drop_entries(
+            text, lambda b: b.startswith("site spawn"))
+        self.rejects_both(broken, src, exe)
 
-    def test_install_con_modulos(self):
-        src, _exe, _cert_r = self._preparar()
+    def test_install_with_modules(self):
+        src, _exe, _cert_r = self._prepare()
         app = os.path.join(self.tmp, "app")
         rc, _out, err = run([self.tino, "install", src, "-o", app])
         self.assertEqual(rc, 0, err)

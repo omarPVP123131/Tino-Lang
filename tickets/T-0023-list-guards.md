@@ -38,4 +38,4 @@ por valor constante en `emit_guard` e impresora dedicada para el
 sin tags que un entero con valor de dirección de heap finja puntero ante
 el despacho por clase (comentado en `emit_fits_h`); no se reprodujo
 salida incorrecta con literales ordinarios.
-Pruebas: `TestAuditoriaCola::test_guardas_bool_int`.
+Pruebas: `TestAuditTail::test_guards_bool_int`.

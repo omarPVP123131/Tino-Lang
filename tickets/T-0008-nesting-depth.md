@@ -33,5 +33,5 @@ equivalentes en Rust). No se subió `setrecursionlimit`: el límite es
 del lenguaje, no del runtime anfitrión. 300 niveles siguen compilando
 y corriendo con paridad completa.
 
-Pruebas: `TestProfundidadParser` (espec) y
-`TestLiteralesYProfundidad` (ambos).
+Pruebas: `TestDepthParser` (espec) y
+`TestLiteralsAndDepth` (ambos).

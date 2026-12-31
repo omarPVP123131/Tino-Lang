@@ -15,8 +15,8 @@ def run(src):
     return tino_spec.run_source(src, "prog.tino")
 
 
-class TestSemanticaDeValor(unittest.TestCase):
-    def test_asignacion_copia_lista(self):
+class TestSemanticsOfValue(unittest.TestCase):
+    def test_assignment_copy_list(self):
         # ys = xs copia: escribir en ys no se observa en xs (RFC 0004, 3)
         res, st, rt, code = run("""
 main()
@@ -28,7 +28,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["1", "99"]))
 
-    def test_asignacion_copia_struct(self):
+    def test_assignment_copy_struct(self):
         res, st, rt, code = run("""
 main()
     p = Punto(x: 1, y: 2)
@@ -41,7 +41,7 @@ Punto = (x: Int, y: Int)
 """)
         self.assertEqual((code, res), (0, ["1", "9"]))
 
-    def test_copia_anidada_en_literal(self):
+    def test_copy_nested_in_literal(self):
         # el literal [xs, xs] contiene el mismo valor dos veces; la
         # asignacion guarda dos arboles independientes
         res, st, rt, code = run("""
@@ -54,7 +54,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["1", "1"]))
 
-    def test_captura_es_copia(self):
+    def test_capture_is_copy(self):
         # el literal copia al crearse: escribir despues no le llega
         res, st, rt, code = run("""
 main()
@@ -67,8 +67,8 @@ main()
         self.assertEqual((code, res), (0, ["1"]))
 
 
-class TestEscrituraEnSito(unittest.TestCase):
-    def test_indice_lista(self):
+class TestWritingInPlace(unittest.TestCase):
+    def test_index_list(self):
         res, st, rt, code = run("""
 main()
     xs = [1, 2, 3]
@@ -77,7 +77,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["5"]))
 
-    def test_indice_negativo(self):
+    def test_index_negative(self):
         # misma regla que la lectura: -1 es el ultimo (RFC 0002)
         res, st, rt, code = run("""
 main()
@@ -87,7 +87,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["9"]))
 
-    def test_campo_struct(self):
+    def test_field_struct(self):
         res, st, rt, code = run("""
 main()
     p = Punto(x: 1, y: 2)
@@ -99,7 +99,7 @@ Punto = (x: Int, y: Int)
 """)
         self.assertEqual((code, res), (0, ["5", "2"]))
 
-    def test_camino_anidado(self):
+    def test_path_nested(self):
         res, st, rt, code = run("""
 main()
     c = Caja(x: Punto(x: 1, y: 2))
@@ -111,7 +111,7 @@ Caja = (x: Punto)
 """)
         self.assertEqual((code, res), (0, ["7"]))
 
-    def test_indice_de_struct_en_lista(self):
+    def test_index_of_struct_in_list(self):
         res, st, rt, code = run("""
 main()
     ps = [Punto(x: 1, y: 2), Punto(x: 3, y: 4)]
@@ -122,7 +122,7 @@ Punto = (x: Int, y: Int)
 """)
         self.assertEqual((code, res), (0, ["30"]))
 
-    def test_mapa_inserta_y_actualiza(self):
+    def test_map_inserts_and_updates(self):
         res, st, rt, code = run("""
 main()
     m = [1: "uno"]
@@ -133,7 +133,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ['"UNO"', '"dos"']))
 
-    def test_cambio_escribe_en_el_llamador(self):
+    def test_change_writes_in_the_caller(self):
         # el permiso de change alcanza los caminos (RFC 0004, 6)
         res, st, rt, code = run("""
 main()
@@ -146,7 +146,7 @@ dup(change v: [Int])
 """)
         self.assertEqual((code, res), (0, ["9"]))
 
-    def test_cambio_struct_en_el_llamador(self):
+    def test_change_struct_in_the_caller(self):
         res, st, rt, code = run("""
 main()
     p = Punto(x: 1, y: 2)
@@ -160,7 +160,7 @@ Punto = (x: Int, y: Int)
 """)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_cada_sobre_copia(self):
+    def test_each_on_copy(self):
         # el bucle recorre la copia instantanea: la escritura durante la
         # iteracion no cambia lo que el bucle ve (RFC 0003, 6)
         res, st, rt, code = run("""
@@ -176,8 +176,8 @@ main()
         self.assertEqual((code, res), (0, ["6", "99"]))
 
 
-class TestPermisos(unittest.TestCase):
-    def test_parametro_sin_change_indice(self):
+class TestPermissions(unittest.TestCase):
+    def test_parameter_without_change_index(self):
         res, st, rt, code = run("""
 main()
     print(f([1, 2]))
@@ -189,7 +189,7 @@ f(v: [Int]): Int
         self.assertEqual(code, 2)
         self.assertIn("cannot assign to immutable parameter 'v'", st[0])
 
-    def test_parametro_sin_change_campo(self):
+    def test_parameter_without_change_field(self):
         res, st, rt, code = run("""
 main()
     print(f(Punto(x: 1, y: 2)).x)
@@ -203,7 +203,7 @@ Punto = (x: Int, y: Int)
         self.assertEqual(code, 2)
         self.assertIn("cannot assign to immutable parameter 'p'", st[0])
 
-    def test_variable_de_bucle(self):
+    def test_variable_of_loop(self):
         res, st, rt, code = run("""
 main()
     each x in [[1], [2]]
@@ -212,7 +212,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("cannot assign to loop variable 'x'", st[0])
 
-    def test_captura_no_sale(self):
+    def test_capture_not_escapes(self):
         # escribir la captura dentro del literal toca solo la copia local
         res, st, rt, code = run("""
 main()
@@ -225,7 +225,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["5", "1"]))
 
-    def test_change_sin_change_en_llamada(self):
+    def test_change_without_change_in_call(self):
         # el permiso se pide en la firma Y en la llamada (RFC 0003, 4)
         res, st, rt, code = run("""
 main()
@@ -239,8 +239,8 @@ dup(change v: [Int])
         self.assertEqual((code, res), (0, ["1"]))
 
 
-class TestErrores(unittest.TestCase):
-    def test_target_invalido_llamada(self):
+class TestErrors(unittest.TestCase):
+    def test_target_invalid_call(self):
         res, st, rt, code = run("""
 main()
     f() = 1
@@ -252,7 +252,7 @@ f(): Int
         self.assertIn("invalid assignment target", st[0])
         self.assertIn("assign to a variable", st[0])
 
-    def test_target_invalido_literal(self):
+    def test_target_invalid_literal(self):
         res, st, rt, code = run("""
 main()
     1 = 2
@@ -260,7 +260,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("invalid assignment target", st[0])
 
-    def test_target_invalido_len(self):
+    def test_target_invalid_len(self):
         res, st, rt, code = run("""
 main()
     xs = [1]
@@ -269,7 +269,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("invalid assignment target", st[0])
 
-    def test_target_invalido_temporal(self):
+    def test_target_invalid_temporary(self):
         res, st, rt, code = run("""
 main()
     Punto(x: 1, y: 2).x = 3
@@ -279,7 +279,7 @@ Punto = (x: Int, y: Int)
         self.assertEqual(code, 2)
         self.assertIn("invalid assignment target", st[0])
 
-    def test_campo_desconocido(self):
+    def test_field_unknown(self):
         res, st, rt, code = run("""
 main()
     p = Punto(x: 1, y: 2)
@@ -291,7 +291,7 @@ Punto = (x: Int, y: Int)
         self.assertIn("struct has no field 'z'", st[0])
         self.assertIn("fields: x, y", st[0])
 
-    def test_campo_sobre_no_struct(self):
+    def test_field_on_not_struct(self):
         res, st, rt, code = run("""
 main()
     x = 1
@@ -300,7 +300,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("field access needs a struct", st[0])
 
-    def test_indice_fuera_de_rango(self):
+    def test_index_outside_of_range(self):
         # mismo mensaje que la lectura, en tiempo de ejecucion
         res, st, rt, code = run("""
 main()
@@ -311,7 +311,7 @@ main()
         self.assertIn("index 5 out of range for list of length 2 (line 4)",
                       rt[0])
 
-    def test_indice_tipo_malo(self):
+    def test_index_type_bad(self):
         res, st, rt, code = run("""
 main()
     xs = [1, 2]
@@ -320,7 +320,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("Text cannot be a value of Int", st[0])
 
-    def test_texto_sin_escritura(self):
+    def test_text_without_writing(self):
         res, st, rt, code = run("""
 main()
     s = "hola"
@@ -329,7 +329,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("Text cannot be a value of [Any]", st[0])
 
-    def test_mapa_llave_mala(self):
+    def test_map_key_bad(self):
         res, st, rt, code = run("""
 main()
     m = [1: "a"]
@@ -338,7 +338,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("Text cannot be a value of Int", st[0])
 
-    def test_raiz_no_declarada(self):
+    def test_root_not_declared(self):
         # un camino no crea la variable raiz (sin declaracion implicita)
         res, st, rt, code = run("""
 main()
@@ -347,7 +347,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("assignment to undeclared variable 'p'", st[0])
 
-    def test_indice_sobre_escalar(self):
+    def test_index_on_scalar(self):
         res, st, rt, code = run("""
 main()
     x = 1

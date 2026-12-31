@@ -37,5 +37,5 @@ el resto se recorre cada valor encolado (índice en `[rsp]`, canal en
 elemento destino, sin tocar `rbp`. El reetiquetado con la cola
 vacía sigue legal en ambos, como antes.
 
-Pruebas: `test_regression_rust.py::TestGuardasChan` (ocho casos,
+Pruebas: `test_regression_rust.py::TestGuardsChan` (ocho casos,
 rc/stdout/stderr idénticos al espec).

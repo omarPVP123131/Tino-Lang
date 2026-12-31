@@ -21,4 +21,4 @@ incorrecto rc 2; la lectura del fuente y la escritura del
 certificado reportan `error: cannot read/write …` con rc 2, sin
 traceback.
 
-Pruebas: `test_regression.py::TestCliEspec`.
+Pruebas: `test_regression.py::TestCliSpec`.

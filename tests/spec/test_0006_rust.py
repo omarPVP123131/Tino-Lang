@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(REPO, "reference"))
 
 import tino_verifier  # noqa: E402
 
-EJEMPLO = """f(x: Int): Int
+EXAMPLE = """f(x: Int): Int
   requires x > 0
   ensures result == x
   return x
@@ -42,7 +42,7 @@ main()
     print(g(5))
 """
 
-MIENTRAS = """f(x: Int): Int
+WHILE = """f(x: Int): Int
     requires x > 0
     x * 10
 envolver(n: Int): Int
@@ -57,7 +57,7 @@ main()
     print(envolver(5))
 """
 
-ESTATICO = """f(x: Int): Int
+STATIC = """f(x: Int): Int
   requires x > 0
   return x
 main(): none
@@ -148,16 +148,16 @@ class RustBase(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def escribir(self, nombre, contenido):
-        p = os.path.join(self.tmp, nombre)
-        mode = "wb" if isinstance(contenido, bytes) else "w"
+    def write(self, name, content):
+        p = os.path.join(self.tmp, name)
+        mode = "wb" if isinstance(content, bytes) else "w"
         with open(p, mode) as fh:
-            fh.write(contenido)
+            fh.write(content)
         return p
 
-    def compilar_rust(self, src_text, nombre="prog.tino"):
-        src = self.escribir(nombre, src_text)
-        exe = os.path.join(self.tmp, nombre[:-5])
+    def compile_rust(self, src_text, name="prog.tino"):
+        src = self.write(name, src_text)
+        exe = os.path.join(self.tmp, name[:-5])
         rc, _out, err = run([self.tino, src, "-o", exe])
         return src, exe, exe + ".tinocert", rc, err
 
@@ -169,26 +169,26 @@ class RustBase(unittest.TestCase):
         return cert
 
     @staticmethod
-    def nucleo(texto):
-        return [ln for ln in texto.splitlines()
+    def core(text):
+        return [ln for ln in text.splitlines()
                 if not ln.startswith("target-sha256 ")]
 
-    def leer(self, ruta):
-        with open(ruta, encoding="utf-8") as fh:
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
             return fh.read()
 
 
-class TestCruzados(RustBase):
-    def test_nucleo_identico_y_aceptado(self):
-        for nombre, texto in (("ejemplo", EJEMPLO), ("finproof", FINPROOF),
-                              ("mientras", MIENTRAS)):
-            with self.subTest(programa=nombre):
-                src, exe, cert_r, rc, err = self.compilar_rust(
-                    texto, nombre + ".tino")
+class TestCross(RustBase):
+    def test_core_identical_and_accepted(self):
+        for name, text in (("ejemplo", EXAMPLE), ("finproof", FINPROOF),
+                              ("mientras", WHILE)):
+            with self.subTest(program=name):
+                src, exe, cert_r, rc, err = self.compile_rust(
+                    text, name + ".tino")
                 self.assertEqual(rc, 0, err)
                 cert_s = self.cert_spec(src)
-                self.assertEqual(self.nucleo(self.leer(cert_r)),
-                                 self.nucleo(self.leer(cert_s)))
+                self.assertEqual(self.core(self.read(cert_r)),
+                                 self.core(self.read(cert_s)))
                 # El verificador Rust acepta el certificado del
                 # compilador con el ELF ligado por hash...
                 rc, _o, err = run([self.verify, cert_r, src, exe])
@@ -198,41 +198,41 @@ class TestCruzados(RustBase):
                 self.assertEqual(rc, 0, err)
 
 
-class TestMutaciones(RustBase):
-    def _preparar(self):
-        src, exe, cert_r, rc, err = self.compilar_rust(EJEMPLO)
+class TestMutations(RustBase):
+    def _prepare(self):
+        src, exe, cert_r, rc, err = self.compile_rust(EXAMPLE)
         self.assertEqual(rc, 0, err)
-        return src, exe, self.leer(cert_r)
+        return src, exe, self.read(cert_r)
 
-    def rechaza_ambos(self, cert_texto, src, exe, nombre):
-        cert_p = self.escribir(nombre + ".cert", cert_texto)
-        rc, _o, _e = run([self.verify, cert_p, src, exe])
-        self.assertEqual(rc, 1, f"{nombre}: tino-verify acepto")
+    def rejects_both(self, cert_text, src, exe, name):
+        cert_p = self.write(name + ".cert", cert_text)
+        rc, _o, _and = run([self.verify, cert_p, src, exe])
+        self.assertEqual(rc, 1, f"{name}: tino-verify acepto")
         src_bytes = open(src, "rb").read()
         tgt_bytes = open(exe, "rb").read()
         self.assertIsNotNone(
-            tino_verifier.verify(cert_texto, src_bytes, tgt_bytes),
-            f"{nombre}: el verificador del espec acepto")
+            tino_verifier.verify(cert_text, src_bytes, tgt_bytes),
+            f"{name}: el verificador del espec acepto")
 
-    def test_peso_roto(self):
-        src, exe, cert = self._preparar()
+    def test_weight_broken(self):
+        src, exe, cert = self._prepare()
         self.assertIn("weights 1 1 0 0", cert)
-        self.rechaza_ambos(cert.replace("weights 1 1 0 0",
+        self.rejects_both(cert.replace("weights 1 1 0 0",
                                         "weights 1 2 0 0"),
                            src, exe, "peso")
 
-    def test_rhs_hipotesis(self):
-        src, exe, cert = self._preparar()
+    def test_rhs_hypothesis(self):
+        src, exe, cert = self._prepare()
         ls = cert.splitlines()
         for i, ln in enumerate(ls):
             if ln.startswith("hyp "):
                 j = ln.rindex(" <= ")
                 ls[i] = ln[:j] + " <= " + str(int(ln[j + 4:]) + 1)
                 break
-        self.rechaza_ambos("\n".join(ls) + "\n", src, exe, "rhs")
+        self.rejects_both("\n".join(ls) + "\n", src, exe, "rhs")
 
-    def test_origen_cambiado(self):
-        src, exe, cert = self._preparar()
+    def test_origin_changed(self):
+        src, exe, cert = self._prepare()
         ls = cert.splitlines()
         hallada = False
         for i, ln in enumerate(ls):
@@ -241,110 +241,110 @@ class TestMutaciones(RustBase):
                 hallada = True
                 break
         self.assertTrue(hallada)
-        self.rechaza_ambos("\n".join(ls) + "\n", src, exe, "origen")
+        self.rejects_both("\n".join(ls) + "\n", src, exe, "origen")
 
     def test_meta_rhs(self):
-        src, exe, cert = self._preparar()
+        src, exe, cert = self._prepare()
         ls = cert.splitlines()
         for i, ln in enumerate(ls):
             if ln.startswith("goal "):
                 j = ln.rindex(" <= ")
                 ls[i] = ln[:j] + " <= " + str(int(ln[j + 4:]) + 1)
                 break
-        self.rechaza_ambos("\n".join(ls) + "\n", src, exe, "meta")
+        self.rejects_both("\n".join(ls) + "\n", src, exe, "meta")
 
-    def test_contexto_ruta(self):
-        src, exe, cert = self._preparar()
+    def test_context_path(self):
+        src, exe, cert = self._prepare()
         self.assertIn("path g\n", cert)
-        self.rechaza_ambos(cert.replace("path g\n", "path main\n", 1),
+        self.rejects_both(cert.replace("path g\n", "path main\n", 1),
                            src, exe, "ruta")
 
-    def test_sin_weights(self):
-        src, exe, cert = self._preparar()
+    def test_without_weights(self):
+        src, exe, cert = self._prepare()
         ls = [ln for ln in cert.splitlines()
               if not ln.startswith("weights ")]
-        self.rechaza_ambos("\n".join(ls) + "\n", src, exe, "sinw")
+        self.rejects_both("\n".join(ls) + "\n", src, exe, "sinw")
 
-    def test_entrada_borrada(self):
-        src, exe, cert = self._preparar()
-        roto = drop_entries(cert, lambda b: b.startswith("site call f"))
-        self.rechaza_ambos(roto, src, exe, "borrada")
+    def test_entry_deleted(self):
+        src, exe, cert = self._prepare()
+        broken = drop_entries(cert, lambda b: b.startswith("site call f"))
+        self.rejects_both(broken, src, exe, "borrada")
 
-    def test_fuente_alterada(self):
-        src, exe, cert = self._preparar()
-        cert_p = self.escribir("ok.cert", cert)
-        mala = self.escribir("mala.tino",
+    def test_source_tampered(self):
+        src, exe, cert = self._prepare()
+        cert_p = self.write("ok.cert", cert)
+        bad = self.write("mala.tino",
                              open(src, "rb").read() + b" ")
-        rc, _o, _e = run([self.verify, cert_p, mala, exe])
+        rc, _o, _and = run([self.verify, cert_p, bad, exe])
         self.assertEqual(rc, 1)
         self.assertIsNotNone(tino_verifier.verify(
-            cert, open(mala, "rb").read(), open(exe, "rb").read()))
+            cert, open(bad, "rb").read(), open(exe, "rb").read()))
 
-    def test_destino_alterado(self):
-        src, exe, cert = self._preparar()
-        cert_p = self.escribir("ok.cert", cert)
-        malo = bytearray(open(exe, "rb").read())
-        malo[100] ^= 0xFF
-        exe_malo = self.escribir("exe-malo", bytes(malo))
-        rc, _o, err = run([self.verify, cert_p, src, exe_malo])
+    def test_target_tampered(self):
+        src, exe, cert = self._prepare()
+        cert_p = self.write("ok.cert", cert)
+        bad = bytearray(open(exe, "rb").read())
+        bad[100] ^= 0xFF
+        exe_bad = self.write("exe-malo", bytes(bad))
+        rc, _o, err = run([self.verify, cert_p, src, exe_bad])
         self.assertEqual(rc, 1)
         self.assertIn("target hash mismatch", err)
         self.assertIsNotNone(tino_verifier.verify(
-            cert, open(src, "rb").read(), bytes(malo)))
+            cert, open(src, "rb").read(), bytes(bad)))
 
-    def test_sitio_sin_cobertura(self):
+    def test_site_without_coverage(self):
         # Sin ninguna entrada para un sitio, la razon es la de la
         # seccion 5 del RFC para sitios sin bloque.
-        src, exe, cert = self._preparar()
-        roto = drop_entries(cert, lambda b: b.startswith("site call f"))
-        cert_p = self.escribir("sin-cobertura.cert", roto)
+        src, exe, cert = self._prepare()
+        broken = drop_entries(cert, lambda b: b.startswith("site call f"))
+        cert_p = self.write("sin-cobertura.cert", broken)
         rc, _o, err = run([self.verify, cert_p, src, exe])
         self.assertEqual(rc, 1)
         self.assertIn("is not covered", err)
         razon = tino_verifier.verify(
-            roto, open(src, "rb").read(), open(exe, "rb").read())
+            broken, open(src, "rb").read(), open(exe, "rb").read())
         self.assertIsNotNone(razon)
         self.assertIn("is not covered", razon)
 
-    def test_finproof_pelado(self):
-        src, exe, cert_r, rc, err = self.compilar_rust(FINPROOF)
+    def test_finproof_bare(self):
+        src, exe, cert_r, rc, err = self.compile_rust(FINPROOF)
         self.assertEqual(rc, 0, err)
-        cert = self.leer(cert_r)
+        cert = self.read(cert_r)
         self.assertIn("site finproof", cert)
-        roto = drop_entries(cert,
+        broken = drop_entries(cert,
                             lambda b: b.startswith("site finproof"))
-        self.rechaza_ambos(roto, src, exe, "finproof")
+        self.rejects_both(broken, src, exe, "finproof")
 
 
 class TestCLI(RustBase):
-    def test_run_ejemplo(self):
-        src = self.escribir("ejemplo.tino", EJEMPLO)
+    def test_run_example(self):
+        src = self.write("ejemplo.tino", EXAMPLE)
         rc, out, err = run([self.tino, "run", src])
         self.assertEqual((rc, out), (0, "1\n"), err)
         rc, out, _err = run([self.tino, "run", src, "arg1", "arg2"])
         self.assertEqual((rc, out), (0, "1\n"))
 
-    def test_run_estatico_no_ejecuta(self):
-        src = self.escribir("estatico.tino", ESTATICO)
+    def test_run_static_not_executes(self):
+        src = self.write("estatico.tino", STATIC)
         rc, out, err = run([self.tino, "run", src])
         self.assertEqual(rc, 2)
         self.assertEqual(out, "")
 
     def test_verify_cli(self):
-        src, exe, cert_r, rc, err = self.compilar_rust(EJEMPLO)
+        src, exe, cert_r, rc, err = self.compile_rust(EXAMPLE)
         self.assertEqual(rc, 0, err)
-        rc, _o, _e = run([self.tino, "verify", cert_r, src, exe])
+        rc, _o, _and = run([self.tino, "verify", cert_r, src, exe])
         self.assertEqual(rc, 0)
-        malo = self.escribir(
+        bad = self.write(
             "malo.cert",
-            self.leer(cert_r).replace("source-sha256 ", "source-sha256 0"))
-        rc, out, err = run([self.tino, "verify", malo, src, exe])
+            self.read(cert_r).replace("source-sha256 ", "source-sha256 0"))
+        rc, out, err = run([self.tino, "verify", bad, src, exe])
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
         self.assertIn("certificate does not verify", err)
 
-    def test_install_y_lanzador(self):
-        src = self.escribir("ejemplo.tino", EJEMPLO)
+    def test_install_and_launcher(self):
+        src = self.write("ejemplo.tino", EXAMPLE)
         app = os.path.join(self.tmp, "app")
         rc, _o, err = run([self.tino, "install", src, "-o", app])
         self.assertEqual(rc, 0, err)
@@ -358,9 +358,9 @@ class TestCLI(RustBase):
         payload_off, _pl = struct.unpack_from("<QQ", datos,
                                               len(datos) - 48)
         datos[payload_off + 100] ^= 0xFF
-        app_malo = self.escribir("app-malo", bytes(datos))
-        os.chmod(app_malo, 0o755)
-        rc, out, err = run([app_malo], cwd=self.tmp, env=env)
+        app_bad = self.write("app-malo", bytes(datos))
+        os.chmod(app_bad, 0o755)
+        rc, out, err = run([app_bad], cwd=self.tmp, env=env)
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
         self.assertIn("target hash mismatch", err)

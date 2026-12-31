@@ -38,4 +38,4 @@ dinámica (p. ej. elementos `[Int|Text]`) la igualdad es rc 2
 honesto en compilación, nunca una comparación de punteros a
 ciegas — los valores no llevan tag, como en T-0002.
 
-Pruebas: `test_regression_rust.py::TestIgualdadContenido`.
+Pruebas: `test_regression_rust.py::TestEqualityContent`.

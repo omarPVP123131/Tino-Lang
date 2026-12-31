@@ -68,7 +68,7 @@ def drop_entries(cert, pred):
     return "\n".join(lines)
 
 
-class TestCanales(unittest.TestCase):
+class TestChannels(unittest.TestCase):
     def test_pingpong_rendezvous(self):
         res, _st, _rt, code = run("""
 worker(c: Chan(Int)): none
@@ -84,7 +84,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_productor_consumidor_cero(self):
+    def test_producer_consumer_zero(self):
         # capacidad 0: cita directa; el orden lo fija el scheduler FIFO
         res, _st, _rt, code = run("""
 prod(c: Chan(Int)): none
@@ -104,7 +104,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["1", "10", "20", "2"]))
 
-    def test_productor_consumidor_con_capacidad(self):
+    def test_producer_consumer_with_capacity(self):
         res, _st, _rt, code = run("""
 producer(c: Chan(Int)): none
     send(c, 1)
@@ -123,7 +123,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["1", "2", "3"]))
 
-    def test_dos_emisores_fifo(self):
+    def test_two_senders_fifo(self):
         res, _st, _rt, code = run("""
 emisor(c: Chan(Int), v: Int): none
     send(c, v)
@@ -137,7 +137,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["1", "2"]))
 
-    def test_canal_de_canales(self):
+    def test_channel_of_channels(self):
         res, _st, _rt, code = run("""
 inner(c: Chan(Int)): none
     send(c, 33)
@@ -152,7 +152,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["33"]))
 
-    def test_main_termina_primero(self):
+    def test_main_finishes_first(self):
         res, _st, _rt, code = run("""
 slow(c: Chan(Int)): none
     v: Int = recv(c)
@@ -176,7 +176,7 @@ main(): none
         self.assertEqual(rt, ["error: deadlock (line 4)"])
         self.assertEqual(res, [])
 
-    def test_deadlock_emisor(self):
+    def test_deadlock_sender(self):
         res, _st, rt, code = run("""
 lector(): none
     print(0)
@@ -192,7 +192,7 @@ main(): none
         self.assertEqual(res, ["0"])
         self.assertIn("deadlock (line 9)", rt[0])
 
-    def test_capacidad_negativa(self):
+    def test_capacity_negative(self):
         _res, _st, rt, code = run("""
 main(): none
     c: Chan(Int) = channel(-1)
@@ -202,8 +202,8 @@ main(): none
         self.assertEqual(rt, ["error: channel capacity (line 3)"])
 
 
-class TestPermisos(unittest.TestCase):
-    def test_permit_ida_y_vuelta(self):
+class TestPermissions(unittest.TestCase):
+    def test_permit_round_trip(self):
         res, _st, _rt, code = run("""
 worker(p: Permit(Int), back: Chan(Permit(Int))): none
     set(p, get(p) + 1)
@@ -220,7 +220,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["11", "11"]))
 
-    def test_permit_bucle_ida_y_vuelta(self):
+    def test_permit_loop_round_trip(self):
         res, _st, _rt, code = run("""
 worker(p: Permit(Int), back: Chan(Permit(Int))): none
     set(p, get(p) + 10)
@@ -240,7 +240,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["30"]))
 
-    def test_get_set_con_handle(self):
+    def test_get_set_with_handle(self):
         res, _st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -249,7 +249,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_enviar_handle_por_canal(self):
+    def test_send_handle_by_channel(self):
         res, _st, _rt, code = run("""
 main(): none
     c: Chan(Shared(Int)) = channel(1)
@@ -260,7 +260,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["3"]))
 
-    def test_get_copia_independiente(self):
+    def test_get_copy_independent(self):
         # get devuelve una copia: mutar el resultado no toca el bloque
         res, _st, _rt, code = run("""
 main(): none
@@ -274,7 +274,7 @@ main(): none
         self.assertEqual((code, res), (0, ["1", "2"]))
 
 
-    def test_handle_tras_permit_es_movido(self):
+    def test_handle_after_permit_is_moved(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -284,7 +284,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 's'", st[0])
 
-    def test_asignar_permit_mueve(self):
+    def test_assign_permit_moves(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -295,7 +295,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'p'", st[0])
 
-    def test_reclaim_consume_el_permit(self):
+    def test_reclaim_consumes_the_permit(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -307,8 +307,8 @@ main(): none
         self.assertIn("use of moved value 'p'", st[0])
 
 
-class TestMovimiento(unittest.TestCase):
-    def test_uso_tras_send(self):
+class TestMovement(unittest.TestCase):
+    def test_use_after_send(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -319,7 +319,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
 
-    def test_uso_tras_mover_en_inicializador(self):
+    def test_use_after_move_in_initializer(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -331,7 +331,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
 
-    def test_enviar_expresion_no_mueve(self):
+    def test_send_expression_not_moves(self):
         res, _st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -342,7 +342,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["3", "4"]))
 
-    def test_mover_en_una_rama(self):
+    def test_move_in_a_branch(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -355,7 +355,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
 
-    def test_revivir_en_ambas_ramas(self):
+    def test_revive_in_both_branches(self):
         res, _st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -370,7 +370,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["9"]))
 
-    def test_bucle_punto_fijo(self):
+    def test_loop_fixed_point(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(3)
@@ -383,7 +383,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
 
-    def test_bucle_revivir_cada_vuelta(self):
+    def test_loop_revive_each_return(self):
         res, _st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(3)
@@ -397,7 +397,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["1"]))
 
-    def test_captura_lineal(self):
+    def test_capture_linear(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -408,7 +408,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("linear value 's' cannot be captured", st[0])
 
-    def test_captura_movida(self):
+    def test_capture_moved(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -421,7 +421,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("use of moved value 'x'", st[0])
 
-    def test_guardar_en_lista(self):
+    def test_store_in_list(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -431,7 +431,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("linear value cannot be stored in a list", st[0])
 
-    def test_lineal_en_tipo_lista_declarado(self):
+    def test_linear_in_type_list_declared(self):
         # el rechazo no depende del literal: el tipo en si es invalido
         _res, st, _rt, code = run("""
 f(xs: [Shared(Int)]): none
@@ -443,7 +443,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("linear value cannot be stored in a list", st[0])
 
-    def test_guardar_en_mapa(self):
+    def test_store_in_map(self):
         _res, st, _rt, code = run("""
 main(): none
     s: Shared(Int) = shared(1)
@@ -453,7 +453,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("linear value cannot be stored in a map", st[0])
 
-    def test_guardar_en_struct(self):
+    def test_store_in_struct(self):
         _res, st, _rt, code = run("""
 main(): none
     print(1)
@@ -463,7 +463,7 @@ Par = (s: Shared(Int), x: Int)
         self.assertEqual(code, 2)
         self.assertIn("linear value cannot be stored in a struct", st[0])
 
-    def test_cambio_con_tipo_lineal(self):
+    def test_change_with_type_linear(self):
         _res, st, _rt, code = run("""
 bad(change p: Permit(Int)): none
     print(1)
@@ -474,7 +474,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("change parameter cannot have linear type", st[0])
 
-    def test_cambio_lineal_en_literal(self):
+    def test_change_linear_in_literal(self):
         _res, st, _rt, code = run("""
 main(): none
     f = (change p: Shared(Int)): none
@@ -484,7 +484,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("change parameter cannot have linear type", st[0])
 
-    def test_spawn_sin_llamada(self):
+    def test_spawn_without_call(self):
         _res, st, _rt, code = run("""
 worker(): none
     print(1)
@@ -495,7 +495,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("spawn requires a call", st[0])
 
-    def test_spawn_de_builtin(self):
+    def test_spawn_of_builtin(self):
         _res, st, _rt, code = run("""
 main(): none
     spawn print(1)
@@ -503,7 +503,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("spawn requires a call", st[0])
 
-    def test_valor_fuera_del_canal(self):
+    def test_value_outside_of_the_channel(self):
         _res, st, _rt, code = run("""
 main(): none
     c: Chan(Int) = channel(1)
@@ -512,7 +512,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("cannot be a value of", st[0])
 
-    def test_recv_sobre_no_canal(self):
+    def test_recv_on_not_channel(self):
         _res, st, _rt, code = run("""
 main(): none
     n: Int = 1
@@ -523,7 +523,7 @@ main(): none
 
 
 class TestSpawn(unittest.TestCase):
-    def test_spawn_literal_captura_por_copia(self):
+    def test_spawn_literal_capture_by_copy(self):
         res, _st, _rt, code = run("""
 main(): none
     base: Int = 5
@@ -534,7 +534,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["0", "46"]))
 
-    def test_spawn_desde_una_tarea(self):
+    def test_spawn_from_a_task(self):
         res, _st, _rt, code = run("""
 inner(c: Chan(Int)): none
     send(c, 7)
@@ -566,7 +566,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["50"]))
 
-    def test_error_en_tarea_aborta(self):
+    def test_error_in_task_aborts(self):
         res, _st, rt, code = run("""
 worker(c: Chan(Int)): none
     print(1)
@@ -583,8 +583,8 @@ main(): none
         self.assertIn("division by zero", rt[0])
 
 
-class TestBibliotecaSombreada(unittest.TestCase):
-    def test_usuario_define_send(self):
+class TestLibraryShadowed(unittest.TestCase):
+    def test_user_defines_send(self):
         # sin forma especial: no hay movimiento ni bloqueo
         res, _st, _rt, code = run("""
 send(n: Int): Int
@@ -597,7 +597,7 @@ main(): none
 """)
         self.assertEqual((code, res), (0, ["101", "1"]))
 
-    def test_usuario_define_spawn(self):
+    def test_user_defines_spawn(self):
         res, _st, _rt, code = run("""
 spawn(n: Int): Int
     return n * 3
@@ -608,7 +608,7 @@ main(): none
         self.assertEqual((code, res), (0, ["12"]))
 
 
-class TestContratosYCertificado(unittest.TestCase):
+class TestContractsAndCertificate(unittest.TestCase):
     SPAWN_OK = """
 worker(x: Int): Int
     requires x > 0
@@ -620,13 +620,13 @@ main(): none
     print(0)
 """
 
-    def test_spawn_requires_demostrado(self):
+    def test_spawn_requires_proven(self):
         out, code, cert = emitting(self.SPAWN_OK)
         self.assertEqual((code, out), (0, ["0", "5"]))
         self.assertIn("site spawn worker", cert)
         self.assertIsNone(verify(cert, self.SPAWN_OK))
 
-    def test_spawn_requires_no_demostrado(self):
+    def test_spawn_requires_not_proven(self):
         _res, st, _rt, code = run("""
 worker(x: Int): Int
     requires x > 0
@@ -640,7 +640,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("'requires' of 'worker'", st[0])
 
-    def test_spawn_sin_entrada_no_verifica(self):
+    def test_spawn_without_entry_not_verifies(self):
         _out, code, cert = emitting(self.SPAWN_OK)
         self.assertEqual(code, 0)
         stripped = drop_entries(
@@ -649,7 +649,7 @@ main(): none
         self.assertIsNotNone(reason)
         self.assertIn("is not covered", reason)
 
-    def test_spawn_en_rama_certifica(self):
+    def test_spawn_in_branch_certifies(self):
         src = """
 worker(x: Int): Int
     requires x > 0
@@ -667,7 +667,7 @@ main(): none
         self.assertIn("site spawn worker", cert)
         self.assertIsNone(verify(cert, src))
 
-    def test_ensures_de_la_tarea_se_prueba_dentro(self):
+    def test_ensures_of_the_task_itself_proof_inside(self):
         # el resultado se descarta, pero el cuerpo sigue obligado
         _res, st, _rt, code = run("""
 worker(): Int
@@ -681,7 +681,7 @@ main(): none
         self.assertEqual(code, 2)
         self.assertIn("'ensures' of 'worker'", st[0])
 
-    def test_get_opaco_con_cotas_del_tipo(self):
+    def test_get_opaque_with_bounds_of_the_type(self):
         src = """
 leer(s: Shared(0..10)): Int
     ensures result >= 0 and result <= 10

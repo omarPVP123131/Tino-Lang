@@ -19,7 +19,7 @@ SPEC = os.path.join(REPO, "reference", "tino_spec.py")
 SUITE = os.path.join(HERE, "test_spec.py")
 
 # (nombre, [(texto_viejo, texto_nuevo), ...]) — cada ancla debe ser unica
-MUTACIONES = [
+MUTATIONS = [
     # ---- RFC 0003: reglas nuevas del interprete ----
     ("pila_sin_limite", [
         ("if DEPTH > 1000:", "if False:"),
@@ -214,36 +214,36 @@ MUTACIONES = [
 ]
 
 
-def construir(src_text, raiz):
-    os.makedirs(os.path.join(raiz, "reference"))
-    os.makedirs(os.path.join(raiz, "tests", "spec"))
-    with open(os.path.join(raiz, "reference", "tino_spec.py"), "w") as fh:
+def build_scaffold(src_text, root):
+    os.makedirs(os.path.join(root, "reference"))
+    os.makedirs(os.path.join(root, "tests", "spec"))
+    with open(os.path.join(root, "reference", "tino_spec.py"), "w") as fh:
         fh.write(src_text)
     # test_0007.py importa el verificador del espec (que importa el espec)
     shutil.copy(os.path.join(REPO, "reference", "tino_verifier.py"),
-                os.path.join(raiz, "reference", "tino_verifier.py"))
-    shutil.copy(SUITE, os.path.join(raiz, "pruebas", "spec", "test_spec.py"))
+                os.path.join(root, "reference", "tino_verifier.py"))
+    shutil.copy(SUITE, os.path.join(root, "pruebas", "spec", "test_spec.py"))
     t3 = os.path.join(HERE, "test_0003.py")
     if os.path.exists(t3):
-        shutil.copy(t3, os.path.join(raiz, "pruebas", "spec", "test_0003.py"))
+        shutil.copy(t3, os.path.join(root, "pruebas", "spec", "test_0003.py"))
     t4 = os.path.join(HERE, "test_0004.py")
     if os.path.exists(t4):
-        shutil.copy(t4, os.path.join(raiz, "pruebas", "spec", "test_0004.py"))
+        shutil.copy(t4, os.path.join(root, "pruebas", "spec", "test_0004.py"))
     t5 = os.path.join(HERE, "test_0005.py")
     if os.path.exists(t5):
-        shutil.copy(t5, os.path.join(raiz, "pruebas", "spec", "test_0005.py"))
+        shutil.copy(t5, os.path.join(root, "pruebas", "spec", "test_0005.py"))
     t7 = os.path.join(HERE, "test_0007.py")
     if os.path.exists(t7):
-        shutil.copy(t7, os.path.join(raiz, "pruebas", "spec", "test_0007.py"))
+        shutil.copy(t7, os.path.join(root, "pruebas", "spec", "test_0007.py"))
     t8 = os.path.join(HERE, "test_0008.py")
     if os.path.exists(t8):
-        shutil.copy(t8, os.path.join(raiz, "pruebas", "spec", "test_0008.py"))
-    return os.path.join(raiz, "pruebas", "spec", "test_spec.py")
+        shutil.copy(t8, os.path.join(root, "pruebas", "spec", "test_0008.py"))
+    return os.path.join(root, "pruebas", "spec", "test_spec.py")
 
 
-def correr_suite(src_text, raiz):
-    construir(src_text, raiz)
-    spec_dir = os.path.join(raiz, "tests", "spec")
+def run_suite(src_text, root):
+    build_scaffold(src_text, root)
+    spec_dir = os.path.join(root, "tests", "spec")
     p = subprocess.run(
         [sys.executable, "-m", "unittest", "test_spec", "test_0003", "test_0004",
          "test_0005", "test_0007", "test_0008"],
@@ -253,9 +253,9 @@ def correr_suite(src_text, raiz):
 
 def main():
     base = open(SPEC).read()
-    raiz = tempfile.mkdtemp(prefix="tino_mut_")
+    root = tempfile.mkdtemp(prefix="tino_mut_")
     try:
-        rc, err = correr_suite(base, os.path.join(raiz, "control"))
+        rc, err = run_suite(base, os.path.join(root, "control"))
         if rc != 0:
             print("CONTROL FALLO — el andamiaje no sirve:")
             print(err[-2000:])
@@ -263,25 +263,25 @@ def main():
         print("control (sin mutacion): PASA — la suite base esta verde "
               "en el arbol de prueba")
         muertos, vivos, rotos = [], [], []
-        for nombre, edits in MUTACIONES:
+        for name, edits in MUTATIONS:
             src = base
             for old, new in edits:
                 n = src.count(old)
                 if n != 1:
-                    rotos.append(f"{nombre} (ancla x{n})")
+                    rotos.append(f"{name} (ancla x{n})")
                     src = None
                     break
                 src = src.replace(old, new)
             if src is None:
                 continue
-            rc, err = correr_suite(src, os.path.join(raiz, nombre))
+            rc, err = run_suite(src, os.path.join(root, name))
             if rc != 0:
-                muertos.append(nombre)
-                print(f"  {nombre}: MUERTO")
+                muertos.append(name)
+                print(f"  {name}: MUERTO")
             else:
-                vivos.append(nombre)
-                print(f"  {nombre}: VIVO — la suite NO lo detecto")
-        print(f"\nmutantes: {len(MUTACIONES)} | muertos: {len(muertos)} | "
+                vivos.append(name)
+                print(f"  {name}: VIVO — la suite NO lo detecto")
+        print(f"\nmutantes: {len(MUTATIONS)} | muertos: {len(muertos)} | "
               f"vivos: {len(vivos)} | anclas rotas: {len(rotos)}")
         if rotos:
             print("anclas rotas:", ", ".join(rotos))
@@ -292,7 +292,7 @@ def main():
         print("todos muertos: la suite tiene dientes (criterio 7 del RFC 0002)")
         return 0
     finally:
-        shutil.rmtree(raiz, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

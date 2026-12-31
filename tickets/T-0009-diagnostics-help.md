@@ -36,5 +36,5 @@ que colapsa la racha de espacios del help de captura. Ambos stderr
 completos byte-idénticos al espec.
 
 Pruebas: `tests/spec/test_regression_rust.py::
-TestDiagnosticosCompletos` (compara stderr entero, no solo la primera
+TestDiagnosticsComplete` (compara stderr entero, no solo la primera
 línea).

@@ -158,12 +158,12 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
 /// ¿Union numerica imprimible? Miembros (tras desplegar) todos
 /// Int/Range/Real/none; `T or none` vale si T es imprimible.
 fn numeric_union_printable(t: &Ty, aliases: &Aliases) -> bool {
-    fn miembros(t: &Ty, aliases: &Aliases) -> bool {
+    fn members(t: &Ty, aliases: &Aliases) -> bool {
         match resolve(t, aliases) {
             Ty::Union(a, b) | Ty::Inter(a, b) => {
-                miembros(&a, aliases) && miembros(&b, aliases)
+                members(&a, aliases) && members(&b, aliases)
             }
-            Ty::Where { base, .. } => miembros(&base, aliases),
+            Ty::Where { base, .. } => members(&base, aliases),
             Ty::Base(b) => matches!(b.as_str(), "Int" | "Real"),
             Ty::Range { .. } | Ty::None_ => true,
             other => printable_arg(&other, aliases),
@@ -174,11 +174,11 @@ fn numeric_union_printable(t: &Ty, aliases: &Aliases) -> bool {
             let a_none = matches!(a.as_ref(), Ty::None_);
             let b_none = matches!(b.as_ref(), Ty::None_);
             if a_none && !b_none {
-                printable_arg(&b, aliases) || miembros(&b, aliases)
+                printable_arg(&b, aliases) || members(&b, aliases)
             } else if b_none && !a_none {
-                printable_arg(&a, aliases) || miembros(&a, aliases)
+                printable_arg(&a, aliases) || members(&a, aliases)
             } else {
-                miembros(&a, aliases) && miembros(&b, aliases)
+                members(&a, aliases) && members(&b, aliases)
             }
         }
         _ => false,

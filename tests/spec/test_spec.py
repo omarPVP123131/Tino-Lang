@@ -15,16 +15,16 @@ def run(src):
 
 
 class TestRFC0002(unittest.TestCase):
-    def test_aritmetica_basica(self):
+    def test_arithmetic_basic(self):
         res, st, rt, code = run("1 + 2 * 3")
         self.assertEqual(code, 0)
         self.assertEqual(res, ["7"])
 
-    def test_precedencia_y_parentesis(self):
+    def test_precedence_and_parentheses(self):
         res, st, rt, code = run("(1 + 2) * 3")
         self.assertEqual(res, ["9"])
 
-    def test_limites_de_rango(self):
+    def test_limits_of_range(self):
         src = "0 in 0..150\n150 in 0..150\n151 in 0..150"
         res, st, rt, code = run(src)
         self.assertEqual(code, 0, (st, rt))
@@ -36,7 +36,7 @@ class TestRFC0002(unittest.TestCase):
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["true", "false"])
 
-    def test_texto_concat(self):
+    def test_text_concat(self):
         res, st, rt, code = run('"hola" + " mundo"')
         self.assertEqual(res, ['"hola mundo"'])
 
@@ -44,29 +44,29 @@ class TestRFC0002(unittest.TestCase):
         res, st, rt, code = run("true and false or not false")
         self.assertEqual(res, ["true"])
 
-    def test_desigualdad(self):
+    def test_inequality(self):
         res, st, rt, code = run("3 <> 4")
         self.assertEqual(res, ["true"])
 
-    def test_simbolo_igual_no(self):
+    def test_symbol_equal_not(self):
         res, st, rt, code = run("3 != 4")
         self.assertEqual(code, 2)
         self.assertIn('unknown symbol "!="', st[0])
         self.assertIn('"<>"', st[0])
 
-    def test_rango_como_tipo(self):
+    def test_range_as_type(self):
         res, st, rt, code = run("30 in 0..150")
         self.assertEqual(res, ["true"])
         res, st, rt, code = run("300 in 0..150")
         self.assertEqual(res, ["false"])
 
-    def test_comprension_where(self):
+    def test_comprehension_where(self):
         src = "Even = n: Int where n % 2 == 0\n4 in Even\n5 in Even"
         res, st, rt, code = run(src)
         self.assertEqual(code, 0)
         self.assertEqual(res, ["true", "false"])
 
-    def test_union_de_variantes(self):
+    def test_union_of_variants(self):
         # un atomo vale solo si aparece en alguna union; Rojo existe en Extra
         src = ("Color = Red | Verde | Azul\nExtra = Red | Rojo\n"
                "Red in Color\nVerde in Color\nRojo in Color")
@@ -74,11 +74,11 @@ class TestRFC0002(unittest.TestCase):
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["true", "true", "false"])
 
-    def test_nada_optional(self):
+    def test_nothing_optional(self):
         res, st, rt, code = run("none")
         self.assertEqual(res, ["none"])
 
-    def test_mapa_ausencia_y_respaldo(self):
+    def test_map_absence_and_fallback(self):
         src = 'm = ["ana": 10]\nm["luis"]\nm["luis"] or 0\nm["ana"]'
         # sin asignacion en el 0002: mapa literal directo
         src = '["ana": 10]["luis"]\n["ana": 10]["luis"] or 0\n["ana": 10]["ana"]'
@@ -86,68 +86,68 @@ class TestRFC0002(unittest.TestCase):
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["none", "0", "10"])
 
-    def test_indice_de_lista_ok(self):
+    def test_index_of_list_ok(self):
         res, st, rt, code = run("[10, 20, 30][1]")
         self.assertEqual(res, ["20"])
 
-    def test_indice_fuera_de_rango(self):
+    def test_index_outside_of_range(self):
         res, st, rt, code = run("[1, 2, 3][7]")
         self.assertEqual(code, 1)
         self.assertIn("index 7 out of range for list of length 3 (line 1)", rt[0])
 
-    def test_indice_negativo(self):
+    def test_index_negative(self):
         res, st, rt, code = run("[10, 20, 30][-1]")
         self.assertEqual(res, ["30"])
 
-    def test_desborde_entero(self):
+    def test_overflow_integer(self):
         # 100+100: los literales [100,100] caben en Int8; 200 no cabe (seccion 9)
         res, st, rt, code = run("100 + 100")
         self.assertEqual(code, 1, (st, rt))
         self.assertIn("overflow: 100 + 100 does not fit Int8", rt[0])
 
-    def test_division_entre_cero(self):
+    def test_division_between_zero(self):
         res, st, rt, code = run("1 / 0")
         self.assertEqual(code, 1)
         self.assertIn("division by zero (line 1)", rt[0])
 
-    def test_real_inf_es_definido(self):
+    def test_real_inf_is_defined(self):
         res, st, rt, code = run("1.0 / 0.0")
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["inf"])
 
-    def test_estructura_constructor(self):
+    def test_struct_constructor(self):
         src = "Punto = (x: Real, y: Real)\nPunto(x: 1.5, y: 2.5)"
         res, st, rt, code = run(src)
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["Punto(x: 1.5, y: 2.5)"])
 
-    def test_estructura_campo(self):
+    def test_struct_field(self):
         src = "Punto = (x: Real, y: Real)\nPunto(x: 1.5, y: 2.5).x"
         res, st, rt, code = run(src)
         self.assertEqual(res, ["1.5"])
 
-    def test_garde_en_predicado(self):
+    def test_guard_in_predicate(self):
         # [3,3] no se puede demostrar dentro de Even -> guarda en ejecucion (Check)
         src = "Even = n: Int where n % 2 == 0\nC = (a: Even)\nC(a: 3)"
         res, st, rt, code = run(src)
         self.assertEqual(code, 1, (st, rt))
         self.assertIn("value 3 does not fit Even", rt[0])
 
-    def test_constante_fuera_de_rango_es_estatico(self):
+    def test_constant_outside_of_range_is_static(self):
         # la seccion 7: constante fuera de rango constante la mata el demostrador
         src = "Age = 0..150\nC = (a: Age)\nC(a: 300)"
         res, st, rt, code = run(src)
         self.assertEqual(code, 2, (st, rt))
         self.assertIn("cannot be a value of Age", st[0])
 
-    def test_disjuntos_error_estatico(self):
+    def test_disjoint_error_static(self):
         src = 'Age = 0..150\nC = (a: Age)\nC(a: "hola")'
         res, st, rt, code = run(src)
         self.assertEqual(code, 2)
         self.assertIn("cannot be a value of Age", st[0])
         self.assertIn("share no value", st[0])
 
-    def test_reservadas_0003(self):
+    def test_reserved_0003(self):
         # 0002 §1: las 16 palabras del 0001 §3 se reservan ya
         for w in ("if", "each", "while", "loop", "return", "stop", "skip",
                   "change", "cases", "other", "else"):
@@ -156,23 +156,23 @@ class TestRFC0002(unittest.TestCase):
             self.assertEqual(len(st), 1, w)
             self.assertIn(f"'{w}' is a reserved name", st[0])
 
-    def test_reservada_como_nombre(self):
+    def test_reserved_as_name(self):
         res, st, rt, code = run("true = Int")
         self.assertEqual(code, 2)
         self.assertIn("'true' is a reserved name", st[0])
 
-    def test_identificador_no_ascii(self):
+    def test_identifier_not_ascii(self):
         res, st, rt, code = run("edad\u00e1 = 3")
         self.assertEqual(code, 2)
         self.assertIn("identifiers must be ASCII", st[0])
 
-    def test_varios_errores_en_una_corrida(self):
+    def test_several_errors_in_a_run(self):
         src = "1 + true\n\"a\" - 1\nfalse + 1"
         res, st, rt, code = run(src)
         self.assertEqual(code, 2)
         self.assertGreaterEqual(len(st), 3, st)
 
-    def test_tamano_probado(self):
+    def test_size_proven(self):
         aliases = {}
         age = {"k": "range", "lo": 0, "hi": 150, "closed": True}
         bits, name, lo, hi, _ = tino_spec.choose_size(age, aliases)
@@ -180,32 +180,32 @@ class TestRFC0002(unittest.TestCase):
         big = {"k": "range", "lo": -10**12, "hi": 10**12, "closed": True}
         self.assertEqual(tino_spec.choose_size(big, aliases)[1], "Int64")
 
-    def test_utf8_invalido_en_fuente(self):
+    def test_utf8_invalid_in_source(self):
         res, st, rt, code = run(b'# comentario\n"x" + \xff\n')
         self.assertEqual(code, 2)
         self.assertIn("not valid UTF-8", st[0])
 
-    def test_larga_lista(self):
+    def test_long_list(self):
         src = "[" + ", ".join(str(i) for i in range(50)) + "].len"
         res, st, rt, code = run(src)
         self.assertEqual(res, ["50"])
 
-    def test_union_como_tipo_de_lista(self):
+    def test_union_as_type_of_list(self):
         src = 'Color = Red | Verde\n[Red, Verde, Red].len'
         res, st, rt, code = run(src)
         self.assertEqual(code, 0, (st, rt))
         self.assertEqual(res, ["3"])
 
-    def test_atomos_como_valores(self):
+    def test_atoms_as_values(self):
         src = "Color = Red | Verde\nRed"
         res, st, rt, code = run(src)
         self.assertEqual(res, ["Red"])
 
-    def test_comparacion_de_texto(self):
+    def test_comparison_of_text(self):
         res, st, rt, code = run('"a" < "b"')
         self.assertEqual(res, ["true"])
 
-    def test_entero_en_real(self):
+    def test_integer_in_real(self):
         # incrustacion Int -> Real (seccion 5)
         res, st, rt, code = run("1 + 2.5")
         self.assertEqual(res, ["3.5"])

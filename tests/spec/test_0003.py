@@ -15,7 +15,7 @@ def run(src):
     return tino_spec.run_source(src, "prog.tino")
 
 
-class TestFunciones(unittest.TestCase):
+class TestFunctions(unittest.TestCase):
     def test_recursion(self):
         res, st, rt, code = run("""
 main()
@@ -29,7 +29,7 @@ fact(n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["3628800"]))
 
-    def test_referencia_hacia_adelante(self):
+    def test_forward_reference(self):
         res, st, rt, code = run("""
 main()
     print(a())
@@ -42,7 +42,7 @@ b(): Int
 """)
         self.assertEqual((code, res), (0, ["7"]))
 
-    def test_retorno_por_ultimo_valor(self):
+    def test_return_by_last_value(self):
         res, st, rt, code = run("""
 main()
     print(doble(4))
@@ -52,7 +52,7 @@ doble(n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["8"]))
 
-    def test_return_explicito(self):
+    def test_return_explicit(self):
         res, st, rt, code = run("""
 main()
     print(signo(-5))
@@ -66,7 +66,7 @@ signo(n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["-1"]))
 
-    def test_retorno_subconjunto_demostrado(self):
+    def test_return_subset_proven(self):
         res, st, rt, code = run("""
 Age = 0..150
 main()
@@ -77,7 +77,7 @@ edad(): Age
 """)
         self.assertEqual((code, res), (0, ["30"]))
 
-    def test_retorno_subconjunto_con_guarda(self):
+    def test_return_subset_with_guard(self):
         # no demostrable en estatico: la guarda falla al correr (0002 s6)
         res, st, rt, code = run("""
 Age = 0..150
@@ -91,7 +91,7 @@ edad(): Age
         self.assertEqual(code, 1)
         self.assertIn("value 300 does not fit Age", rt[0])
 
-    def test_retorno_no_cabe_es_error_estatico(self):
+    def test_return_not_fits_is_error_static(self):
         res, st, rt, code = run("""
 Age = 0..150
 main()
@@ -103,7 +103,7 @@ edad(): Age
         self.assertEqual(code, 2)
         self.assertIn("300..300 cannot be a value of Age", st[0])
 
-    def test_si_sin_else_como_ultimo_no_compila(self):
+    def test_if_without_else_as_last_not_compiles(self):
         res, st, rt, code = run("""
 main()
     print(f())
@@ -115,7 +115,7 @@ f(): Int
         self.assertEqual(code, 2)
         self.assertIn("none cannot be a value of Int", st[0])
 
-    def test_main_sin_argumentos(self):
+    def test_main_without_arguments(self):
         res, st, rt, code = run("""
 main(x: Int)
     print(x)
@@ -123,7 +123,7 @@ main(x: Int)
         self.assertEqual(code, 2)
         self.assertIn("main must take no arguments", st[0])
 
-    def test_main_retorna_none(self):
+    def test_main_returns_none(self):
         res, st, rt, code = run("""
 main(): Int
     1
@@ -131,7 +131,7 @@ main(): Int
         self.assertEqual(code, 2)
         self.assertIn("main must return none", st[0])
 
-    def test_funcion_duplicada(self):
+    def test_function_duplicated(self):
         res, st, rt, code = run("""
 f(): Int
     1
@@ -143,7 +143,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("function 'f' is already defined", st[0])
 
-    def test_aridad(self):
+    def test_arity(self):
         res, st, rt, code = run("""
 main()
     print(f(1, 2, 3))
@@ -155,7 +155,7 @@ f(a: Int, b: Int): Int
         self.assertIn(
             "wrong number of arguments for 'f': expected 2, found 3", st[0])
 
-    def test_no_se_puede_llamar_a_un_valor(self):
+    def test_cannot_call_to_a_value(self):
         res, st, rt, code = run("""
 main()
     x = 3
@@ -164,7 +164,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("cannot call a value of type Int", st[0])
 
-    def test_funciones_no_se_comparan(self):
+    def test_functions_not_itself_compare(self):
         res, st, rt, code = run("""
 main()
     print(f == f)
@@ -175,7 +175,7 @@ f(): Int
         self.assertEqual(code, 2)
         self.assertIn("functions cannot be compared", st[0])
 
-    def test_funcion_anidada_no(self):
+    def test_no_nested_function(self):
         res, st, rt, code = run("""
 main()
     g(): Int
@@ -184,7 +184,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("nested function declarations are not allowed", st[0])
 
-    def test_declaracion_en_nivel_superior(self):
+    def test_declaration_in_level_upper(self):
         res, st, rt, code = run("""
 x: Int = 3
 main()
@@ -193,7 +193,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("variable declaration outside of a function", st[0])
 
-    def test_programa_con_main_y_expresiones(self):
+    def test_program_with_main_and_expressions(self):
         res, st, rt, code = run("""
 main()
     print(1)
@@ -205,7 +205,7 @@ main()
 
 
 class TestChange(unittest.TestCase):
-    def test_escritura_que_vuelve(self):
+    def test_writing_that_returns(self):
         res, st, rt, code = run("""
 main()
     n = 5
@@ -218,7 +218,7 @@ inc(change n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["6"]))
 
-    def test_sin_change_no_vuelve(self):
+    def test_without_change_does_not_return(self):
         # el permiso se concede en la firma Y en la llamada: sin el
         # 'change' de la llamada la escritura no vuelve al llamador
         res, st, rt, code = run("""
@@ -233,7 +233,7 @@ inc(change n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["5"]))
 
-    def test_parametro_inmutable(self):
+    def test_parameter_immutable(self):
         res, st, rt, code = run("""
 main()
     print(f(1))
@@ -246,7 +246,7 @@ f(x: Int): Int
         self.assertIn("cannot assign to immutable parameter 'x'", st[0])
         self.assertIn("declare it as 'change x: T'", st[0])
 
-    def test_argumento_change_no_variable(self):
+    def test_argument_change_not_variable(self):
         res, st, rt, code = run("""
 main()
     f(change 3)
@@ -257,7 +257,7 @@ f(change a: Int): Int
         self.assertEqual(code, 2)
         self.assertIn("'change' argument must be a variable", st[0])
 
-    def test_change_dos_veces(self):
+    def test_change_two_times(self):
         res, st, rt, code = run("""
 main()
     n = 1
@@ -269,7 +269,7 @@ f(change a: Int, change b: Int): Int
         self.assertEqual(code, 2)
         self.assertIn("variable 'n' passed with 'change' twice", st[0])
 
-    def test_variable_de_bucle_inmutable(self):
+    def test_variable_of_loop_immutable(self):
         res, st, rt, code = run("""
 main()
     each x in [1, 2]
@@ -278,7 +278,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("cannot assign to loop variable 'x'", st[0])
 
-    def test_change_a_parametro_sin_change(self):
+    def test_change_to_parameter_without_change(self):
         res, st, rt, code = run("""
 main()
     n = 1
@@ -292,7 +292,7 @@ f(a: Int): Int
             "cannot pass 'change' to parameter 'a': it is not declared "
             "with 'change'", st[0])
 
-    def test_change_sobre_variable_inmutable_del_llamador(self):
+    def test_change_on_variable_immutable_of_the_caller(self):
         res, st, rt, code = run("""
 main()
     g(1)
@@ -308,7 +308,7 @@ f(change a: Int)
 
 
 class TestControl(unittest.TestCase):
-    def test_each_con_stop_y_skip(self):
+    def test_each_with_stop_and_skip(self):
         res, st, rt, code = run("""
 main()
     total = 0
@@ -332,7 +332,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["3"]))
 
-    def test_loop_con_stop(self):
+    def test_loop_with_stop(self):
         res, st, rt, code = run("""
 main()
     i = 0
@@ -344,7 +344,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["5"]))
 
-    def test_stop_y_skip_anidados(self):
+    def test_stop_and_skip_nested(self):
         res, st, rt, code = run("""
 main()
     out = 0
@@ -360,7 +360,7 @@ main()
         # stop sale del bucle mas interno: 1 (x=1) + 0 (x=2 corta) = 1
         self.assertEqual((code, res), (0, ["1"]))
 
-    def test_stop_fuera_de_bucle(self):
+    def test_stop_outside_of_loop(self):
         res, st, rt, code = run("""
 main()
     stop
@@ -368,14 +368,14 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("'stop' outside of a loop", st[0])
 
-    def test_return_fuera_de_funcion(self):
+    def test_return_outside_of_function(self):
         res, st, rt, code = run("""
 return 1
 """)
         self.assertEqual(code, 2)
         self.assertIn("'return' outside of a function", st[0])
 
-    def test_if_valor(self):
+    def test_if_value(self):
         res, st, rt, code = run("""
 main()
     ages = [10, 20]
@@ -387,7 +387,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["2"]))
 
-    def test_if_valor_sin_else(self):
+    def test_if_value_without_else(self):
         res, st, rt, code = run("""
 main()
     r = if 1 == 1
@@ -396,7 +396,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("needs an 'else' branch", st[0])
 
-    def test_condicion_no_bool(self):
+    def test_condition_not_bool(self):
         res, st, rt, code = run("""
 main()
     if 3
@@ -405,7 +405,7 @@ main()
         self.assertEqual(code, 2)
         self.assertIn("'if' needs a Bool condition", st[0])
 
-    def test_cada_sentencia_en_su_linea(self):
+    def test_each_statement_in_its_line(self):
         res, st, rt, code = run("""
 main()
     x = 1 y = 2
@@ -415,7 +415,7 @@ main()
 
 
 class TestCases(unittest.TestCase):
-    def test_variantes(self):
+    def test_variants(self):
         res, st, rt, code = run("""
 Color = Red | Blue | Green
 main()
@@ -434,7 +434,7 @@ m(c: Color): Text
 """)
         self.assertEqual((code, res), (0, ['"r"', '"b"', '"g"']))
 
-    def test_bool_sin_other(self):
+    def test_bool_without_other(self):
         res, st, rt, code = run("""
 main()
     print(t(true))
@@ -449,7 +449,7 @@ t(b: Bool): Text
 """)
         self.assertEqual((code, res), (0, ['"si"', '"no"']))
 
-    def test_int_con_other(self):
+    def test_int_with_other(self):
         res, st, rt, code = run("""
 main()
     print(n(1))
@@ -464,7 +464,7 @@ n(x: Int): Text
 """)
         self.assertEqual((code, res), (0, ['"uno"', '"otro"']))
 
-    def test_falta_variante(self):
+    def test_missing_variant(self):
         res, st, rt, code = run("""
 Color = Red | Blue
 main()
@@ -479,7 +479,7 @@ m(c: Color): Text
         self.assertIn("cases does not cover 'Color'", st[0])
         self.assertIn("missing: Blue", st[0])
 
-    def test_int_sin_other(self):
+    def test_int_without_other(self):
         res, st, rt, code = run("""
 main()
     print(n(1))
@@ -492,7 +492,7 @@ n(x: Int): Text
         self.assertEqual(code, 2)
         self.assertIn("cases on Int needs 'other'", st[0])
 
-    def test_case_duplicado(self):
+    def test_case_duplicated(self):
         res, st, rt, code = run("""
 Color = Red | Blue
 main()
@@ -510,7 +510,7 @@ m(c: Color): Text
         self.assertEqual(code, 2)
         self.assertIn("duplicate case 'Red'", st[0])
 
-    def test_patron_fuera_de_tipo(self):
+    def test_pattern_outside_of_type(self):
         res, st, rt, code = run("""
 Color = Red | Blue
 main()
@@ -526,7 +526,7 @@ m(c: Color): Text
         self.assertEqual(code, 2)
         self.assertIn("cannot be a value of Color", st[0])
 
-    def test_patron_local_no_es_literal(self):
+    def test_pattern_local_not_is_literal(self):
         res, st, rt, code = run("""
 main()
     print(m(1))
@@ -544,7 +544,7 @@ m(v: Int): Text
 
 
 class TestPrint(unittest.TestCase):
-    def test_todas_las_formas(self):
+    def test_all_the_forms(self):
         res, st, rt, code = run("""
 Color = Red | Blue
 P = (x: Int, y: Int)
@@ -558,14 +558,14 @@ main()
             '1 2.5 true false "hola" b"\\x00\\xff" none [1, 2] [1: "a"] '
             'P(x: 1, y: 2) Red')
 
-    def test_print_sin_argumentos(self):
+    def test_print_without_arguments(self):
         res, st, rt, code = run("""
 main()
     print()
 """)
         self.assertEqual((code, res), (0, [""]))
 
-    def test_no_se_puede_imprimir_funcion(self):
+    def test_cannot_print_function(self):
         res, st, rt, code = run("""
 main()
     print(f)
@@ -576,7 +576,7 @@ f(): Int
         self.assertEqual(code, 2)
         self.assertIn("cannot print a function", st[0])
 
-    def test_print_sombreado_por_funcion(self):
+    def test_print_shadowed_by_function(self):
         # 'print' se puede definir: manda la definicion del usuario
         # (el builtin no imprime nada, por eso stdout queda vacio)
         res, st, rt, code = run("""
@@ -589,8 +589,8 @@ print(n: Int): none
         self.assertEqual((code, res), (0, []))
 
 
-class TestAnonimas(unittest.TestCase):
-    def test_literal_y_llamada(self):
+class TestAnonymous(unittest.TestCase):
+    def test_literal_and_call(self):
         res, st, rt, code = run("""
 main()
     doble = (n: Int): Int
@@ -599,7 +599,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["42"]))
 
-    def test_captura_por_copia(self):
+    def test_capture_by_copy(self):
         res, st, rt, code = run("""
 main()
     x = 1
@@ -611,7 +611,7 @@ main()
         # cambio posterior a la original no afecta al literal
         self.assertEqual((code, res), (0, ["1"]))
 
-    def test_recursion_del_literal(self):
+    def test_recursion_of_the_literal(self):
         res, st, rt, code = run("""
 main()
     fact = (n: Int): Int
@@ -623,7 +623,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["120"]))
 
-    def test_literal_como_valor(self):
+    def test_literal_as_value(self):
         res, st, rt, code = run("""
 main()
     f1 = (): Int
@@ -635,7 +635,7 @@ main()
 """)
         self.assertEqual((code, res), (0, ["2"]))
 
-    def test_no_se_puede_comparar_literal(self):
+    def test_cannot_compare_literal(self):
         res, st, rt, code = run("""
 main()
     f = (): Int
@@ -646,8 +646,8 @@ main()
         self.assertIn("functions cannot be compared", st[0])
 
 
-class TestPila(unittest.TestCase):
-    def test_999_no_falla(self):
+class TestStack(unittest.TestCase):
+    def test_999_not_fails(self):
         res, st, rt, code = run("""
 main()
     print(d(999))
@@ -660,7 +660,7 @@ d(n: Int): Int
 """)
         self.assertEqual((code, res), (0, ["0"]))
 
-    def test_1000_falla_con_mensaje(self):
+    def test_1000_fails_with_message(self):
         res, st, rt, code = run("""
 main()
     print(d(1000))
@@ -675,14 +675,14 @@ d(n: Int): Int
         self.assertEqual(rt[0], "error: call stack overflow (line 9)")
 
 
-class TestRegresion0002(unittest.TestCase):
+class TestRegression0002(unittest.TestCase):
     """Los 27 programas del corpus y la suite 0002 siguen intactos."""
 
-    def test_fragmento_sigue_funcionando(self):
+    def test_fragment_still_working(self):
         res, st, rt, code = run("1 + 2 * 3")
         self.assertEqual((code, res), (0, ["7"]))
 
-    def test_tipos_sigue_funcionando(self):
+    def test_types_still_working(self):
         res, st, rt, code = run("Age = 0..150\n30 in Age")
         self.assertEqual((code, res), (0, ["true"]))
 

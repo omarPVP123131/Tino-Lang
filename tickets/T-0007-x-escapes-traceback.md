@@ -31,6 +31,6 @@ main(): none
 Commit `5d46a4c`: validación de los dos dígitos hexadecimales en el
 lexer del espec, con el mismo mensaje y posición que el compilado.
 
-Pruebas: `tests/spec/test_regression.py::TestEscapeBytesInvalido` y
+Pruebas: `tests/spec/test_regression.py::TestEscapeBytesInvalid` y
 paridad completa de stderr en
-`tests/spec/test_regression_rust.py::TestDiagnosticosCompletos`.
+`tests/spec/test_regression_rust.py::TestDiagnosticsComplete`.

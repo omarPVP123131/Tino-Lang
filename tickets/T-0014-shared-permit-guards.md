@@ -36,5 +36,5 @@ disjuntos en ambos sentidos no pasa; en el resto desreferencia
 (`<shared>`), también para `Permit`. Cubre declaración, asignación,
 argumento, retorno y `permit(...)`.
 
-Pruebas: `test_regression_rust.py::TestSharedGuardas` (diez casos con
+Pruebas: `test_regression_rust.py::TestSharedGuards` (diez casos con
 paridad completa de rc/stdout/stderr).
