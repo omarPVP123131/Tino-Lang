@@ -2063,5 +2063,243 @@ class TestNumericUnionsT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestExactCompareT0026(RustBase):
+    """T-0026 (auditoria): las comparaciones numericas son EXACTAS
+    como las del espec (semantica de Python): con ambas formas
+    enteras comparan como enteros y la mezcla entero/float no
+    redondea el entero (9007199254740993 > 9007199254740992.0
+    es true); la igualdad con alguna forma float promociona a
+    float. El writeback de `change` lleva el tag de vuelta. Lo
+    que aun no viaja con tag (payloads de canal, claves de mapa
+    con forma Real, change sobre capturas) es rc 2 honesto."""
+
+    PARITY = {
+        "orden_var_entero": (
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    print(x > 9007199254740992)\n"
+            "    print(x >= 9007199254740993)\n"
+            "    print(x <= 9007199254740992)\n"
+            "    print(x == 9007199254740992)\n"
+            "    print(x <> 9007199254740992)\n"
+        ),
+        "orden_var_float": (
+            "main(): none\n"
+            "    x: Real = 9007199254740992.0\n"
+            "    print(x > 9007199254740992)\n"
+            "    print(x == 9007199254740992)\n"
+            "    print(x < 9007199254740993)\n"
+            "    print(x >= 9007199254740992.0)\n"
+        ),
+        "orden_param": (
+            "f(v: Real): Bool\n"
+            "    return v > 9007199254740992\n"
+            "main(): none\n"
+            "    print(f(9007199254740993))\n"
+            "    print(f(9007199254740992.0))\n"
+            "    print(f(9007199254740991))\n"
+        ),
+        "orden_literales": (
+            "main(): none\n"
+            "    print(9007199254740993 > 9007199254740992.0)\n"
+            "    print(9007199254740993 == 9007199254740992.0)\n"
+            "    print(9007199254740993 <> 9007199254740992.0)\n"
+            "    print(3 > 2.5)\n"
+            "    print(-3 < -2.5)\n"
+        ),
+        "orden_var_var": (
+            "main(): none\n"
+            "    a: Real = 9007199254740993\n"
+            "    b: Real = 9007199254740992\n"
+            "    print(a > b)\n"
+            "    print(a == b)\n"
+            "    print(b < a)\n"
+            "    print(a >= b)\n"
+        ),
+        "orden_var_none": (
+            "main(): none\n"
+            "    x: Real | none = 9007199254740993\n"
+            "    print(x > 9007199254740992)\n"
+            "    print(x == 9007199254740992.0)\n"
+        ),
+        "orden_negativos": (
+            "main(): none\n"
+            "    x: Real = -9007199254740993\n"
+            "    print(x < -9007199254740992)\n"
+            "    print(x == -9007199254740992.0)\n"
+            "    print(x < -9007199254740992.0)\n"
+            "    print(-x > 9007199254740992)\n"
+        ),
+        "orden_borde_i64": (
+            "main(): none\n"
+            "    x: Real = 9223372036854775807\n"
+            "    print(x > 9223372036854775807.0)\n"
+            "    print(x < 9223372036854775808.0)\n"
+            "    print(x == 9223372036854775807.0)\n"
+        ),
+        "orden_union": (
+            "main(): none\n"
+            "    x: Int | Real = 9007199254740993\n"
+            "    print(x > 9007199254740992)\n"
+            "    print(x == 9007199254740992)\n"
+            "    print(x == 9007199254740992.0)\n"
+        ),
+        "igualdad_promocion": (
+            "main(): none\n"
+            "    x: Real = 2\n"
+            "    print(x == 2.0)\n"
+            "    print(x == 2)\n"
+            "    y: Real = 0.0\n"
+            "    print(y == 0)\n"
+            "    print(y >= 0.0)\n"
+            "    print(y < 1)\n"
+        ),
+        "orden_indexada": (
+            "main(): none\n"
+            "    xs: [Real] = [9007199254740993]\n"
+            "    print(xs[0] > 9007199254740992)\n"
+            "    print(xs[0] == 9007199254740992)\n"
+            "    print(xs[0] == 9007199254740992.0)\n"
+        ),
+        "orden_campo": (
+            "P = (x: Real)\n"
+            "main(): none\n"
+            "    a = P(x: 9007199254740993)\n"
+            "    print(a.x > 9007199254740992)\n"
+            "    print(a.x == 9007199254740992)\n"
+            "    print(a.x == 9007199254740992.0)\n"
+        ),
+        "orden_llamada": (
+            "f(): Real\n"
+            "    return 9007199254740993\n"
+            "main(): none\n"
+            "    print(f() > 9007199254740992)\n"
+            "    print(f() == 9007199254740992)\n"
+            "    print(f() == 9007199254740992.0)\n"
+        ),
+        "orden_cada": (
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    each v in [x]\n"
+            "        print(v > 9007199254740992)\n"
+            "        print(v == 9007199254740992)\n"
+        ),
+        "orden_operando_bin": (
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    print((x + 1) > 9007199254740993)\n"
+            "    print((x + 0.5) > 9007199254740992.0)\n"
+        ),
+        "change_tag": (
+            "inc(change x: Real): none\n"
+            "    x = 0.0\n"
+            "main(): none\n"
+            "    v: Real = 9007199254740993\n"
+            "    inc(change v)\n"
+            "    print(v)\n"
+        ),
+        "change_tag_arit": (
+            "inc1(change x: Real): none\n"
+            "    x = x + 1.0\n"
+            "main(): none\n"
+            "    v: Real = 9007199254740993\n"
+            "    inc1(change v)\n"
+            "    print(v)\n"
+        ),
+        "change_union": (
+            "inc(change x: Real): none\n"
+            "    x = 0.0\n"
+            "main(): none\n"
+            "    v: Int | Real = 9007199254740993\n"
+            "    inc(change v)\n"
+            "    print(v)\n"
+        ),
+        "change_retorno": (
+            "lee(change x: Real): Real\n"
+            "    return x\n"
+            "main(): none\n"
+            "    v: Real = 9007199254740993\n"
+            "    print(lee(change v))\n"
+            "    print(v)\n"
+        ),
+        "where_r9": (
+            "Pos = x: Real where x > 0.0\n"
+            "main(): none\n"
+            "    y: Pos = 1.5\n"
+            "    print(y)\n"
+            "    ys: [Pos] = [1.5, 2]\n"
+            "    print(ys)\n"
+        ),
+        "where_rechaza": (
+            "Big = x: Real where x > 2.0\n"
+            "main(): none\n"
+            "    y: Big = 1.5\n"
+            "    print(y)\n"
+        ),
+    }
+
+    HONEST = {
+        "chan_real": (
+            "main(): none\n"
+            "    c: Chan(Real) = channel(1)\n"
+            "    send(c, 0.0)\n"
+            "    print(recv(c))\n"
+        ),
+        "chan_union": (
+            "main(): none\n"
+            "    c: Chan(Int | Real) = channel(1)\n"
+            "    send(c, 0.0)\n"
+            "    print(recv(c))\n"
+        ),
+        "chan_presencia": (
+            "emisor(c: Chan(Int | none), v: Int | none): none\n"
+            "    send(c, v)\n"
+            "main(): none\n"
+            "    c: Chan(Int | none) = channel(1)\n"
+            "    spawn emisor(c, 5)\n"
+            "    spawn emisor(c, none)\n"
+            "    print(recv(c))\n"
+            "    print(recv(c))\n"
+        ),
+        "mapa_clave_real": (
+            "main(): none\n"
+            "    m: [Real: Int] = [0.0: 1, 1.5: 2]\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_union": (
+            "main(): none\n"
+            "    m: [Int | Real: Text] = [0.0: \"a\"]\n"
+            "    print(m)\n"
+        ),
+        "change_captura": (
+            "inc(change x: Real): none\n"
+            "    x = 0.0\n"
+            "main(): none\n"
+            "    v: Real = 9007199254740993\n"
+            "    g = (): none\n"
+            "        inc(change v)\n"
+            "    g()\n"
+            "    print(v)\n"
+        ),
+    }
+
+    def test_exact_compare_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_exact_compare_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

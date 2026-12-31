@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **375 tests** (sin warnings en los crates de Rust);
+- Suite verde: **377 tests** (sin warnings en los crates de Rust);
   corpus oracle 89/89.
 - Cerrados: T-0001 a T-0025 y T-0027/T-0029/T-0030. Abiertos:
   T-0026 (tags de `Real`, ver abajo) y T-0028 (igualdad dinámica).
@@ -43,13 +43,16 @@ limitación declarada y el cambio de semántica numérica.
   directo).
 - [x] *Fase 1 — tags de `Real`*: valor etiquetado en contenedores,
   parámetros, retornos y structs (fat `d91a952`..`cf99e05`); la
-  igualdad numérica discrimina por tag. Quedan residuos de T-0026
-  abiertos en su ticket (sin salida falsa: rc 2 honesto). 
+  igualdad numérica discrimina por tag. Auditoría 2026-12-31:
+  los cinco clusters de salida falsa cerrados con regresión
+  (`TestExactCompareT0026`); quedan residuos honestos rc 2 en su
+  ticket y la frontera >= 2^53 en predicados `where`.
 - [x] *Fase 2 — presencia en `T or none` escalar*: el bit viaja con el
   valor (variables, parámetros, contenedores, `or` de respaldo).
   Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
-- [ ] Cierre de T-0026 con regresión por flujo (contenedores,
-  parámetros, bucles) y respaldo en Drive.
+- [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
+  falta plomería del tag del candidato en guardias `where` y
+  payloads de canal (ver ticket).
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 

@@ -532,6 +532,28 @@ fn union_none_other_c<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
     }
 }
 
+/// ¿Union numerica con algun `Real` (o `Real` exacto)? Espejo de
+/// `numeric_union_real` en codegen (que exige al menos un Real).
+fn numeric_real_c(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(t: &Ty, aliases: &Aliases, has_real: &mut bool) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, has_real) && walk(&b, aliases, has_real)
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, has_real),
+            Ty::Base(b) if b == "Int" => true,
+            Ty::Base(b) if b == "Real" => {
+                *has_real = true;
+                true
+            }
+            Ty::Range { .. } | Ty::None_ => true,
+            _ => false,
+        }
+    }
+    let mut hr = false;
+    walk(t, aliases, &mut hr) && hr
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -544,7 +566,12 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         Ty::None_ => true,
         Ty::List(e, ..) => printable_arg(&e, aliases),
         Ty::Map(k, v, ..) => {
-            printable_arg(&k, aliases) && printable_arg(&v, aliases)
+            // clave Real exacta o union numerica con Real: viaja
+            // plana y el impresor de claves la discrimina por
+            // rango (0.0 saldria como 0); espejo de codegen
+            printable_arg(&k, aliases)
+                && printable_arg(&v, aliases)
+                && !numeric_real_c(&k, aliases)
         }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
         // Espejo del brazo Union de `printable` en codegen (T-0029):

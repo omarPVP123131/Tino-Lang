@@ -1052,7 +1052,12 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
         Ty::List(e, ..) => printable(e, aliases),
         Ty::Map(k, v, ..) => {
-            printable(k, aliases) && printable(v, aliases)
+            // clave Real exacta o union numerica con Real: la
+            // clave viaja plana (sin tag) y el impresor la
+            // discrimina por rango (0.0 saldria como 0)
+            printable(k, aliases)
+                && printable(v, aliases)
+                && !numeric_union_real(k, aliases)
         }
         Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::None_ => true,
@@ -3153,13 +3158,14 @@ fn emit_writeback(
         if !p.change {
             continue;
         }
-        let (slot, _toff) = frame
+        let (slot, toff) = frame
             .params
             .get(i)
             .copied()
             .unwrap_or((-120 - 8 * i as i32, None));
         let disp = 16 + 8 * total + 8 * j;
         a.b.push(0x50); // push rax (valor de retorno)
+        a.b.push(0x51); // push rcx (el tag de retorno viaja en rcx)
         a.b.extend(&[0x48, 0x8B, 0x85]); // mov rax, [rbp+disp] (puntero)
         a.b.extend(&disp.to_le_bytes());
         a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
@@ -3168,10 +3174,16 @@ fn emit_writeback(
         a.b.extend(&[0x48, 0x8B, 0x8D]); // mov rcx, [rbp+slot]
         a.b.extend(&slot.to_le_bytes());
         a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
-        // El tag de forma no se escribe de vuelta: una vista change
-        // puede ser un campo heap o una celda de captura, sin slot
-        // de tag adyacente garantizado (fase de contenedores).
+        if let Some(toff) = toff {
+            // El tag vuelve a [ptr-8]: el binder asigna el slot
+            // de tag justo tras el payload (adyacente). Los args
+            // sin slot adyacente (capturas, vars sin tag) los
+            // frena la compuerta del sitio de llamada.
+            a.load_rbp(toff, Reg::Rcx);
+            a.b.extend(&[0x48, 0x89, 0x48, 0xF8]); // mov [rax-8], rcx
+        }
         a.mark(&lbl);
+        a.b.push(0x59); // pop rcx
         a.b.push(0x58); // pop rax
         j += 1;
     }
@@ -3932,6 +3944,8 @@ impl Asm {
                         || paired_tag_read(b, frame, aliases)
                         || cap_tagged_var(a, frame)
                         || cap_tagged_var(b, frame)
+                        || num_kind_eff(&eff_ty(a, frame, aliases), aliases) == 1
+                        || num_kind_eff(&eff_ty(b, frame, aliases), aliases) == 1
                         || ((presence_tagged_reg(a, frame, aliases)
                             || presence_tagged_reg(b, frame, aliases)
                             || sentinel_operand(a, frame, aliases)
@@ -3948,11 +3962,21 @@ impl Asm {
                     || paired_tag_read(b, frame, aliases)
                     || cap_tagged_var(a, frame)
                     || cap_tagged_var(b, frame)
+                    || tagged_real(a, frame, aliases).is_some()
+                    || tagged_real(b, frame, aliases).is_some()
                     || ((presence_tagged_reg(a, frame, aliases)
                         || presence_tagged_reg(b, frame, aliases))
                         && (can_absent(a, frame, aliases)
                             || can_absent(b, frame, aliases))))
                 {
+                    self.emit_bin_tagged(e, op, a, b, frame, ctx, aliases)?;
+                } else if matches!(op.as_str(), "<" | "<=" | ">" | ">=")
+                    && (num_kind_eff(&eff_ty(a, frame, aliases), aliases) == 1
+                        || num_kind_eff(&eff_ty(b, frame, aliases), aliases) == 1)
+                {
+                    // orden estatico numerico (p. ej. literales
+                    // 9007199254740993 > 9007199254740992.0): la
+                    // comparacion exacta vive en la ruta con tags
                     self.emit_bin_tagged(e, op, a, b, frame, ctx, aliases)?;
                 } else {
                     self.emit(a, frame, ctx, aliases)?;
@@ -4527,16 +4551,39 @@ impl Asm {
                     // parametro de firma change; 0 si la llamada no concede),
                     // luego los valores. El j-esimo puntero queda en
                     // [rbp + 16 + 8*np + 8j] para la escritura de regreso.
+                    let param_tys = self.call_param_tys(f, aliases);
                     let mut nchg = 0;
                     for arg in args.iter() {
                         if arg.change_sig.get() {
                             nchg += 1;
                         }
                     }
-                    let chg: Vec<&Node> =
-                        args.iter().filter(|a| a.change_sig.get()).collect();
-                    for arg in chg.iter().rev() {
+                    let chg: Vec<(usize, &Node)> = args
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| a.change_sig.get())
+                        .map(|(i, a)| (i, a))
+                        .collect();
+                    for &(ci, arg) in chg.iter().rev() {
                         if arg.change_arg.get() {
+                            // el regreso escribe el tag en [ptr-8]:
+                            // solo vale con slot de tag adyacente
+                            // (local/parametro); capturas o vars sin
+                            // tag saldrian con la forma vieja (falso)
+                            let pt_tagged = param_tys
+                                .get(ci)
+                                .map_or(false, |t| {
+                                    tag_candidate(t, aliases)
+                                });
+                            if pt_tagged
+                                && (arg.cap_idx.get() >= 0
+                                    || var_tag_slot(arg, frame).is_none())
+                            {
+                                return Err(unsupported(
+                                    arg,
+                                    "change writeback of a tagged scalar is not compiled yet",
+                                ));
+                            }
                             if arg.slot.get() != -1 {
                                 let off = arg.slot.get();
                                 if (-128..=127).contains(&off) {
@@ -4563,7 +4610,6 @@ impl Asm {
                     }
                     // valores de los argumentos (izq. a der.); los agregados de
                     // un change no concedido se copian (spec: cpy(av))
-                    let param_tys = self.call_param_tys(f, aliases);
                     let tagged_args: Vec<bool> =
                         args.iter().enumerate().map(|(i, _)| {
                             param_tys
@@ -5904,6 +5950,8 @@ impl Asm {
             if matches!(&n.kind, Kind::Lit(Lit::None_)) {
                 // none estatico: presente = ausente (tag 2)
                 self.b.extend(&[0x48, 0xC7, 0xC1, 0x02, 0x00, 0x00, 0x00]); // mov rcx, 2
+            } else if let Some(toff) = tagged_real(n, frame, aliases) {
+                self.load_rbp(toff, Reg::Rcx);
             } else if !ctx.in_pred && presence_tagged_reg(n, frame, aliases) {
                 // rcx ya lleva el tag (convencion rcx_tagged)
             } else if !ctx.in_pred && sentinel_operand(n, frame, aliases) {
@@ -5979,10 +6027,47 @@ impl Asm {
         let b_idx =
             paired_tag_read(b, frame, aliases) || cap_tagged_var(b, frame);
         let (na, nb) = (
-            num_kind(&eff_ty(a, frame, aliases), aliases),
-            num_kind(&eff_ty(b, frame, aliases), aliases),
+            num_kind_eff(&eff_ty(a, frame, aliases), aliases),
+            num_kind_eff(&eff_ty(b, frame, aliases), aliases),
         );
         let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
+        if numeric {
+            // Igualdad numerica del espec: con AMBAS formas
+            // enteras manda la comparacion entera exacta (el
+            // camino float perderia el bit bajo:
+            // 9007199254740993 == 9007199254740992 es falso); con
+            // alguna forma float rige la promocion a float.
+            let fa = cmp_form(
+                a,
+                a_idx || tagged_real(a, frame, aliases).is_some(),
+                frame,
+                aliases,
+            );
+            let fb = cmp_form(
+                b,
+                b_idx || tagged_real(b, frame, aliases).is_some(),
+                frame,
+                aliases,
+            );
+            if matches!(fa, CmpForm::Int | CmpForm::Dyn)
+                && matches!(fb, CmpForm::Int | CmpForm::Dyn)
+            {
+                let float_l = self.label();
+                if matches!(fa, CmpForm::Dyn) {
+                    self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                    self.jcc(5, &float_l); // jne: a float -> promocion
+                }
+                if matches!(fb, CmpForm::Dyn) {
+                    self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                    self.jcc(5, &float_l); // jne: b float -> promocion
+                }
+                self.cmp_rax_rcx();
+                self.setcc_al(if op == "<>" { 5 } else { 4 });
+                self.movzx_rax_al();
+                self.jmp(&done);
+                self.mark(&float_l);
+            }
+        }
         if (a_idx || b_idx) && numeric {
             if a_idx {
                 let int_l = self.label();
@@ -6201,8 +6286,8 @@ impl Asm {
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
         let (na, nb) = (
-            num_kind(&eff_ty(a, frame, aliases), aliases),
-            num_kind(&eff_ty(b, frame, aliases), aliases),
+            num_kind_eff(&eff_ty(a, frame, aliases), aliases),
+            num_kind_eff(&eff_ty(b, frame, aliases), aliases),
         );
         let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
         self.emit_operands_with_tags(a, b, frame, ctx, aliases)?;
@@ -6215,10 +6300,12 @@ impl Asm {
         if !numeric {
             return self.binop(e, op, a, b, frame, ctx, aliases);
         }
-        let ap =
-            paired_tag_read(a, frame, aliases) || cap_tagged_var(a, frame);
-        let bp =
-            paired_tag_read(b, frame, aliases) || cap_tagged_var(b, frame);
+        let ap = paired_tag_read(a, frame, aliases)
+            || cap_tagged_var(a, frame)
+            || tagged_real(a, frame, aliases).is_some();
+        let bp = paired_tag_read(b, frame, aliases)
+            || cap_tagged_var(b, frame)
+            || tagged_real(b, frame, aliases).is_some();
         match op {
             "+" | "-" | "*" | "/" | "%" => {
                 self.emit_float_arith(e, a, b, frame, op, ctx, aliases, ap, bp)
@@ -6941,28 +7028,185 @@ impl Asm {
         a_paired: bool,
         b_paired: bool,
     ) {
-        self.load_num_xmm0t(a, frame, aliases, a_paired);
-        self.load_num_xmm1t(b, frame, aliases, b_paired);
-        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
-        let nan_l = self.label();
-        let end_l = self.label();
-        self.jcc(10, &nan_l); // jp: NaN
+        let fa = cmp_form(a, a_paired, frame, aliases);
+        let fb = cmp_form(b, b_paired, frame, aliases);
+        if fa == CmpForm::Amb || fb == CmpForm::Amb {
+            // Sin forma conocida en algun lado (Bin/Call sin
+            // forma estatica): conversion por tag/rango y
+            // ucomisd, como hasta ahora.
+            self.load_num_xmm0t(a, frame, aliases, a_paired);
+            self.load_num_xmm1t(b, frame, aliases, b_paired);
+            self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+            let nan_l = self.label();
+            let end_l = self.label();
+            self.jcc(10, &nan_l); // jp: NaN
+            let cc = match op {
+                "==" => 4,  // je
+                "<>" => 5,  // jne
+                "<" => 2,   // jb
+                "<=" => 6,  // jbe
+                ">" => 7,   // ja
+                _ => 3,     // >=: jae
+            };
+            self.setcc_al(cc);
+            self.movzx_rax_al();
+            self.jmp(&end_l);
+            self.mark(&nan_l);
+            self.mov_rax_imm32(if op == "<>" { 1 } else { 0 });
+            self.mark(&end_l);
+            return;
+        }
+        // Comparacion EXACTA del espec (como la del interprete):
+        // ambas formas enteras comparan como enteros; la mezcla
+        // entero/float compara sin redondear el entero
+        // (9007199254740993 > 9007199254740992.0 es true); ambas
+        // float, ucomisd. rax = a, rcx = b, tags en r9/r8.
+        let done_l = self.label();
+        let int_l = self.label();
+        let ff_l = self.label();
+        let if_l = self.label();
+        let fi_l = self.label();
+        let a_float_l = self.label();
+        match (fa, fb) {
+            (CmpForm::Int, CmpForm::Int) => self.jmp(&int_l),
+            (CmpForm::Float, CmpForm::Float) => self.jmp(&ff_l),
+            (CmpForm::Int, CmpForm::Float) => self.jmp(&if_l),
+            (CmpForm::Float, CmpForm::Int) => self.jmp(&fi_l),
+            (CmpForm::Dyn, CmpForm::Int) => {
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                self.jcc(4, &int_l); // je: a entera
+                self.jmp(&fi_l); // a float, b entera
+            }
+            (CmpForm::Int, CmpForm::Dyn) => {
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                self.jcc(4, &int_l); // je: b entera
+                self.jmp(&if_l); // a entera, b float
+            }
+            (CmpForm::Dyn, CmpForm::Float) => {
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                self.jcc(4, &if_l); // je: a entera
+                self.jmp(&ff_l);
+            }
+            (CmpForm::Float, CmpForm::Dyn) => {
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                self.jcc(4, &fi_l); // je: b entera
+                self.jmp(&ff_l);
+            }
+            (CmpForm::Dyn, CmpForm::Dyn) => {
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                self.jcc(5, &a_float_l); // jne: a float
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                self.jcc(4, &int_l); // je: ambas enteras
+                self.jmp(&if_l);
+                self.mark(&a_float_l);
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                self.jcc(4, &fi_l); // je: b entera
+                self.jmp(&ff_l);
+            }
+            _ => unreachable!(),
+        }
+        self.mark(&int_l);
+        self.cmp_rax_rcx();
         let cc = match op {
-            "==" => 4,  // je
+            "<" => 12,  // jl
+            "<=" => 14, // jle
+            ">" => 15,  // jg
+            ">=" => 13, // jge
             "<>" => 5,  // jne
-            "<" => 2,   // jb
-            "<=" => 6,  // jbe
-            ">" => 7,   // ja
-            _ => 3,     // >=: jae
+            _ => 4,     // ==: je
         };
         self.setcc_al(cc);
         self.movzx_rax_al();
-        self.jmp(&end_l);
+        self.jmp(&done_l);
+        self.mark(&ff_l);
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+        let nan_l = self.label();
+        self.jcc(10, &nan_l); // jp: NaN
+        let cc = match op {
+            "<" => 2,  // jb
+            "<=" => 6, // jbe
+            ">" => 7,  // ja
+            ">=" => 3, // jae
+            "<>" => 5, // jne
+            _ => 4,    // ==: je
+        };
+        self.setcc_al(cc);
+        self.movzx_rax_al();
+        self.jmp(&done_l);
         self.mark(&nan_l);
         self.mov_rax_imm32(if op == "<>" { 1 } else { 0 });
-        self.mark(&end_l);
+        self.jmp(&done_l);
+        self.mark(&if_l); // a entera (rax), b float (bits en rcx)
+        self.emit_exact_mixed(op, false, &done_l);
+        self.mark(&fi_l); // a float (bits en rax), b entera (rcx)
+        self.emit_exact_mixed(op, true, &done_l);
+        self.mark(&done_l);
     }
 
+    /// Mezcla exacta entero/float: deja rax = entero (normaliza)
+    /// y xmm1 = bits del float, decide la relacion exacta
+    /// entero-vs-float (sin redondear el entero) y salta a
+    /// `done` con rax = (a OP b). `float_is_a`: el float era
+    /// el operando a (sus bits venian en rax, el entero en rcx).
+    fn emit_exact_mixed(&mut self, op: &str, float_is_a: bool, done: &str) {
+        if float_is_a {
+            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]); // movq xmm1, rax
+            self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+        } else {
+            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        }
+        // Relacion ganadora por bloque (entero vs float); con el
+        // float a la izquierda, lt/gt se leen al reves.
+        let (w_lt, w_eq, w_gt) = match (op, float_is_a) {
+            ("<", false) | (">", true) => (true, false, false),
+            ("<", true) | (">", false) => (false, false, true),
+            ("<=", false) | (">=", true) => (true, true, false),
+            ("<=", true) | (">=", false) => (false, true, true),
+            ("==", _) => (false, true, false),
+            _ => (true, true, true), // <>: siempre verdadero
+        };
+        let lt_l = self.label();
+        let gt_l = self.label();
+        let nan_l = self.label();
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC9]); // ucomisd xmm1, xmm1
+        self.jcc(10, &nan_l); // jp: NaN
+        // d >= 2^63: el entero (<= 2^63-1) siempre es menor.
+        self.b.extend(&[0x49, 0xBB]); // mov r11, imm64 (bits 2^63)
+        self.b.extend(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x43]);
+        self.b.extend(&[0x66, 0x49, 0x0F, 0x6E, 0xC3]); // movq xmm0, r11
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC8]); // ucomisd xmm1, xmm0
+        self.jcc(3, &lt_l); // jae: d >= 2^63
+        // d < -2^63: el entero siempre es mayor.
+        self.b.extend(&[0x49, 0xBB]); // mov r11, imm64 (bits -2^63)
+        self.b.extend(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0xC3]);
+        self.b.extend(&[0x66, 0x49, 0x0F, 0x6E, 0xC3]); // movq xmm0, r11
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC8]); // ucomisd xmm1, xmm0
+        self.jcc(2, &gt_l); // jb: d < -2^63
+        // En rango: truncar es exacto (d == -2^63 cabe).
+        self.b.extend(&[0xF2, 0x4C, 0x0F, 0x2C, 0xD1]); // cvttsd2si r10, xmm1
+        self.b.extend(&[0x4C, 0x39, 0xD0]); // cmp rax, r10
+        self.jcc(12, &lt_l); // jl: entero < trunc(d)
+        self.jcc(15, &gt_l); // jg: entero > trunc(d)
+        // Al truncar empatan: decide la fraccion. Si d tiene
+        // fraccion, |d| < 2^53 y (double)entero es exacto.
+        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+        self.jcc(2, &lt_l); // jb: (double)entero < d
+        self.jcc(7, &gt_l); // ja: (double)entero > d
+        self.mov_rax_imm32(if w_eq { 1 } else { 0 });
+        self.jmp(done);
+        self.mark(&lt_l);
+        self.mov_rax_imm32(if w_lt { 1 } else { 0 });
+        self.jmp(done);
+        self.mark(&gt_l);
+        self.mov_rax_imm32(if w_gt { 1 } else { 0 });
+        self.jmp(done);
+        self.mark(&nan_l);
+        self.mov_rax_imm32(if op == "<>" { 1 } else { 0 });
+        self.jmp(done);
+    }
     /// Aritmetica Real: SSE2 (y roundsd SSE4.1 para %). La division por
     /// cero da inf/nan por IEEE, como el espec; % por cero es error.
     fn emit_float_arith(
@@ -7591,10 +7835,15 @@ impl Asm {
                 self.store_rbp(frame.pred, Reg::R9);
                 let saved = ctx.in_pred;
                 ctx.in_pred = true;
+                // El candidato vive en r9 durante todo el
+                // guard: un predicado por la ruta etiquetada lo
+                // pisaria (pop_operands_with_tags usa r9/r8).
+                self.b.extend(&[0x41, 0x51]); // push r9
                 let r = self.emit(pred, frame, ctx, aliases);
                 ctx.in_pred = saved;
                 r?;
-                self.pop_rax();
+                self.pop_rax(); // resultado del predicado
+                self.b.extend(&[0x41, 0x59]); // pop r9 (candidato)
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.mov_rax_imm32(1);
@@ -9388,6 +9637,59 @@ fn num_kind(t: &Ty, aliases: &Aliases) -> u8 {
     }
 }
 
+/// Como `num_kind`, pero una union numerica con `Real` (p. ej.
+/// `Int | Real`) cuenta como clase real a efectos de comparar:
+/// sus variables llevan tag de forma y la ruta etiquetada las
+/// trata como numericas.
+fn num_kind_eff(t: &Ty, aliases: &Aliases) -> u8 {
+    if numeric_union_real(t, aliases) {
+        1
+    } else {
+        num_kind(t, aliases)
+    }
+}
+
+/// Forma de un operando de comparacion: entera o float estatica,
+/// dinamica por tag (r9/r8 en la ruta etiquetada) o ambigua (el
+/// llamador cae al comportamiento por rango).
+#[derive(Clone, Copy, PartialEq)]
+enum CmpForm {
+    Int,
+    Float,
+    Dyn,
+    Amb,
+}
+
+fn cmp_form(
+    n: &Node,
+    dyn_tag: bool,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> CmpForm {
+    if dyn_tag {
+        return CmpForm::Dyn;
+    }
+    match &n.kind {
+        Kind::Lit(Lit::Float(_)) => return CmpForm::Float,
+        Kind::Lit(Lit::Int(_)) | Kind::Lit(Lit::Bool(_)) => {
+            return CmpForm::Int
+        }
+        _ => {}
+    }
+    let et = eff_ty(n, frame, aliases);
+    if is_intlike_ty(&et, aliases) {
+        return CmpForm::Int;
+    }
+    if num_kind_eff(&et, aliases) != 2 {
+        match form_of(n, frame) {
+            NumForm::Int => return CmpForm::Int,
+            NumForm::Float => return CmpForm::Float,
+            NumForm::Unknown => {}
+        }
+    }
+    CmpForm::Amb
+}
+
 fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
     match resolve(t, aliases) {
         Ty::Range { .. } => 0,
@@ -9971,6 +10273,16 @@ impl Asm {
             }
             "send" => {
                 arity(2, self)?;
+                if let Ty::Chan(et, ..) =
+                    resolve(&eff_ty(&args[0], frame, aliases), aliases)
+                {
+                    if needs_form_tag(&et, aliases) {
+                        return Err(unsupported(
+                            e,
+                            "channels of Real or presence scalars are not compiled yet",
+                        ));
+                    }
+                }
                 self.emit(&args[0], frame, ctx, aliases)?;
                 self.emit(&args[1], frame, ctx, aliases)?;
                 self.pop_reg(Reg::Rsi); // valor
@@ -9980,6 +10292,16 @@ impl Asm {
             }
             "recv" => {
                 arity(1, self)?;
+                if let Ty::Chan(et, ..) =
+                    resolve(&eff_ty(&args[0], frame, aliases), aliases)
+                {
+                    if needs_form_tag(&et, aliases) {
+                        return Err(unsupported(
+                            e,
+                            "channels of Real or presence scalars are not compiled yet",
+                        ));
+                    }
+                }
                 self.emit(&args[0], frame, ctx, aliases)?;
                 self.pop_reg(Reg::Rdi);
                 self.mov_ri32(Reg::Rsi, e.line as i32);

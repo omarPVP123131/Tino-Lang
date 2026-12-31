@@ -188,3 +188,70 @@ writeback de `change` con tag (retirado deliberadamente: la
 vista `change` puede apuntar a heap o captura sin slot de tag).
 La impresion de uniones no despachables (`[Real | Text]`) sigue
 en T-0029.
+
+### Avance: auditoria de cierre de flujos (2026-12-31)
+
+Auditoria completa de los flujos `Real` (30+ sondas espec vs
+compilador): los dos repros originales ya son paridad. Cinco
+clusters salian falsos en silencio (rc 0) y quedan cerrados:
+
+1. **Orden e igualdad exactas.** Convertir ambos lados a `double`
+   redondeaba enteros >= 2^53 (`9007199254740993 > 9007199254740992`
+   daba `false`; `==` daba `true`). Ahora `emit_float_cmp_tagged`
+   clasifica cada operando (`cmp_form`: estatico entero/float,
+   dinamico por tag, ambiguo) y compara exacto como el espec:
+   ambas formas enteras, como enteros; mezcla entero/float, sin
+   redondear el entero (`emit_exact_mixed`: NaN, cotas +-2^63,
+   truncamiento exacto y fraccion); ambas float, `ucomisd`. La
+   igualdad sigue la promocion del espec (alguna forma float =>
+   compara en float; ambas enteras => entera exacta, atajo en
+   `emit_eq_presence`). El orden estatico numerico (p. ej.
+   literales `9007199254740993 > 9007199254740992.0`) entra en la
+   ruta etiquetada, y la ruta exige clase numerica tambien para
+   uniones con `Real` (`num_kind_eff`). De paso: el candidato de
+   una guarda `where` vive en `r9` y un predicado por la ruta
+   etiquetada lo pisaba (`pop_operands_with_tags`); `emit_fits_h`
+   ahora preserva `r9` alrededor del predicado.
+2. **`change` escribe el tag de vuelta.** El writeback solo
+   copiaba el payload: asignar `0.0` sobre una variable con un
+   entero grande imprimia `0`. Como `change` solo admite una
+   variable desnuda y el binder deja el slot de tag tras el
+   payload (`[ptr-8]`), `emit_writeback` escribe tambien el tag
+   cuando el parametro lo lleva; el epilogo preserva `rcx` (el
+   tag de retorno viajaba ahi y el writeback lo usaba de scratch:
+   `lee(change x): Real` devolvia la forma vieja). El sitio de
+   llamada rechaza con rc 2 honesto el `change` etiquetado sobre
+   capturas o variables sin slot adyacente.
+3. **Claves de mapa con forma `Real`: rc 2 honesto.** La clave
+   viaja plana y la impresion/render la discriminaba por rango
+   (`0.0` salia como `0`; en `[Int | Real: Text]` un entero grande
+   salia como f64 subnormal). `printable`/`printable_arg` dejan
+   de imprimir esas claves; los lookups y la igualdad ya eran
+   correctos.
+4. **Canales de escalares con tag: rc 2 honesto.** `Chan(Real)`,
+   `Chan(Int | Real)` y `Chan(Int | none)` perdian la forma (y la
+   presencia) en el payload de una palabra. `send`/`recv`
+   rechazan esos tipos de elemento en compilacion hasta que el
+   canal lleve canalon de tags. `Chan([Real])` (payload puntero)
+   ya era paridad.
+
+Regresiones: `TestExactCompareT0026` (21 paridad + 6 rc 2
+honestos). Suite 377 y oracle 89/89 en verde; barrido de sondas
+sin salida falsa salvo el residual 1.
+
+Residuos que mantienen el ticket abierto:
+
+1. **Predicados `where` con candidatos >= 2^53**: la guarda
+   discrimina forma por rango (`emit_fits_h` no recibe el tag
+   del candidato), asi que acepta o rechaza mal en la frontera
+   (`x: Real where x < 9007199254740992` acepta 9007199254740993).
+   Preexistente; cerrarlo exige plomeria del tag del candidato
+   por todas las entradas de `emit_fits_h`.
+2. Payloads de canal etiquetados (rc 2 honesto, punto 4).
+3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
+   punto 3).
+4. `change` sobre capturas etiquetadas (rc 2 honesto, punto 2).
+5. Literal `-9223372036854775808`: rc 2 honesto por el rango del
+   parser (+-(2^63-1)); el espec lo acepta. Ajeno a los tags.
+6. Cosmetico: el diagnostico de `change xs[0]` subraya 2
+   caracteres donde el espec subraya 1.
