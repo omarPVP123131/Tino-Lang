@@ -1600,6 +1600,11 @@ class TestUndispatchableUnionsT0029(RustBase):
             "    xs: [P | Q] = [P(x: 1), Q(y: \"a\")]\n"
             "    print(xs)\n"
         ),
+        "listas_distinto_elemento": (
+            "main(): none\n"
+            "    xs = [[1], [\"a\"]]\n"
+            "    print(xs)\n"
+        ),
 "mapa_o_none_en_lista": (
             "main(): none\n"
             "    xs: [[Text: Int] | none] = [[\"a\": 1], none]\n"
@@ -1621,11 +1626,6 @@ class TestUndispatchableUnionsT0029(RustBase):
         "mapas_distintas_firmas": (
             "main(): none\n"
             "    xs = [[\"a\": 1, \"b\": 2.5], [\"a\": 1]]\n"
-            "    print(xs)\n"
-        ),
-        "listas_distinto_elemento": (
-            "main(): none\n"
-            "    xs = [[1], [\"a\"]]\n"
             "    print(xs)\n"
         ),
         "guarda_con_origen_no_despachable": (
@@ -1847,6 +1847,132 @@ class TestStructPrinterGuards(RustBase):
                 self.assertEqual(rc_s, 2)
                 self.assertEqual(err_s, err)
                 self.assertEqual(out_s, "")
+
+
+class TestMergedContainerSigs(RustBase):
+    """Uniones de contenedores con la misma clase de layout
+    (todas listas con igual pareado de elemento, o todos mapas
+    con igual pareado de valor): un unico impresor con el tipo
+    fusionado despacha por posicion, como `[Int | Text]`. Con
+    clases distintas (mapas de 16 y 24 bytes) sigue el rc 2
+    honesto. Incluye la regresion del bucle infinito: el binder
+    duplicaba el `none` al unir asignaciones y la impresora
+    opt saltaba a si misma."""
+
+    PARITY = {
+        "lista_union_escalar": (
+            "main(): none\n"
+            "    v: [Int] | [Text] = [\"a\"]\n"
+            "    print(v)\n"
+            "    v = [1]\n"
+            "    print(v)\n"
+        ),
+        "mapa_union_declarado": (
+            "main(): none\n"
+            "    m: [Text: Int] | [Text: Text] = [\"a\": \"x\"]\n"
+            "    print(m)\n"
+        ),
+        "lista_de_mapa_union": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | [Text: Text]] = "
+            "[[\"a\": 1], [\"b\": \"y\"]]\n"
+            "    print(xs)\n"
+        ),
+        "mapa_union_con_none": (
+            "main(): none\n"
+            "    m: [Text: Int] | [Text: Text] | none = "
+            "[\"a\": \"x\"]\n"
+            "    print(m)\n"
+        ),
+        "mapa_union_none_asignado": (
+            "main(): none\n"
+            "    m: [Text: Int] | [Text: Text] | none = "
+            "[\"a\": \"x\"]\n"
+            "    print(m)\n"
+            "    m = none\n"
+            "    print(m)\n"
+        ),
+        "guarda_mapa_union": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | [Text: Text]] = [[\"a\": 1]]\n"
+            "    y: Int = xs[0]\n"
+            "    print(y)\n"
+        ),
+        "guarda_lista_union": (
+            "main(): none\n"
+            "    v: [Int] | [Text] = [\"a\"]\n"
+            "    y: Int = v\n"
+            "    print(y)\n"
+        ),
+        "sin_colision_de_impresoras": (
+            "main(): none\n"
+            "    xs = [[1], [\"a\"]]\n"
+            "    ys = [[true], [\"b\"]]\n"
+            "    print(xs)\n"
+            "    print(ys)\n"
+        ),
+        "valor_mapa_union_lista": (
+            "main(): none\n"
+            "    m: [Text: [Int] | [Text]] = "
+            "[\"a\": [1], \"b\": [\"x\"]]\n"
+            "    print(m)\n"
+        ),
+        "anidado_profundo": (
+            "main(): none\n"
+            "    xs = [[[1]], [[\"a\"]]]\n"
+            "    print(xs)\n"
+        ),
+        "campo_struct_union": (
+            "P = (xs: [Int] | [Text])\n"
+            "main(): none\n"
+            "    p = P(xs: [\"a\"])\n"
+            "    print(p)\n"
+        ),
+        "parametro_union": (
+            "f(v: [Int] | [Text]): none\n"
+            "    print(v)\n"
+            "main(): none\n"
+            "    f([\"a\"])\n"
+            "    f([1])\n"
+        ),
+    }
+
+    HONEST = {
+        # el fusionado Int|Bool no se distingue sin tags
+        "listas_int_bool": (
+            "main(): none\n"
+            "    v: [Int] | [Bool] = [true]\n"
+            "    print(v)\n"
+        ),
+        "triple_multiclase": (
+            "main(): none\n"
+            "    v: [Int] | [Text] | [Bool] = [true]\n"
+            "    print(v)\n"
+        ),
+        # mapas de 16 y 24 bytes: clases de layout distintas
+        "mapas_layout_distinto": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1], [\"a\": 2.5]]\n"
+            "    print(xs)\n"
+        ),
+    }
+
+    def test_merged_container_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_merged_container_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
 
 
 class TestNumericUnionsT0026(RustBase):

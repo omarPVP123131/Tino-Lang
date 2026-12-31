@@ -980,7 +980,7 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         Ty::Union(a, b) => {
             // `T or none`: impresora con despacho por el centinela 0
             if let Some(o) = union_none_other(&a, &b) {
-                format!("p_opt_{}", list_tag(o, aliases))
+                format!("p_opt_{}", list_tag(&opt_base(o, aliases), aliases))
             } else if numeric_union_real(&Ty::Union(a.clone(), b.clone()), aliases) {
                 // Int | Real: q_real discrimina la forma del valor
                 "p_real".into()
@@ -1009,6 +1009,22 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
                 identical_list_sig(&Ty::Union(a.clone(), b.clone()), aliases)
             {
                 format!("p_list_{}", list_tag(&e, aliases))
+            } else if let Some(sig) = merged_container_sig(
+                &Ty::Union(a.clone(), b.clone()),
+                aliases,
+            ) {
+                // misma clase de layout: un impresor con el tipo
+                // fusionado despacha por posicion
+                match sig {
+                    MergedSig::List(e) => {
+                        format!("p_list_{}", list_tag(&e, aliases))
+                    }
+                    MergedSig::Map(k, v) => format!(
+                        "p_map_{}_{}",
+                        list_tag(&k, aliases),
+                        list_tag(&v, aliases)
+                    ),
+                }
             } else if union_all_structs(
                 &Ty::Union(a.clone(), b.clone()),
                 aliases,
@@ -1054,6 +1070,15 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
                         .unwrap_or(false)
                     || identical_list_sig(t, aliases)
                         .map(|e| printable(&e, aliases))
+                        .unwrap_or(false)
+                    || merged_container_sig(t, aliases)
+                        .map(|s| match s {
+                            MergedSig::List(e) => printable(&e, aliases),
+                            MergedSig::Map(k, v) => {
+                                printable(&k, aliases)
+                                    && printable(&v, aliases)
+                            }
+                        })
                         .unwrap_or(false)
                     || union_all_structs(t, aliases)
                     || matches!(resolve(t, aliases), Ty::Union(..))
@@ -1176,12 +1201,52 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
                         identical_list_sig(t, aliases)
                     {
                         format!("ul{}", list_tag(&e, aliases))
+                    } else if let Some(sig) =
+                        merged_container_sig(t, aliases)
+                    {
+                        match sig {
+                            MergedSig::List(e) => {
+                                format!("ul{}", list_tag(&e, aliases))
+                            }
+                            MergedSig::Map(k, v) => format!(
+                                "um{}_{}",
+                                list_tag(&k, aliases),
+                                list_tag(&v, aliases)
+                            ),
+                        }
                     } else {
-                        "u".into()
+                        // union generica: etiquetas ordenadas de
+                        // los miembros (un "u" a secas colisionaba
+                        // entre uniones distintas: Int|Text y
+                        // Bool|Text comparten prefijo pero no
+                        // impresor)
+                        let mut tags: Vec<String> = union_members(
+                            t, aliases, false)
+                            .iter()
+                            .map(|m| list_tag(m, aliases))
+                            .collect();
+                        tags.sort();
+                        tags.dedup();
+                        format!("u{}", tags.join("_"))
                     }
                 }
             }
         }
+    }
+}
+
+/// Base de una union centinela sin ningun `none` (aunque el
+/// tipo lo repita por uniones del binder o declaracion): los
+/// miembros no-`none` unidos, o el tipo tal cual si no quedan.
+fn opt_base(t: &Ty, aliases: &Aliases) -> Ty {
+    let ms = union_members(t, aliases, true);
+    match ms.len() {
+        0 => t.clone(),
+        1 => ms.into_iter().next().unwrap(),
+        _ => ms
+            .into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))
+            .unwrap_or_else(|| t.clone()),
     }
 }
 
@@ -1434,6 +1499,93 @@ fn union_lists_all_paired(t: &Ty, aliases: &Aliases) -> bool {
         && elems.iter().all(|e| elem_paired(e, aliases))
 }
 
+/// Union de contenedores con la misma clase de layout por
+/// miembro: todas listas con igual `elem_paired` de elemento, o
+/// todos mapas con igual `elem_paired` de valor (la entrada de
+/// mapa mide 16 o 24 segun el valor; la clave siempre ocupa una
+/// palabra). Un unico impresor con el tipo fusionado
+/// (elemento/clave/valor unidos) despacha cada posicion por
+/// clase o por tag, como en `[Int | Text]`. Con clases
+/// distintas el paso mentiria sobre el layout: sin impresor.
+enum MergedSig {
+    List(Ty),
+    Map(Ty, Ty),
+}
+
+fn merged_container_sig(t: &Ty, aliases: &Aliases) -> Option<MergedSig> {
+    fn fold(ts: Vec<Ty>, aliases: &Aliases) -> Option<Ty> {
+        // deduplica por firma: [Text:Int]|[Text:Text] fusiona la
+        // clave en Text, no en Text|Text (imposible de despachar)
+        let mut out: Vec<Ty> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in ts {
+            if seen.insert(print_sig_key_of(&t, aliases)) {
+                out.push(t);
+            }
+        }
+        out.into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))
+    }
+    let ms = union_members(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    match resolve(&ms[0], aliases) {
+        Ty::List(..) => {
+            let mut class: Option<bool> = None;
+            let mut elems = Vec::new();
+            for m in &ms {
+                match resolve(m, aliases) {
+                    Ty::List(e, ..) => {
+                        let c = elem_paired(&e, aliases);
+                        match class {
+                            None => class = Some(c),
+                            Some(c0) if c0 != c => return None,
+                            _ => {}
+                        }
+                        elems.push((*e).clone());
+                    }
+                    _ => return None,
+                }
+            }
+            let merged = fold(elems, aliases)?;
+            if elem_paired(&merged, aliases) == class.unwrap() {
+                Some(MergedSig::List(merged))
+            } else {
+                None
+            }
+        }
+        Ty::Map(..) => {
+            let mut class: Option<bool> = None;
+            let mut keys = Vec::new();
+            let mut vals = Vec::new();
+            for m in &ms {
+                match resolve(m, aliases) {
+                    Ty::Map(k, v, ..) => {
+                        let c = elem_paired(&v, aliases);
+                        match class {
+                            None => class = Some(c),
+                            Some(c0) if c0 != c => return None,
+                            _ => {}
+                        }
+                        keys.push((*k).clone());
+                        vals.push((*v).clone());
+                    }
+                    _ => return None,
+                }
+            }
+            let mk = fold(keys, aliases)?;
+            let mv = fold(vals, aliases)?;
+            if elem_paired(&mv, aliases) == class.unwrap() {
+                Some(MergedSig::Map(mk, mv))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Si (a, b) es `T or none` (en algun orden), devuelve T.
 fn union_none_other<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
     if matches!(a, Ty::None_) {
@@ -1468,11 +1620,16 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
         }
         Ty::Union(ua, ub) => {
             if let Some(o) = union_none_other(&ua, &ub) {
-                let name = format!("q_opt_{}", list_tag(o, aliases));
+                // base sin ningun `none`: tipos ya unidos por el
+                // binder (o escritos asi) pueden repetirlo; la
+                // impresora opt salta a la de la base y con
+                // `none` dentro saltaria a si misma (bucle)
+                let base = opt_base(o, aliases);
+                let name = format!("q_opt_{}", list_tag(&base, aliases));
                 if !a.opt_printers.iter().any(|(n, _)| *n == name) {
-                    a.opt_printers.push((name, o.clone()));
+                    a.opt_printers.push((name, base.clone()));
                 }
-                register_print_ty(a, o, aliases);
+                register_print_ty(a, &base, aliases);
             } else if let Some((k, v, first)) = identical_map_sig(
                 &Ty::Union(ua.clone(), ub.clone()),
                 aliases,
@@ -1507,6 +1664,40 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
                     a.list_printers.push((name, elem.clone()));
                 }
                 register_print_ty(a, &elem, aliases);
+            } else if let Some(sig) = merged_container_sig(
+                &Ty::Union(ua.clone(), ub.clone()),
+                aliases,
+            ) {
+                match sig {
+                    MergedSig::List(e) => {
+                        if printable(&e, aliases) {
+                            let name =
+                                format!("p_list_{}", list_tag(&e, aliases));
+                            if a.list_seen.insert(name.clone()) {
+                                a.list_printers.push((name, e.clone()));
+                            }
+                            register_print_ty(a, &e, aliases);
+                        }
+                    }
+                    MergedSig::Map(k, v) => {
+                        if printable(&k, aliases)
+                            && printable(&v, aliases)
+                        {
+                            // los mapas se registran con nombre
+                            // q_ (ese es el cuerpo que se emite)
+                            let name = format!(
+                                "q_map_{}_{}",
+                                list_tag(&k, aliases),
+                                list_tag(&v, aliases)
+                            );
+                            if !a.map_printers.iter().any(|(n, _, _)| *n == name) {
+                                a.map_printers.push((name, k.clone(), v.clone()));
+                                register_print_ty(a, &k, aliases);
+                                register_print_ty(a, &v, aliases);
+                            }
+                        }
+                    }
+                }
             } else if let Some((scalar, pt)) =
                 mixed_dispatch(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
@@ -3298,7 +3489,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 let vty = if !needs_form_tag(ty, &b.aliases)
                     && needs_form_tag(&eff_init, &b.aliases)
                 {
-                    Ty::union(ty.clone(), eff_init.clone())
+                    union_dedup(ty.clone(), eff_init.clone(), &b.aliases)
                 } else {
                     ty.clone()
                 };
@@ -3376,15 +3567,15 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                     );
                     if cur_none && !matches!(eff_init, Ty::None_) {
                         let joined =
-                            Ty::union(eff_init.clone(), Ty::None_);
+                            union_dedup(eff_init.clone(), Ty::None_, &b.aliases);
                         b.var_tys.insert(off, joined);
                     } else if let Some(cur) = b.var_tys.get(&off).cloned() {
                         if !needs_form_tag(&cur, &b.aliases)
                             && needs_form_tag(&eff_init, &b.aliases)
                         {
                             let joined =
-                                Ty::union(cur, eff_init.clone());
-                            b.var_tys.insert(off, joined);
+                                union_dedup(cur, eff_init.clone(), &b.aliases);
+                        b.var_tys.insert(off, joined);
                         }
                     }
                     let f = num_form(init, &b.forms);
@@ -8861,6 +9052,23 @@ fn tag_candidate(t: &Ty, aliases: &Aliases) -> bool {
 
 /// Tipo efectivo en el binder (sin marco aun): el declarado de la
 /// variable si se conoce; el elemento declarado si es indexacion.
+/// Union de dos tipos sin miembros duplicados (las pasadas
+/// del binder unen el tipo ya unido: `T | none` reunido consigo
+/// mismo duplicaria el `none` y romperia las impresoras opt)
+fn union_dedup(a: Ty, b: Ty, aliases: &Aliases) -> Ty {
+    let mut out: Vec<Ty> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in union_members(&a, aliases, false)
+        .into_iter()
+        .chain(union_members(&b, aliases, false))
+    {
+        if seen.insert(print_sig_key_of(&m, aliases)) {
+            out.push(m);
+        }
+    }
+    out.into_iter().reduce(Ty::union).unwrap_or(a)
+}
+
 fn binder_eff_ty(n: &Node, b: &Binder) -> Ty {
     match &n.kind {
         Kind::Var(name) => match b.lookup(name) {

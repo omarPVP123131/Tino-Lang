@@ -427,6 +427,100 @@ fn union_list_elem_ok(t: &Ty, aliases: &Aliases) -> bool {
     any
 }
 
+/// Union de listas con igual clase de layout (espejo de
+/// `merged_container_sig` en codegen): devuelve el elemento
+/// fusionado si todos los miembros son listas con el mismo
+/// `elem_paired` y el fusionado comparte la clase.
+fn merged_list_elem_c(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    fn fold(ts: Vec<Ty>, aliases: &Aliases) -> Option<Ty> {
+        // deduplica por firma: [Text:Int]|[Text:Text] fusiona la
+        // clave en Text, no en Text|Text (imposible de despachar)
+        let mut out: Vec<Ty> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in ts {
+            if seen.insert(sig_key_of(&t, aliases)) {
+                out.push(t);
+            }
+        }
+        out.into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))
+    }
+    let ms = union_members_c(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let mut class: Option<bool> = None;
+    let mut elems = Vec::new();
+    for m in &ms {
+        match resolve(m, aliases) {
+            Ty::List(e, ..) => {
+                let c = Checker::is_paired_elem_ty(&e, aliases);
+                match class {
+                    None => class = Some(c),
+                    Some(c0) if c0 != c => return None,
+                    _ => {}
+                }
+                elems.push((*e).clone());
+            }
+            _ => return None,
+        }
+    }
+    let merged = fold(elems, aliases)?;
+    if Checker::is_paired_elem_ty(&merged, aliases) == class.unwrap() {
+        Some(merged)
+    } else {
+        None
+    }
+}
+
+/// Union de mapas con igual clase de layout (espejo de
+/// `merged_container_sig` en codegen): la entrada mide segun
+/// el valor pareado o no; devuelve clave y valor fusionados.
+fn merged_map_sig_c(t: &Ty, aliases: &Aliases) -> Option<(Ty, Ty)> {
+    fn fold(ts: Vec<Ty>, aliases: &Aliases) -> Option<Ty> {
+        // deduplica por firma: [Text:Int]|[Text:Text] fusiona la
+        // clave en Text, no en Text|Text (imposible de despachar)
+        let mut out: Vec<Ty> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in ts {
+            if seen.insert(sig_key_of(&t, aliases)) {
+                out.push(t);
+            }
+        }
+        out.into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))
+    }
+    let ms = union_members_c(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let mut class: Option<bool> = None;
+    let mut keys = Vec::new();
+    let mut vals = Vec::new();
+    for m in &ms {
+        match resolve(m, aliases) {
+            Ty::Map(k, v, ..) => {
+                let c = Checker::is_paired_elem_ty(&v, aliases);
+                match class {
+                    None => class = Some(c),
+                    Some(c0) if c0 != c => return None,
+                    _ => {}
+                }
+                keys.push((*k).clone());
+                vals.push((*v).clone());
+            }
+            _ => return None,
+        }
+    }
+    let mk = fold(keys, aliases)?;
+    let mv = fold(vals, aliases)?;
+    if Checker::is_paired_elem_ty(&mv, aliases) == class.unwrap() {
+        Some((mk, mv))
+    } else {
+        None
+    }
+}
+
 /// `T or none` en la raiz de la union (espejo de codegen).
 fn union_none_other_c<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
     if matches!(a, Ty::None_) {
@@ -472,6 +566,15 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
                         .unwrap_or(false)
                     || identical_list_sig_c(t, aliases)
                         .map(|e| printable_arg(&e, aliases))
+                        .unwrap_or(false)
+                    || merged_list_elem_c(t, aliases)
+                        .map(|e| printable_arg(&e, aliases))
+                        .unwrap_or(false)
+                    || merged_map_sig_c(t, aliases)
+                        .map(|(k, v)| {
+                            printable_arg(&k, aliases)
+                                && printable_arg(&v, aliases)
+                        })
                         .unwrap_or(false)
                     || mixed_printable_ty(t, aliases)
                     || all_struct_members_c(t, aliases)
