@@ -208,6 +208,9 @@ struct Asm {
     /// impresoras de fallo de guarda por push: (etiqueta, impresora
     /// del resto de la lista, impresora del elemento anadido)
     pushfail_printers: Vec<(String, String, String)>,
+    /// impresoras de escalar mixto (uniones escalar+puntero):
+    /// (etiqueta, etiqueta escalar, tipo de la rama puntero)
+    mixscalar_printers: Vec<(String, String, Ty)>,
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
     /// setters de mapas: (etiqueta, tipo clave, nodo de referencia)
@@ -236,6 +239,7 @@ impl Asm {
             list_seen: std::collections::HashSet::new(),
             mix_printers: Vec::new(),
             pushfail_printers: Vec::new(),
+            mixscalar_printers: Vec::new(),
             map_printers: Vec::new(),
             map_setters: Vec::new(),
             opt_printers: Vec::new(),
@@ -617,6 +621,19 @@ fn internal(msg: &str) -> StaticError {
 
 /// Variante de printer_for SIN salto de linea (para print builtin).
 fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
+    match resolve(t, aliases) {
+        Ty::List(e, ..) => {
+            if let Some(l) = mix_list_label(&e, aliases) {
+                return l;
+            }
+        }
+        Ty::Union(..) => {
+            if let Some(l) = mix_scalar_label(t, aliases) {
+                return l;
+            }
+        }
+        _ => {}
+    }
     let p = printer_for(t, aliases);
     match p.as_str() {
         "p_int" => "q_int".into(),
@@ -841,7 +858,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
                                     _ => false,
                                 }
                             }
-                            solo_ints(t, aliases)
+                            solo_ints(t, aliases) || mix_printable_codegen(t, aliases)
                         }
             }
         }
@@ -1024,6 +1041,13 @@ fn union_none_other<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
 fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
+            if let Some((scalar, pt)) = mixed_dispatch(&e, aliases) {
+                if !union_has_real_ty(&e, aliases) {
+                    register_mix_printer(a, &pt, &scalar, aliases);
+                    register_print_ty(a, &e, aliases);
+                    return;
+                }
+            }
             let name = format!("p_list_{}", list_tag(&e, aliases));
             if a.list_seen.insert(name.clone()) {
                 a.list_printers.push((name, (*e).clone()));
@@ -1050,6 +1074,22 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
                     a.list_printers.push((name, elem.clone()));
                 }
                 register_print_ty(a, &elem, aliases);
+            } else if let Some((scalar, pt)) =
+                mixed_dispatch(&Ty::Union(ua.clone(), ub.clone()), aliases)
+            {
+                if !union_has_real_ty(&Ty::Union(ua.clone(), ub.clone()), aliases) {
+                    let name = mix_scalar_label(
+                        &Ty::Union(ua.clone(), ub.clone()),
+                        aliases,
+                    )
+                    .unwrap_or_default();
+                    if !name.is_empty()
+                        && !a.mixscalar_printers.iter().any(|(n, _, _)| *n == name)
+                    {
+                        a.mixscalar_printers.push((name, scalar, pt.clone()));
+                    }
+                    register_print_ty(a, &pt, aliases);
+                }
             }
         }
         Ty::Map(k, v, ..) => {
@@ -1983,6 +2023,19 @@ pub fn compile(
         let (fname, frest, flast) = a.pushfail_printers[fi].clone();
         emit_pushfail_printer(&mut a, &fname, &frest, &flast);
         fi += 1;
+        while li < a.list_printers.len() {
+            let (lname, lelem) = a.list_printers[li].clone();
+            emit_list_printer(&mut a, &lname, &lelem, aliases);
+            li += 1;
+        }
+    }
+
+    // ---- impresoras de escalar mixto ----
+    let mut xi = 0;
+    while xi < a.mixscalar_printers.len() {
+        let (xname, xsc, xpt) = a.mixscalar_printers[xi].clone();
+        emit_mix_scalar_printer(&mut a, &xname, &xsc, &xpt, aliases);
+        xi += 1;
         while li < a.list_printers.len() {
             let (lname, lelem) = a.list_printers[li].clone();
             emit_list_printer(&mut a, &lname, &lelem, aliases);
@@ -5075,6 +5128,65 @@ fn erased_mix(hint: &Ty, aliases: &Aliases, want_ptr: bool) -> bool {
 /// Despacho por clase para un tipo union mixto: (etiqueta escalar,
 /// tipo de la unica rama puntero). None si no hay mezcla utilizable
 /// (mas de una rama puntero, Any, Real sin impremir todavia...).
+
+/// ¿La union (desplegada) contiene una rama Real? Las impresoras
+/// mixtas despachan por clase escalar/puntero y los bits de un Real
+/// fingen puntero: sin tags no hay despacho honesto para ellas.
+fn union_has_real_ty(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, depth + 1) || walk(&b, aliases, depth + 1)
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, depth + 1),
+            Ty::Base(b) => b == "Real",
+            _ => false,
+        }
+    }
+    walk(t, aliases, 0)
+}
+
+fn mix_clean(key: &str) -> String {
+    key.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn mix_name(pt: &Ty, scalar: &str, aliases: &Aliases) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let key = format!("{}_{}", ty_key(pt, aliases, &mut seen), scalar);
+    format!("q_mixlist_{}", mix_clean(&key))
+}
+
+/// Etiqueta de la impresora mixta de lista si el elemento es una
+/// union escalar+puntero imprimible por despacho de clase.
+fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
+    if union_has_real_ty(e, aliases) {
+        return None;
+    }
+    mixed_dispatch(e, aliases).map(|(scalar, pt)| mix_name(&pt, &scalar, aliases))
+}
+
+/// Etiqueta de la impresora de escalar mixto si `t` es una union
+/// escalar+puntero imprimible por despacho de clase.
+fn mix_scalar_label(t: &Ty, aliases: &Aliases) -> Option<String> {
+    if union_has_real_ty(t, aliases) {
+        return None;
+    }
+    mixed_dispatch(t, aliases).map(|(scalar, pt)| {
+        let mut seen = std::collections::HashSet::new();
+        let key = ty_key(&pt, aliases, &mut seen);
+        format!("q_mixscalar_{}_{}", mix_clean(&key), scalar)
+    })
+}
+
+fn mix_printable_codegen(t: &Ty, aliases: &Aliases) -> bool {
+    mix_scalar_label(t, aliases).is_some()
+}
+
 fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
     fn flatten(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>, depth: usize) {
         if depth > 64 {
@@ -5148,13 +5260,7 @@ fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
 /// Registra (si falta) la impresora de lista mixta y devuelve su etiqueta.
 fn register_mix_printer(a: &mut Asm, ptr_elem: &Ty, scalar: &str, aliases: &Aliases) -> String {
     register_print_ty(a, ptr_elem, aliases);
-    let mut seen = std::collections::HashSet::new();
-    let key = format!("{}_{}", ty_key(ptr_elem, aliases, &mut seen), scalar);
-    let clean: String = key
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let name = format!("q_mixlist_{clean}");
+    let name = mix_name(ptr_elem, scalar, aliases);
     if !a.mix_printers.iter().any(|(n, _, _)| *n == name) {
         a.mix_printers.push((name.clone(), ptr_elem.clone(), scalar.to_string()));
     }
@@ -5292,6 +5398,30 @@ fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str) {
     a.b.push(0x41); a.b.push(0x5C); // pop r12
     a.b.push(0x5B); // pop rbx
     a.b.push(0xC3); // ret
+}
+
+
+/// q_mixscalar_<pt>_<scalar>: rdi = valor de una union
+/// escalar+puntero; despacha por clase (como la guarda dinamica)
+/// y sale en cola a la impresora que toca.
+fn emit_mix_scalar_printer(
+    a: &mut Asm,
+    name: &str,
+    scalar: &str,
+    pt: &Ty,
+    aliases: &Aliases,
+) {
+    register_print_ty(a, pt, aliases);
+    a.mark(name);
+    a.mov_rr(Reg::Rax, Reg::Rdi);
+    let ptr_l = a.label();
+    let sc_l = a.label();
+    emit_ptr_class_jump(a, &ptr_l, &sc_l);
+    a.mark(&sc_l);
+    a.jmp(scalar);
+    a.mark(&ptr_l);
+    let pl = q_printer_nested(pt, aliases);
+    a.jmp(&pl);
 }
 
 /// Salta a `ptr_l` si rax es un puntero valido (rodata/heap del

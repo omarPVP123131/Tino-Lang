@@ -185,6 +185,59 @@ fn numeric_union_printable(t: &Ty, aliases: &Aliases) -> bool {
     }
 }
 
+
+/// ¿Union escalar+puntero imprimible por despacho de clase (espejo
+/// de mixed_dispatch en codegen)? Sin ramas Real (sus bits fingen
+/// puntero ante el despacho). Exige al menos una rama escalar y
+/// exactamente una de puntero imprimible.
+fn mixed_printable_ty(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, out, depth + 1);
+                walk(&b, aliases, out, depth + 1);
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, out, depth + 1),
+            other => out.push(other),
+        }
+    }
+    let mut branches = Vec::new();
+    walk(t, aliases, &mut branches, 0);
+    let mut scalar = false;
+    let mut ptr: Option<Ty> = None;
+    for b in &branches {
+        match b {
+            Ty::Base(n) if n == "Real" => return false,
+            Ty::Base(n) if n == "Int" || n == "Bool" => scalar = true,
+            Ty::Base(n) if n == "Text" || n == "Bytes" => {
+                if ptr.is_some() {
+                    return false;
+                }
+                ptr = Some(b.clone());
+            }
+            Ty::Base(_) => return false,
+            Ty::Range { .. } | Ty::None_ => scalar = true,
+            Ty::Never => {}
+            Ty::Name(..) => scalar = true, // atomo: resolve no lo despliega
+            Ty::Any => return false,
+            other => {
+                if ptr.is_some() {
+                    return false;
+                }
+                ptr = Some(other.clone());
+            }
+        }
+    }
+    scalar
+        && ptr
+            .as_ref()
+            .map(|p| printable_arg(p, aliases))
+            .unwrap_or(false)
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -203,7 +256,9 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         // `T or none` se imprime despachando por el centinela;
         // las uniones numericas (Int/Real/Range) con q_real, que
         // discrimina la forma entera cruda de los bits f64
-        Ty::Union(..) => numeric_union_printable(t, aliases),
+        Ty::Union(..) => {
+            numeric_union_printable(t, aliases) || mixed_printable_ty(t, aliases)
+        }
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,
     }
