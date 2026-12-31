@@ -220,15 +220,6 @@ impl FinVal {
 
 pub type FinSet = Vec<FinVal>;
 
-pub fn fs_dedup(v: FinSet) -> FinSet {
-    let mut out: FinSet = Vec::new();
-    for x in v {
-        if !out.iter().any(|y| y.py_eq(&x)) {
-            out.push(x);
-        }
-    }
-    out
-}
 pub fn fs_union(a: &FinSet, b: &FinSet) -> FinSet {
     let mut out = a.clone();
     for x in b {

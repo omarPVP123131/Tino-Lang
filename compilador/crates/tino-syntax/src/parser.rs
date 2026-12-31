@@ -1389,7 +1389,7 @@ impl<'a> Parser<'a> {
                                 Tok::Id(w) => w.clone(),
                                 _ => String::new(),
                             };
-                            let mut vnode = Node::new(
+                            let vnode = Node::new(
                                 Kind::Var(w), vt.line, vt.col);
                             vnode.change_arg.set(true);
                             args.push(vnode);

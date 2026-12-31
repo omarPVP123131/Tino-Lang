@@ -76,8 +76,8 @@ impl Ty {
             return a;
         }
         if let (Ty::Range { .. }, Ty::Range { .. }) = (&a, &b) {
-            let (lo1, hi1, c1) = (&a.range());
-            let (lo2, hi2, c2) = (&b.range());
+            let (lo1, hi1, c1) = &a.range();
+            let (lo2, hi2, c2) = &b.range();
             if lo1 > hi1 {
                 return b;
             }

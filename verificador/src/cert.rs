@@ -346,8 +346,6 @@ fn parse_source(
             requires,
             ensures,
             body,
-            line,
-            col,
             ..
         } = it
         {
@@ -360,8 +358,6 @@ fn parse_source(
                     requires,
                     ensures,
                     body,
-                    line: *line,
-                    col: *col,
                 },
             );
         }

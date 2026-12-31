@@ -183,7 +183,6 @@ struct Fail {
     label: String,
     str_label: String,
     msg_len: usize,
-    upto: usize,
 }
 
 struct Asm {
@@ -474,7 +473,7 @@ impl Asm {
         }
         id
     }
-    fn new_fail(&mut self, msg: &str, upto: usize) -> String {
+    fn new_fail(&mut self, msg: &str, _upto: usize) -> String {
         let label = self.label();
         let bytes = error_block(msg, &self.path.clone(), &self.src.clone())
             .into_bytes();
@@ -483,7 +482,6 @@ impl Asm {
             label: label.clone(),
             str_label,
             msg_len: bytes.len(),
-            upto,
         });
         label
     }
@@ -503,21 +501,6 @@ struct Ctx {
     /// coercion Int -> Real pendiente: (puntero al nodo destino,
     /// tipo destino); pila porque los sitios se anidan
     expect: Vec<(usize, Ty)>,
-    /// tipo de retorno de la funcion en curso (coercion al retornar)
-    ret_ty: Option<Ty>,
-    /// firmas de funciones globales: nombre -> tipos de parametro
-    sigs: std::collections::HashMap<String, Vec<Ty>>,
-}
-
-impl Ctx {
-    fn set_expect(&mut self, n: &Node, t: Ty) {
-        self.expect.push((n as *const Node as usize, t));
-    }
-    /// Tipo destino si la cima de la pila corresponde a `n`.
-    fn expect_for(&self, n: &Node) -> Option<Ty> {
-        let ptr = n as *const Node as usize;
-        self.expect.iter().rev().find(|(p, _)| *p == ptr).map(|(_, t)| t.clone())
-    }
 }
 
 /// Marco de una funcion (o del fragmento): temporales + tamanio.
@@ -529,9 +512,6 @@ pub struct Frame {
     lp1: i32,
     lp2: i32,
     frame: i32,
-    /// tipo declarado de cada slot (VarDecl/parametros): coercion
-    /// Int -> Real en asignaciones
-    tys: std::collections::HashMap<i32, Ty>,
     /// nombre del constructor que construyo el valor vigente de
     /// cada slot (la identidad nominal del espec sigue al
     /// constructor, no al tipo declarado; ver eq_shape_var)
@@ -550,8 +530,6 @@ enum Binding {
 struct Binder {
     scopes: Vec<HashMap<String, Binding>>,
     n: i32,
-    clos: i32,
-    tys: HashMap<i32, Ty>,
     ctor_names: HashMap<i32, String>,
 }
 
@@ -561,8 +539,6 @@ impl Binder {
         Binder {
             scopes: vec![HashMap::new()],
             n: 112,
-            clos: -1,
-            tys: HashMap::new(),
             ctor_names: HashMap::new(),
         }
     }
@@ -597,7 +573,6 @@ impl Binder {
             lp1: -96,
             lp2: -104,
             frame,
-            tys: std::mem::take(&mut self.tys),
             ctor_names: std::mem::take(&mut self.ctor_names),
         }
     }
@@ -1690,39 +1665,6 @@ fn emit_struct_printer(
     a.b.push(0xC3); // ret
 }
 
-fn walk_ctor(e: &Node, f: &mut impl FnMut(&Node, usize)) {
-    match &e.kind {
-        Kind::Ctor { args, .. } => {
-            f(e, args.len());
-            for a in args {
-                walk_ctor(&a.v, f);
-            }
-        }
-        Kind::Bin { a, b, .. } => {
-            walk_ctor(a, f);
-            walk_ctor(b, f);
-        }
-        Kind::Un { a } | Kind::Neg { a } | Kind::In { a, .. } => walk_ctor(a, f),
-        Kind::Index { a, idx } => {
-            walk_ctor(a, f);
-            walk_ctor(idx, f);
-        }
-        Kind::Field { a, .. } => walk_ctor(a, f),
-        Kind::List { elems } => {
-            for x in elems {
-                walk_ctor(x, f);
-            }
-        }
-        Kind::Map { pairs } => {
-            for (k, v) in pairs {
-                walk_ctor(k, f);
-                walk_ctor(v, f);
-            }
-        }
-        _ => {}
-    }
-}
-
 // ------------------------------------------------------------------ emit
 
 pub fn compile(
@@ -1806,18 +1748,6 @@ pub fn compile(
         epilogue: None,
         user_print: checked.user_print,
         expect: Vec::new(),
-        ret_ty: None,
-        sigs: checked
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                tino_syntax::parser::Item::Fundef { name, params, .. } => Some((
-                    name.clone(),
-                    params.iter().map(|p| p.ty.clone()).collect(),
-                )),
-                _ => None,
-            })
-            .collect(),
     };
     a.b.push(0x55); // push rbp
     a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
@@ -2308,9 +2238,7 @@ fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
 fn bind_body(params: &[tino_syntax::parser::Param], body: &[Node]) -> Frame {
     let mut b = Binder::new();
     for pr in params {
-        if let Binding::Slot(off) = b.alloc(&pr.name) {
-            b.tys.insert(off, pr.ty.clone());
-        }
+        b.alloc(&pr.name);
     }
     bind_block(body, &mut b);
     b.finish(0)
@@ -2326,7 +2254,7 @@ fn bind_block(stmts: &[Node], b: &mut Binder) {
 
 fn bind_stmt(st: &Node, b: &mut Binder) {
     match &st.kind {
-        Kind::VarDecl { name, ty, init, .. } => {
+        Kind::VarDecl { name, init, .. } => {
             bind_expr(init, b);
             b.alloc(name);
             let off = match b.lookup(name) {
@@ -2335,7 +2263,6 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             };
             st.slot.set(off);
             if off != -1 {
-                b.tys.insert(off, ty.clone());
                 match &init.kind {
                     Kind::Ctor { name, .. } => {
                         b.ctor_names.insert(off, name.clone());
@@ -2359,9 +2286,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
         Kind::Assign { name, path, init } => {
             bind_expr(init, b);
             if path.is_empty() && b.lookup(name).is_none() {
-                if let Binding::Slot(off) = b.alloc(name) {
-                    b.tys.insert(off, init.ty());
-                }
+                b.alloc(name);
             }
             st.slot.set(match b.lookup(name) {
                 Some(Binding::Slot(off)) => off,
@@ -2782,7 +2707,6 @@ impl Asm {
                 if base == -1 {
                     return Err(internal("slot de ctor sin asignar"));
                 }
-                let nfields = args.len();
                 for (i, arg) in args.iter().enumerate() {
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
@@ -3694,7 +3618,6 @@ impl Asm {
                 for arm in arms.iter() {
                     arm_labels.push((self.label(), arm));
                 }
-                let l_other = self.label();
                 for (lbl, arm) in arm_labels.iter() {
                     self.load_rbp(frame.lp1, Reg::Rax);
                     match &arm.pat.kind {
@@ -4645,18 +4568,6 @@ impl Asm {
             return Ok(());
         }
         self.emit_fits_h(Reg::Rax, g, Some(&src_t), frame, ctx, aliases)
-    }
-
-    /// rax = 0/1 segun el valor (en src) pertenece a t. Preserva R9.
-    fn emit_fits(
-        &mut self,
-        src: Reg,
-        t: &Ty,
-        frame: &Frame,
-        ctx: &mut Ctx,
-        aliases: &Aliases,
-    ) -> Result<(), StaticError> {
-        self.emit_fits_h(src, t, None, frame, ctx, aliases)
     }
 
     /// Como emit_fits, con el tipo estatico del valor como pista
@@ -7837,7 +7748,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     let f_quote = a.str_blob(b"'".to_vec());
     let f_line = a.str_blob(b"' (line ".to_vec());
     let f_post = a.str_blob(b")\n".to_vec());
-    let mut f_write = |a: &mut Asm, label: &str, len: i32| {
+    let f_write = |a: &mut Asm, label: &str, len: i32| {
         a.movabs_rax_label(label);
         a.mov_rr(Reg::Rsi, Reg::Rax);
         a.mov_edx(len);
@@ -8286,7 +8197,6 @@ fn emit_fail_named(a: &mut Asm, label: &str, text: &[u8]) {
 }
 
 fn emit_fail_index(a: &mut Asm) {
-    use Reg::*;
     a.mark("fail_index");
     // rdi=idx rsi=n rdx=line -> r12=idx r13=n r14=line (callee saved: no
     // importa, no retorna; pero evitamos chocar con rbx=heap)

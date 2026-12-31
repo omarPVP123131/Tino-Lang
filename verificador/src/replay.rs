@@ -23,8 +23,6 @@ pub struct FuncInfo<'a> {
     pub requires: &'a [Node],
     pub ensures: &'a [Node],
     pub body: &'a [Node],
-    pub line: usize,
-    pub col: usize,
 }
 
 /// Contexto del verificador sobre una fuente (espejo de la clase _V).
@@ -1729,7 +1727,7 @@ pub fn entry_rows(
     fin_extra: &HashMap<String, Option<FinSet>>,
 ) -> (Row, HashSet<(String, RowKey)>) {
     let mut err: Vec<(String, Option<i128>, Option<i128>)> = Vec::new();
-    let mut form_row = |f: &Form, err: &mut Vec<(String, Option<i128>, Option<i128>)>| -> Row {
+    let form_row = |f: &Form, err: &mut Vec<(String, Option<i128>, Option<i128>)>| -> Row {
         let mut coeffs = f.c.clone();
         if f.e != (Some(0), Some(0)) {
             let eid = format!("e{}", err.len());
