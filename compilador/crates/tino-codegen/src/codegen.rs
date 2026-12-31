@@ -1017,7 +1017,7 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
             if let Some((scalar, pt)) = mixed_dispatch(&e, aliases) {
-                if !union_has_real_ty(&e, aliases) {
+                if !union_has_real_ty(&e, aliases) && !es_o_none(&e, aliases) {
                     register_mix_printer(a, &pt, &scalar, aliases);
                     register_print_ty(a, &e, aliases);
                     return;
@@ -1052,7 +1052,9 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
             } else if let Some((scalar, pt)) =
                 mixed_dispatch(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
-                if !union_has_real_ty(&Ty::Union(ua.clone(), ub.clone()), aliases) {
+                if !union_has_real_ty(&Ty::Union(ua.clone(), ub.clone()), aliases)
+                    && !es_o_none(&Ty::Union(ua.clone(), ub.clone()), aliases)
+                {
                     let name = mix_scalar_label(
                         &Ty::Union(ua.clone(), ub.clone()),
                         aliases,
@@ -5072,10 +5074,19 @@ fn mix_name(pt: &Ty, scalar: &str, aliases: &Aliases) -> String {
     format!("q_mixlist_{}", mix_clean(&key))
 }
 
+/// `T or none` tiene su propia impresora (q_opt_*, centinela 0):
+/// las rutas mixtas no la secuestran.
+fn es_o_none(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Union(a, b) => union_none_other(&a, &b).is_some(),
+        _ => false,
+    }
+}
+
 /// Etiqueta de la impresora mixta de lista si el elemento es una
 /// union escalar+puntero imprimible por despacho de clase.
 fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(e, aliases) {
+    if union_has_real_ty(e, aliases) || es_o_none(e, aliases) {
         return None;
     }
     mixed_dispatch(e, aliases).map(|(scalar, pt)| mix_name(&pt, &scalar, aliases))
@@ -5084,7 +5095,7 @@ fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
 /// Etiqueta de la impresora de escalar mixto si `t` es una union
 /// escalar+puntero imprimible por despacho de clase.
 fn mix_scalar_label(t: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(t, aliases) {
+    if union_has_real_ty(t, aliases) || es_o_none(t, aliases) {
         return None;
     }
     mixed_dispatch(t, aliases).map(|(scalar, pt)| {

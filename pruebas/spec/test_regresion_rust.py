@@ -120,11 +120,6 @@ class TestRechazosHonestos(RustBase):
         rc_s, _o, _e = run([sys.executable, SPEC, src])
         self.assertEqual(rc_s, 0)  # el espec si lo ejecuta hoy
 
-    def test_union(self):
-        self._rechaza({"main.tino":
-            "main(): none\n    x: Int | Text = \"a\"\n    print(x)\n"},
-            "error: the compiler cannot print a value of type")
-
     def test_any_lista(self):
         self._rechaza({"main.tino":
             "main(): none\n    xs: [Any] = [1, \"a\"]\n    print(xs)\n"},
@@ -797,6 +792,166 @@ class TestMultiplesErrores(RustBase):
         _rc_c, err_c, _rc_s, _err_s = self._ambos_err(
             {"main.tino": self.CASOS["tres_del_ticket"]})
         self.assertEqual(err_c.count("error:"), 3)
+
+
+class TestAuditoriaCola(RustBase):
+    """Cola de la auditoria 2026-12-21 (auditoria-2026-12-21.md):
+    guardas Bool<->Int, orden Text/Bytes/Bool, igualdad nominal de
+    structs por constructor e impresion de uniones mixtas."""
+
+    def test_guardas_bool_int(self):
+        casos = [
+            ("push_bool_literal",
+             'main(): none\n    xs: [Int] = [1]\n'
+             '    ys: [Int] = push(xs, true)\n    print(ys)\n'),
+            ("push_bool_var",
+             'main(): none\n    xs: [Int] = [1]\n    b: Bool = true\n'
+             '    ys: [Int] = push(xs, b)\n    print(ys)\n'),
+            ("push_int_en_bool",
+             'main(): none\n    xs: [Bool] = [true]\n'
+             '    ys: [Bool] = push(xs, 5)\n    print(ys)\n'),
+            ("decl_literal_mixta",
+             'main(): none\n    xs: [Int] = [1, true]\n    print(xs)\n'),
+            ("var_bool_a_int",
+             'main(): none\n    zs: [Bool] = [true]\n'
+             '    ys: [Int] = zs\n    print(ys)\n'),
+            ("var_int_a_bool",
+             'main(): none\n    xs: [Int] = [5]\n'
+             '    zs: [Bool] = xs\n    print(zs)\n'),
+            ("retorno_bool_como_int",
+             'f(): [Int]\n    return [true]\n'
+             'main(): none\n    print(f())\n'),
+            ("asignar_bool_a_int",
+             'main(): none\n    ys: [Int] = [1]\n'
+             '    zs: [Bool] = [true]\n    ys = zs\n    print(ys)\n'),
+            ("bool_en_real",
+             'main(): none\n    xs: [Real] = [true]\n    print(xs)\n'),
+            ("real_en_int",
+             'main(): none\n    xs: [Int] = [1.5]\n    print(xs)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_orden_text_bytes_bool(self):
+        casos = [
+            ("unicode",
+             'main(): none\n    print("é" < "z")\n'
+             '    print("á" < "é")\n    print("á" <= "á")\n'),
+            ("bytes_extremos",
+             'main(): none\n    print(b"\\xff" > b"a")\n'
+             '    print(b"\\x00" < b"a")\n    print(b"ab" <= b"ab")\n'),
+            ("vacio_y_prefijos",
+             'main(): none\n    print("" < "a")\n'
+             '    print("ab" < "abc")\n    print("abc" > "ab")\n'),
+            ("bool_ops",
+             'main(): none\n    print(false <= false)\n'
+             '    print(true >= false)\n    print(true < false)\n'),
+            ("texto_vars",
+             'main(): none\n    a: Text = "x"\n    print(a <= "x")\n'
+             '    print(a < "y")\n    print(a > "w")\n'),
+            ("bytes_vars",
+             'main(): none\n    a: Bytes = b"k"\n    b: Bytes = b"ka"\n'
+             '    print(a < b)\n    print(b > a)\n'),
+            ("bucle_con_orden",
+             'main(): none\n    s: Text = "a"\n    n: Int = 0\n'
+             '    while n < 3\n        if s < "b"\n            s = "b"\n'
+             '        else\n            s = s + "a"\n        n = n + 1\n'
+             '    print(n)\n    print(s)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_igualdad_struct_alias(self):
+        casos = [
+            ("decl_alias_ctor_definicion",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    print(r == P(x: 1))\n'),
+            ("alias_intermedio",
+             'P = (x: Int)\nR = P\nS = R\nmain(): none\n'
+             '    r: S = P(x: 1)\n    print(r == P(x: 1))\n'),
+            ("ctor_alias_distinto",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    print(P(x: 1) == R(x: 1))\n'),
+            ("homonimos_distintos",
+             'P = (x: Int)\nQ = (x: Int)\nmain(): none\n'
+             '    print(P(x: 1) == Q(x: 1))\n'),
+            ("reasignar_ctor_alias",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    r = R(x: 1)\n'
+             '    print(r == P(x: 1))\n    print(r == R(x: 1))\n'),
+            ("reasignar_desde_var",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    q: P = P(x: 1)\n    r = q\n'
+             '    print(r == P(x: 1))\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_impresion_mixta(self):
+        casos = [
+            ("escalar_union",
+             'main(): none\n    x: Int | Text = "a"\n    print(x)\n'),
+            ("var_lista_union",
+             'main(): none\n    xs: [Int | Text] = [1, "a"]\n'
+             '    print(xs)\n'),
+            ("literal_mixta",
+             'main(): none\n    print([1, "a", 2, "b"])\n'),
+            ("elemento_union",
+             'main(): none\n    xs: [Int | Text] = [1, "a"]\n'
+             '    print(xs[0])\n    print(xs[1])\n'),
+            ("bool_texto",
+             'main(): none\n    xs: [Bool | Text] = [true, "a", false]\n'
+             '    print(xs)\n'),
+            ("anidada",
+             'main(): none\n    xs: [[Int | Text]] = [[1, "a"], ["b"]]\n'
+             '    print(xs)\n'),
+            ("struct_campo_mixto",
+             'P = (xs: [Int | Text])\nmain(): none\n'
+             '    p: P = P(xs: [1, "a"])\n    print(p)\n'),
+            ("mapa_valor_union",
+             'main(): none\n'
+             '    m: [Text: Int | Text] = ["a": 1, "b": "x"]\n    print(m)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_rechazos_restantes(self):
+        # Brechas vivas (sin tags no hay despacho por clase): rc 2
+        # honesto hoy; ver T-0029 en tickets/.
+        casos = [
+            ("int_o_bool_escalar_escalar",
+             'main(): none\n    xs: [Int | Bool] = [1, true]\n'
+             '    print(xs)\n'),
+            ("real_o_texto",
+             'main(): none\n    xs: [Real | Text] = [1.5, "a"]\n'
+             '    print(xs)\n'),
+            ("dos_ramas_puntero",
+             'P = (x: Int)\nmain(): none\n'
+             '    xs: [P | Text] = [P(x: 1), "a"]\n    print(xs)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                src, exe, _cert, rc, err = self.compilar({"main.tino": texto})
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                self.assertTrue(
+                    err.splitlines()[0].startswith(
+                        "error: the compiler cannot print a value of type"),
+                    err[:300])
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 0)
 
 
 if __name__ == "__main__":
