@@ -205,6 +205,9 @@ struct Asm {
     /// impresoras de listas mixtas para mensajes de guarda (T-0023):
     /// (etiqueta, tipo de la rama puntero, etiqueta escalar)
     mix_printers: Vec<(String, Ty, String)>,
+    /// impresoras de fallo de guarda por push: (etiqueta, impresora
+    /// del resto de la lista, impresora del elemento anadido)
+    pushfail_printers: Vec<(String, String, String)>,
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
     /// setters de mapas: (etiqueta, tipo clave, nodo de referencia)
@@ -232,6 +235,7 @@ impl Asm {
             list_printers: Vec::new(),
             list_seen: std::collections::HashSet::new(),
             mix_printers: Vec::new(),
+            pushfail_printers: Vec::new(),
             map_printers: Vec::new(),
             map_setters: Vec::new(),
             opt_printers: Vec::new(),
@@ -1966,6 +1970,19 @@ pub fn compile(
         }
     }
 
+    // ---- impresoras de fallo por push ----
+    let mut fi = 0;
+    while fi < a.pushfail_printers.len() {
+        let (fname, frest, flast) = a.pushfail_printers[fi].clone();
+        emit_pushfail_printer(&mut a, &fname, &frest, &flast);
+        fi += 1;
+        while li < a.list_printers.len() {
+            let (lname, lelem) = a.list_printers[li].clone();
+            emit_list_printer(&mut a, &lname, &lelem, aliases);
+            li += 1;
+        }
+    }
+
     // ---- impresoras de mapas (pueden registrar setters) ----
     let mut pi = 0;
     while pi < a.map_printers.len() {
@@ -2928,7 +2945,10 @@ impl Asm {
                     // runtime (r9 = valor original, preservado por
                     // emit_fits). dup2(2,1) deja stderr donde escriben
                     // las impresoras; se restaura al salir.
-                    let plan = match plan_guard_printer(self, &e.ty(), &g, aliases) {
+                    let plan = match register_pushfail_printer(self, e, &g, aliases)
+                        .map(GuardPrint::Label)
+                        .or_else(|| plan_guard_printer(self, &e.ty(), &g, aliases))
+                    {
                         Some(pl) => pl,
                         None => {
                             return Err(unsupported(
@@ -4483,6 +4503,15 @@ impl Asm {
             self.pop_reg(Reg::R9); // restaura el handle en r9
             return r;
         }
+        if guard_force_fail(e, g, aliases) {
+            // Valor constante disjunto o push con elemento disjunto:
+            // la pertenencia falla siempre (rc 1 como el espec); el
+            // mensaje sale por la via constante o por la impresora
+            // de fallo de push, segun el caso.
+            self.mov_r9_rax();
+            self.mov_rax_imm32(0);
+            return Ok(());
+        }
         self.emit_fits_h(Reg::Rax, g, Some(&src_t), frame, ctx, aliases)
     }
 
@@ -4564,6 +4593,18 @@ impl Asm {
                 // T-0023: discriminacion por clase solo con pista de
                 // union mezclada (escalar <-> puntero). Bool/Real
                 // comparten clase con Int: sin discriminador posible.
+                // Pista exacta Bool <-> Int: el tipo estatico del
+                // origen ya decide (un Bool no es un Int); la guarda
+                // falla siempre, como el espec (rc 1).
+                let hint_es = |nom: &str| {
+                    matches!(hint, Some(h)
+                        if matches!(resolve(h, aliases), Ty::Base(ref hb) if hb == nom))
+                };
+                if (b.as_str() == "Int" && hint_es("Bool"))
+                    || (b.as_str() == "Bool" && hint_es("Int"))
+                {
+                    self.mov_rax_imm32(0);
+                } else {
                 let want_ptr = matches!(b.as_str(), "Text" | "Bytes");
                 let mixed = hint.map(|h| {
                     erased_mix(h, aliases, want_ptr)
@@ -4583,6 +4624,7 @@ impl Asm {
                     self.mark(&end_l);
                 } else {
                     self.mov_rax_imm32(1)
+                }
                 }
             }
             Ty::None_ => {
@@ -5091,6 +5133,68 @@ fn emit_mix_list_printer(a: &mut Asm, name: &str, ptr_elem: &Ty, scalar: &str, a
     a.b.push(0xC3); // ret
 }
 
+
+/// q_pushfail_<resta>_<ultimo>: rdi = lista [len][e0..]; imprime la
+/// lista con la impresora `rest` por elemento salvo el ultimo, que
+/// va con `last` (0x51..: solo q_, sin salto, como las mixtas).
+/// Estado: rbx = cursor, r12 = fin, r13 = inicio, r14 = indice,
+/// [rsp] = len-1.
+fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str) {
+    a.mark(name);
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi] = len
+    a.b.extend(&[0x4C, 0x89, 0xE0]); // mov rax, r12
+    a.b.extend(&[0x48, 0xFF, 0xC8]); // dec rax = len-1
+    a.b.push(0x50); // push rax: umbral del ultimo
+    a.mov_rax_imm32(0);
+    a.b.extend(&[0x49, 0x89, 0xC6]); // mov r14, rax = i
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.b.extend(&[0x49, 0x89, 0xDD]); // mov r13, rbx (inicio)
+    a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8] (fin)
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    let lp_loop = a.label();
+    let lp_done = a.label();
+    let lp_first = a.label();
+    let lp_last = a.label();
+    let lp_next = a.label();
+    a.mark(&lp_loop);
+    a.b.extend(&[0x4C, 0x39, 0xE3]); // cmp rbx, r12
+    a.jcc(3, &lp_done); // jae
+    a.b.extend(&[0x4C, 0x39, 0xEB]); // cmp rbx, r13
+    a.jcc(4, &lp_first); // je: primero, sin separador
+    a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+    emit_write_byte(a);
+    a.mark(&lp_first);
+    a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
+    a.b.extend(&[0x4C, 0x89, 0xF0]); // mov rax, r14 = i
+    a.b.extend(&[0x48, 0x3B, 0x04, 0x24]); // cmp rax, [rsp] = len-1
+    a.jcc(4, &lp_last); // je: es el ultimo (el anadido por push)
+    a.call(rest);
+    a.jmp(&lp_next);
+    a.mark(&lp_last);
+    a.call(last);
+    a.mark(&lp_next);
+    a.b.extend(&[0x49, 0xFF, 0xC6]); // inc r14
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    a.jmp(&lp_loop);
+    a.mark(&lp_done);
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8 (umbral)
+    a.b.push(0x41); a.b.push(0x5E); // pop r14
+    a.b.push(0x41); a.b.push(0x5D); // pop r13
+    a.b.push(0x41); a.b.push(0x5C); // pop r12
+    a.b.push(0x5B); // pop rbx
+    a.b.push(0xC3); // ret
+}
+
 /// Salta a `ptr_l` si rax es un puntero valido (rodata/heap del
 /// propio binario) y a `scalar_l` si no. Nunca dereferencia: acota el
 /// despacho por clase de los mensajes de guarda (T-0023) para que un
@@ -5302,6 +5406,107 @@ fn struct_field_index(t: &Ty, name: &str, aliases: &Aliases) -> usize {
     } else {
         0
     }
+}
+
+
+/// Disjuncion segura entre un valor constante y un tipo, a efectos de
+/// forzar el fallo de la guarda: solo los cruces escalar Bool<->Int/
+/// Real y Real<->Int/Bool (recursivamente en listas, mapas y campos
+/// de struct) fuerzan; todo lo demas camina la guarda habitual.
+fn value_disjoint(v: &Value, t: &Ty, aliases: &Aliases) -> bool {
+    match (v, &resolve(t, aliases)) {
+        (Value::Bool(_), Ty::Base(b)) => {
+            matches!(b.as_str(), "Int" | "Real" | "Text" | "Bytes")
+        }
+        (Value::Bool(_), Ty::Range { .. }) => true,
+        (Value::Int(_), Ty::Base(b)) => b == "Bool",
+        (Value::Real(_), Ty::Base(b)) => matches!(b.as_str(), "Int" | "Bool"),
+        (Value::List(xs), Ty::List(e, ..)) => {
+            xs.iter().any(|x| value_disjoint(x, e, aliases))
+        }
+        (Value::Map(ps), Ty::Map(k, val, ..)) => ps.iter().any(|(pk, pv)| {
+            value_disjoint(pk, k, aliases) || value_disjoint(pv, val, aliases)
+        }),
+        (Value::Struct(_, fs), Ty::Struct(ts)) => fs.iter().any(|(n, fv)| {
+            ts.iter()
+                .find(|(tn, _)| tn == n)
+                .map(|(_, ft)| value_disjoint(fv, ft, aliases))
+                .unwrap_or(false)
+        }),
+        (v, Ty::Union(a, b)) => {
+            value_disjoint(v, a, aliases) && value_disjoint(v, b, aliases)
+        }
+        (v, Ty::Inter(a, b)) => {
+            value_disjoint(v, a, aliases) || value_disjoint(v, b, aliases)
+        }
+        (v, Ty::Where { base, .. }) => value_disjoint(v, base, aliases),
+        _ => false,
+    }
+}
+
+/// Partes de un `push` cuyo elemento anadido es disjunto con el
+/// elemento del tipo guarda: (elemento de la lista origen, tipo del
+/// valor anadido).
+fn push_fail_parts(e: &Node, g: &Ty, aliases: &Aliases) -> Option<(Ty, Ty)> {
+    if !e.lib_push.get() {
+        return None;
+    }
+    let args = match &e.kind {
+        Kind::Call { args, .. } if args.len() == 2 => args,
+        _ => return None,
+    };
+    let ge = match resolve(g, aliases) {
+        Ty::List(x, ..) => (*x).clone(),
+        _ => return None,
+    };
+    let elem0 = match resolve(&args[0].ty(), aliases) {
+        Ty::List(x, ..) => (*x).clone(),
+        _ => return None,
+    };
+    let tv = args[1].ty();
+    if subset3(&tv, &ge, aliases) == Trit::No
+        && subset3(&ge, &tv, aliases) == Trit::No
+    {
+        Some((elem0, tv))
+    } else {
+        None
+    }
+}
+
+/// ¿La guarda de `e` contra `g` debe fallar siempre? Valor constante
+/// disjunto con `g`, o `push` con el valor anadido disjunto.
+fn guard_force_fail(e: &Node, g: &Ty, aliases: &Aliases) -> bool {
+    if let Some(v) = const_eval(e) {
+        return value_disjoint(&v, g, aliases);
+    }
+    push_fail_parts(e, g, aliases).is_some()
+}
+
+/// Registra (si falta) la impresora del mensaje de guarda de un push
+/// disjunto y devuelve su etiqueta: la lista nueva se imprime con la
+/// impresora del elemento origen salvo el ultimo elemento, que lleva
+/// la del valor anadido (como formatea el espec el valor real).
+fn register_pushfail_printer(
+    a: &mut Asm,
+    e: &Node,
+    g: &Ty,
+    aliases: &Aliases,
+) -> Option<String> {
+    let (elem0, tv) = push_fail_parts(e, g, aliases)?;
+    let rest = q_printer_nested(&elem0, aliases);
+    let last = q_printer_nested(&tv, aliases);
+    register_print_ty(a, &elem0, aliases);
+    register_print_ty(a, &tv, aliases);
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+    };
+    let name = format!("q_pushfail_{}_{}", clean(&rest), clean(&last));
+    if !a.pushfail_printers.iter().any(|(n, _, _)| *n == name) {
+        a.pushfail_printers.push((name.clone(), rest, last));
+    }
+    Some(name)
 }
 
 fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError> {
