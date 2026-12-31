@@ -767,7 +767,10 @@ class TestNumericFormT0026(RustBase):
     flujos de forma desconocida conservan la discriminacion por
     rango heredada hasta que lleguen los tags por tipo.
     La fase 1 etiqueta los locales Real (tag junto al payload):
-    las asignaciones mixtas en bucles ya no dependen del rango."""
+    las asignaciones mixtas en bucles ya no dependen del rango.
+    Los parametros y retornos Real llevan su tag en la pila de la
+    llamada y de vuelta en rcx: print, la negacion y la aritmetica
+    encadenada discriminan por el tag, no por el rango."""
 
     CASES = {
         "var_flotante_cero": (
@@ -832,6 +835,36 @@ class TestNumericFormT0026(RustBase):
             "    print(y - x)\n"
             "    print(-y)\n"
         ),
+        "parametro_entero_grande_y_cero": (
+            "f(a: Real): none\n"
+            "    print(a)\n"
+            "    print(-a)\n"
+            "    print(a + 0.0)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+            "    f(9007199254740993)\n"
+            "    f(2.5)\n"
+        ),
+        "retorno_mixto_y_negacion": (
+            "mix(b: Bool): Real\n"
+            "    if b\n"
+            "        return 0.0\n"
+            "    return 9007199254740993\n"
+            "main(): none\n"
+            "    print(mix(true))\n"
+            "    print(-mix(true))\n"
+            "    print(-mix(false))\n"
+            "    z: Real = -mix(true)\n"
+            "    print(z)\n"
+        ),
+        "retorno_aritmetica_param": (
+            "incfn(a: Real): Real\n"
+            "    return a + 1\n"
+            "main(): none\n"
+            "    print(incfn(9007199254740993))\n"
+            "    print(incfn(0.0))\n"
+            "    print(-incfn(9007199254740993))\n"
+        ),
     }
 
     def test_numeric_form_parity(self):
@@ -840,6 +873,20 @@ class TestNumericFormT0026(RustBase):
                 _src, _exe, _cert, tuple_c, tuple_s = \
                     self.run_both({"main.tino": text})
                 self.assertEqual(tuple_c, tuple_s)
+
+    def test_spawn_real_rc2_honesto(self):
+        # el arreglo de argumentos de la tarea es plano (sin tags):
+        # spawn con parametros Real se rechaza hasta etiquetarlo
+        files = {"main.tino":
+                 "worker(a: Real): none\n"
+                 "    print(a)\n"
+                 "main(): none\n"
+                 "    spawn worker(9007199254740993)\n"
+                 "    print(\"ok\")\n"}
+        _src, _exe, _cert, rc, err = self.compile(files)
+        self.assertEqual(rc, 2)
+        self.assertIn(
+            "spawn with Real arguments is not compiled yet", err)
 
 
 
