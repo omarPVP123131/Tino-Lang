@@ -516,6 +516,10 @@ pub struct Frame {
     /// cada slot (la identidad nominal del espec sigue al
     /// constructor, no al tipo declarado; ver eq_shape_var)
     ctor_names: HashMap<i32, String>,
+    /// forma numerica por slot (T-0026): el espec conserva la forma
+    /// del valor (un Int en contexto Real imprime como entero); el
+    /// analisis estatico la rastrea por variable y por retorno.
+    forms: HashMap<i32, NumForm>,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -531,15 +535,17 @@ struct Binder {
     scopes: Vec<HashMap<String, Binding>>,
     n: i32,
     ctor_names: HashMap<i32, String>,
+    forms: HashMap<i32, NumForm>,
 }
 
 impl Binder {
-    fn new() -> Binder {
+    fn new(seed: HashMap<i32, NumForm>) -> Binder {
         // n deja fijos: clos=-8, pred=-16, buf_end=-80 (iguales en todo marco)
         Binder {
             scopes: vec![HashMap::new()],
             n: 112,
             ctor_names: HashMap::new(),
+            forms: seed,
         }
     }
     fn alloc(&mut self, name: &str) -> Binding {
@@ -574,6 +580,7 @@ impl Binder {
             lp2: -104,
             frame,
             ctor_names: std::mem::take(&mut self.ctor_names),
+            forms: std::mem::take(&mut self.forms),
         }
     }
 }
@@ -1600,10 +1607,18 @@ fn emit_print_literal(
             a.pop_rax();
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
             register_print_ty(a, &el.ty(), aliases);
-            let pr = if is_real_ty(&el.ty(), aliases)
-                && !may_intform(el, aliases)
-            {
-                "q_real_f".to_string()
+            let pr = if is_real_ty(&el.ty(), aliases) {
+                match form_of(el, frame) {
+                    NumForm::Float => "q_real_f".to_string(),
+                    NumForm::Int => "q_int".to_string(),
+                    NumForm::Unknown => {
+                        if !may_intform(el, aliases) {
+                            "q_real_f".to_string()
+                        } else {
+                            q_printer_nested(&el.ty(), aliases)
+                        }
+                    }
+                }
             } else {
                 q_printer_nested(&el.ty(), aliases)
             };
@@ -1685,21 +1700,55 @@ pub fn compile(
     // ---- pre-paso: enlace de slots/capturas ----
     let mut fn_frames: HashMap<String, Frame> = HashMap::new();
     let mut top_exprs: Vec<&Node> = Vec::new();
+    let mut defs: Vec<(&String, &Vec<tino_syntax::parser::Param>, &Vec<Node>)> =
+        Vec::new();
     for item in &checked.items {
         match item {
             tino_syntax::parser::Item::Fundef { name, params, body, .. } => {
-                let fr = bind_body(params, body);
-                fn_frames.insert(name.clone(), fr);
+                defs.push((name, params, body));
             }
             tino_syntax::parser::Item::Expr(e) => top_exprs.push(e),
             _ => {}
         }
     }
-    let mut top_binder = Binder::new();
-    for e in &top_exprs {
-        bind_expr(e, &mut top_binder);
+    // Resumenes de forma de retorno por funcion (T-0026): punto fijo
+    // sobre los cuerpos ya enlazados; lo no resumido es Unknown.
+    FN_FORMS.with(|f| f.borrow_mut().clear());
+    for _ in 0..16 {
+        let mut changed = false;
+        for (name, params, body) in &defs {
+            let fr = bind_body(params, body);
+            let rf = return_form(body, &fr);
+            let prev =
+                FN_FORMS.with(|f| f.borrow_mut().insert((*name).clone(), rf));
+            if prev != Some(rf) {
+                changed = true;
+            }
+            fn_frames.insert((*name).clone(), fr);
+        }
+        if !changed {
+            break;
+        }
     }
-    let top_frame = top_binder.finish(0);
+    let mut top_seed: HashMap<i32, NumForm> = HashMap::new();
+    let mut top_frame = {
+        let mut b = Binder::new(top_seed.clone());
+        for e in &top_exprs {
+            bind_expr(e, &mut b);
+        }
+        b.finish(0)
+    };
+    for _ in 0..15 {
+        if top_frame.forms == top_seed {
+            break;
+        }
+        top_seed = top_frame.forms.clone();
+        let mut b = Binder::new(top_seed.clone());
+        for e in &top_exprs {
+            bind_expr(e, &mut b);
+        }
+        top_frame = b.finish(0);
+    }
     for item in &checked.items {
         if let tino_syntax::parser::Item::Fundef { name, .. } = item {
             a.user_funcs.insert(name.clone());
@@ -2237,13 +2286,72 @@ fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
 }
 
 /// Anota slots/capturas en todos los nodos de un cuerpo de funcion.
+/// Las formas por slot se iteran hasta el punto fijo (una asignacion
+/// dentro de un bucle debe ensanchar la forma de usos anteriores).
 fn bind_body(params: &[tino_syntax::parser::Param], body: &[Node]) -> Frame {
-    let mut b = Binder::new();
+    let mut seed: HashMap<i32, NumForm> = HashMap::new();
+    let mut frame = bind_body_once(params, body, seed.clone());
+    for _ in 0..15 {
+        if frame.forms == seed {
+            break;
+        }
+        seed = frame.forms.clone();
+        frame = bind_body_once(params, body, seed.clone());
+    }
+    frame
+}
+
+fn bind_body_once(
+    params: &[tino_syntax::parser::Param],
+    body: &[Node],
+    seed: HashMap<i32, NumForm>,
+) -> Frame {
+    let mut b = Binder::new(seed);
     for pr in params {
         b.alloc(&pr.name);
     }
     bind_block(body, &mut b);
     b.finish(0)
+}
+
+/// Forma numerica de lo que una funcion devuelve: union de los
+/// `return` y del valor implicito (el `ExprStmt` final de cada
+/// bloque alcanzable), con las formas del marco ya enlazado.
+fn stmt_returns_form(stmts: &[Node], fr: &Frame, acc: &mut Option<NumForm>) {
+    let n = stmts.len();
+    for (i, st) in stmts.iter().enumerate() {
+        match &st.kind {
+            Kind::Return { e } => {
+                let f = num_form(e, &fr.forms);
+                *acc = Some(acc.map_or(f, |a| a.join(f)));
+            }
+            Kind::ExprStmt { e } if i + 1 == n => {
+                let f = num_form(e, &fr.forms);
+                *acc = Some(acc.map_or(f, |a| a.join(f)));
+            }
+            Kind::If { then, els, .. } => {
+                stmt_returns_form(then, fr, acc);
+                if let Some(eb) = els {
+                    stmt_returns_form(eb, fr, acc);
+                }
+            }
+            Kind::Cases { arms, other, .. } => {
+                for arm in arms {
+                    stmt_returns_form(&arm.body, fr, acc);
+                }
+                if let Some(ob) = other {
+                    stmt_returns_form(ob, fr, acc);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn return_form(body: &[Node], fr: &Frame) -> NumForm {
+    let mut acc = None;
+    stmt_returns_form(body, fr, &mut acc);
+    acc.unwrap_or(NumForm::Unknown)
 }
 
 fn bind_block(stmts: &[Node], b: &mut Binder) {
@@ -2264,6 +2372,17 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 _ => -1,
             };
             st.slot.set(off);
+            if off != -1 {
+                // declaracion: sin forma previa en este pase manda la
+                // del inicializador; con semilla de un pase anterior
+                // (punto fijo) se ensancha por union
+                let f = num_form(init, &b.forms);
+                let joined = match b.forms.get(&off).copied() {
+                    Some(old) => old.join(f),
+                    None => f,
+                };
+                b.forms.insert(off, joined);
+            }
             if off != -1 {
                 match &init.kind {
                     Kind::Ctor { name, .. } => {
@@ -2296,6 +2415,9 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             });
             if path.is_empty() {
                 if let Some(Binding::Slot(off)) = b.lookup(name) {
+                    let f = num_form(init, &b.forms);
+                    let old = b.forms.get(&off).copied().unwrap_or(NumForm::Unknown);
+                    b.forms.insert(off, old.join(f));
                     match &init.kind {
                         Kind::Ctor { name: cn, .. } => {
                             b.ctor_names.insert(off, cn.clone());
@@ -2425,7 +2547,7 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             }
             e.cap_src.replace(Some(srcs));
             // cuerpo del literal: marco propio, capturas primero
-            let mut fb = Binder::new();
+            let mut fb = Binder::new(HashMap::new());
             for (i, c) in caps.iter().enumerate() {
                 fb.scopes[0].insert(c.clone(), Binding::Cap(i));
             }
@@ -2474,6 +2596,12 @@ fn bind_expr(e: &Node, b: &mut Binder) {
 
 thread_local! {
     static FRAMES: std::cell::RefCell<HashMap<usize, Frame>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+// Resumenes de forma numerica de retorno por funcion (T-0026).
+thread_local! {
+    static FN_FORMS: std::cell::RefCell<HashMap<String, NumForm>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -2568,22 +2696,46 @@ impl Asm {
             Kind::Neg { a } => {
                 self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
-                if is_real_ty(&a.ty(), aliases) && may_intform(a, aliases) {
-                    // forma entera cruda: negacion entera; si no, el
-                    // bit de signo sobre los bits f64
-                    let int_l = self.label();
-                    let done_l = self.label();
-                    self.jcc_intform(0, &int_l);
-                    self.movabs_rcx_imm(i64::MIN);
-                    self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
-                    self.jmp(&done_l);
-                    self.mark(&int_l);
-                    self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
-                    self.mark(&done_l);
-                } else if is_real_ty(&a.ty(), aliases) {
-                    // bits f64 puros: voltear el signo
-                    self.movabs_rcx_imm(i64::MIN);
-                    self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                if is_real_ty(&a.ty(), aliases) {
+                    match form_of(a, frame) {
+                        NumForm::Float => {
+                            // bits f64 puros: voltear el signo
+                            self.movabs_rcx_imm(i64::MIN);
+                            self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                        }
+                        NumForm::Int => {
+                            // forma entera conocida: negacion entera
+                            // con el mismo overflow que el espec
+                            let fail = self.new_fail(
+                                &format!(
+                                    "overflow: -({}) does not fit Int64 (line {})",
+                                    i64::MIN, e.line
+                                ),
+                                ctx.upto,
+                            );
+                            self.cmp_rax_imm(i64::MIN);
+                            self.jcc(4, &fail); // je: INT64_MIN
+                            self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+                        }
+                        NumForm::Unknown => {
+                            if may_intform(a, aliases) {
+                                // forma entera cruda: negacion entera;
+                                // si no, el bit de signo sobre los bits f64
+                                let int_l = self.label();
+                                let done_l = self.label();
+                                self.jcc_intform(0, &int_l);
+                                self.movabs_rcx_imm(i64::MIN);
+                                self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                                self.jmp(&done_l);
+                                self.mark(&int_l);
+                                self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+                                self.mark(&done_l);
+                            } else {
+                                self.movabs_rcx_imm(i64::MIN);
+                                self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                            }
+                        }
+                    }
                 } else {
                     // -INT64_MIN no cabe en Int64: mismo overflow de runtime
                     // que el espec (como en binop), nunca envoltura silenciosa.
@@ -2807,10 +2959,18 @@ impl Asm {
                             self.pop_rax();
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &arg.ty(), aliases);
-                            let pr = if is_real_ty(&arg.ty(), aliases)
-                                && !may_intform(arg, aliases)
-                            {
-                                "q_real_f".to_string()
+                            let pr = if is_real_ty(&arg.ty(), aliases) {
+                                match form_of(arg, frame) {
+                                    NumForm::Float => "q_real_f".to_string(),
+                                    NumForm::Int => "q_int".to_string(),
+                                    NumForm::Unknown => {
+                                        if !may_intform(arg, aliases) {
+                                            "q_real_f".to_string()
+                                        } else {
+                                            q_printer_for(&arg.ty(), aliases)
+                                        }
+                                    }
+                                }
                             } else {
                                 q_printer_for(&arg.ty(), aliases)
                             };
@@ -4030,7 +4190,7 @@ impl Asm {
                 let (na, nb) =
                     (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
                 if (na == 1 || nb == 1) && na != 2 && nb != 2 {
-                    self.emit_float_cmp(op, a, b, aliases);
+                    self.emit_float_cmp(op, a, b, frame, aliases);
                     return Ok(());
                 }
                 let ka = cmp_kind(&a.ty(), aliases);
@@ -4054,7 +4214,7 @@ impl Asm {
                 let (na, nb) =
                     (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
                 if (na == 1 || nb == 1) && na != 2 && nb != 2 {
-                    self.emit_float_cmp(op, a, b, aliases);
+                    self.emit_float_cmp(op, a, b, frame, aliases);
                     return Ok(());
                 }
                 let base_de = |t: &Ty| match resolve(t, aliases) {
@@ -4121,7 +4281,7 @@ impl Asm {
                         num_kind(&b.ty(), aliases),
                     );
                     if (na == 1 || nb == 1) && na != 2 && nb != 2 {
-                        self.emit_float_arith(e, a, b, op, ctx, aliases)?;
+                        self.emit_float_arith(e, a, b, frame, op, ctx, aliases)?;
                         return Ok(());
                     }
                 }
@@ -4148,38 +4308,62 @@ impl Asm {
     }
 
     /// rax (a) -> xmm0 como flotante: bits si Real, conversion si Int.
-    fn load_num_xmm0(&mut self, n: &Node, aliases: &Aliases) {
-        if is_real_ty(&n.ty(), aliases) && may_intform(n, aliases) {
-            // forma entera cruda -> conversion; bits f64 -> tal cual
-            let int_l = self.label();
-            let done_l = self.label();
-            self.jcc_intform(0, &int_l);
-            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
-            self.jmp(&done_l);
-            self.mark(&int_l);
-            self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
-            self.mark(&done_l);
-        } else if is_real_ty(&n.ty(), aliases) {
-            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+    fn load_num_xmm0(&mut self, n: &Node, frame: &Frame, aliases: &Aliases) {
+        if is_real_ty(&n.ty(), aliases) {
+            match form_of(n, frame) {
+                NumForm::Float => {
+                    self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                }
+                NumForm::Int => {
+                    self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                }
+                NumForm::Unknown => {
+                    if may_intform(n, aliases) {
+                        // forma entera cruda -> conversion; bits f64 -> tal cual
+                        let int_l = self.label();
+                        let done_l = self.label();
+                        self.jcc_intform(0, &int_l);
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                        self.jmp(&done_l);
+                        self.mark(&int_l);
+                        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                        self.mark(&done_l);
+                    } else {
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                    }
+                }
+            }
         } else {
             self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
         }
     }
 
     /// rcx (b) -> xmm1 como flotante.
-    fn load_num_xmm1(&mut self, n: &Node, aliases: &Aliases) {
-        if is_real_ty(&n.ty(), aliases) && may_intform(n, aliases) {
-            // forma entera cruda -> conversion; bits f64 -> tal cual
-            let int_l = self.label();
-            let done_l = self.label();
-            self.jcc_intform(1, &int_l);
-            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
-            self.jmp(&done_l);
-            self.mark(&int_l);
-            self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
-            self.mark(&done_l);
-        } else if is_real_ty(&n.ty(), aliases) {
-            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+    fn load_num_xmm1(&mut self, n: &Node, frame: &Frame, aliases: &Aliases) {
+        if is_real_ty(&n.ty(), aliases) {
+            match form_of(n, frame) {
+                NumForm::Float => {
+                    self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                }
+                NumForm::Int => {
+                    self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+                }
+                NumForm::Unknown => {
+                    if may_intform(n, aliases) {
+                        // forma entera cruda -> conversion; bits f64 -> tal cual
+                        let int_l = self.label();
+                        let done_l = self.label();
+                        self.jcc_intform(1, &int_l);
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                        self.jmp(&done_l);
+                        self.mark(&int_l);
+                        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+                        self.mark(&done_l);
+                    } else {
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                    }
+                }
+            }
         } else {
             self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
         }
@@ -4187,9 +4371,9 @@ impl Asm {
 
     /// Comparacion numerica con al menos un operando Real: ucomisd y
     /// setcc; con NaN toda comparacion es falsa (como en el espec).
-    fn emit_float_cmp(&mut self, op: &str, a: &Node, b: &Node, aliases: &Aliases) {
-        self.load_num_xmm0(a, aliases);
-        self.load_num_xmm1(b, aliases);
+    fn emit_float_cmp(&mut self, op: &str, a: &Node, b: &Node, frame: &Frame, aliases: &Aliases) {
+        self.load_num_xmm0(a, frame, aliases);
+        self.load_num_xmm1(b, frame, aliases);
         self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
         let nan_l = self.label();
         let end_l = self.label();
@@ -4217,6 +4401,7 @@ impl Asm {
         e: &Node,
         a: &Node,
         b: &Node,
+        frame: &Frame,
         op: &str,
         ctx: &mut Ctx,
         aliases: &Aliases,
@@ -4226,15 +4411,23 @@ impl Asm {
         // entera, como el espec (`x: Real = 2; x + 0` imprime `2`).
         let float_l = self.label();
         let done_l = self.label();
-        if may_intform(a, aliases) && may_intform(b, aliases) {
-            let a_int = self.label();
-            let int_l = self.label();
-            self.jcc_intform(0, &a_int);
-            self.jmp(&float_l);
-            self.mark(&a_int);
-            self.jcc_intform(1, &int_l);
-            self.jmp(&float_l);
-            self.mark(&int_l);
+        let fa = form_of(a, frame);
+        let fb = form_of(b, frame);
+        let both_int = fa == NumForm::Int && fb == NumForm::Int;
+        let any_float = fa == NumForm::Float || fb == NumForm::Float;
+        if both_int
+            || (!any_float && may_intform(a, aliases) && may_intform(b, aliases))
+        {
+            if !both_int {
+                let a_int = self.label();
+                let int_l = self.label();
+                self.jcc_intform(0, &a_int);
+                self.jmp(&float_l);
+                self.mark(&a_int);
+                self.jcc_intform(1, &int_l);
+                self.jmp(&float_l);
+                self.mark(&int_l);
+            }
         match op {
             "+" => self.b.extend(&[0x48, 0x01, 0xC8]), // add rax, rcx
             "-" => self.b.extend(&[0x48, 0x29, 0xC8]), // sub rax, rcx
@@ -4253,8 +4446,8 @@ impl Asm {
             self.jmp(&done_l);
             self.mark(&float_l);
         }
-        self.load_num_xmm0(a, aliases);
-        self.load_num_xmm1(b, aliases);
+        self.load_num_xmm0(a, frame, aliases);
+        self.load_num_xmm1(b, frame, aliases);
         match op {
             "+" => self.b.extend(&[0xF2, 0x0F, 0x58, 0xC1]), // addsd xmm0, xmm1
             "-" => self.b.extend(&[0xF2, 0x0F, 0x5C, 0xC1]), // subsd xmm0, xmm1
@@ -5467,6 +5660,81 @@ fn is_intlike_ty(t: &Ty, aliases: &Aliases) -> bool {
         },
         _ => false,
     }
+}
+
+/// Forma numerica de un valor en tiempo de ejecucion: el espec
+/// conserva la forma del valor que se asigno (un `2` guardado en un
+/// `Real` sigue siendo entero al imprimir). Sin tags en runtime, el
+/// compilador rastrea la forma estaticamente por variable y por
+/// retorno de funcion (T-0026); `Unknown` conserva la discriminacion
+/// por rango heredada (`jcc_intform`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NumForm {
+    Int,
+    Float,
+    Unknown,
+}
+
+impl NumForm {
+    fn join(self, other: NumForm) -> NumForm {
+        if self == other {
+            self
+        } else {
+            NumForm::Unknown
+        }
+    }
+}
+
+fn num_form(n: &Node, vf: &HashMap<i32, NumForm>) -> NumForm {
+    FN_FORMS.with(|ff| {
+        let ff = ff.borrow();
+        num_form_in(n, vf, &ff)
+    })
+}
+
+fn num_form_in(
+    n: &Node,
+    vf: &HashMap<i32, NumForm>,
+    ff: &HashMap<String, NumForm>,
+) -> NumForm {
+    match &n.kind {
+        Kind::Lit(Lit::Int(_)) => NumForm::Int,
+        Kind::Lit(Lit::Float(_)) => NumForm::Float,
+        Kind::Var(_) => {
+            let slot = n.slot.get();
+            if slot != -1 {
+                vf.get(&slot).copied().unwrap_or(NumForm::Unknown)
+            } else {
+                NumForm::Unknown
+            }
+        }
+        Kind::Neg { a } => num_form_in(a, vf, ff),
+        Kind::Bin { op, a, b }
+            if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") =>
+        {
+            let fa = num_form_in(a, vf, ff);
+            let fb = num_form_in(b, vf, ff);
+            if fa == NumForm::Float || fb == NumForm::Float {
+                NumForm::Float
+            } else if fa == NumForm::Int && fb == NumForm::Int {
+                NumForm::Int
+            } else {
+                NumForm::Unknown
+            }
+        }
+        Kind::Call { f, .. } => {
+            if let Kind::Var(name) = &f.kind {
+                ff.get(name).copied().unwrap_or(NumForm::Unknown)
+            } else {
+                NumForm::Unknown
+            }
+        }
+        _ => NumForm::Unknown,
+    }
+}
+
+fn form_of(n: &Node, frame: &Frame) -> NumForm {
+    num_form(n, &frame.forms)
 }
 
 /// Clase numerica estatica: 0 entero, 1 real, 2 otro.

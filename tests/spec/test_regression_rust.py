@@ -759,6 +759,74 @@ class TestRealT0003(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestNumericFormT0026(RustBase):
+    """T-0026 (fase honesta): la forma numerica se rastrea en tiempo de
+    compilacion por variable y por retorno; donde se demuestra, el
+    consumidor no discrimina por rango (los bits 0 son el flotante
+    +0.0 y 9007199254740993 es un entero, no un f64 subnormal). Los
+    flujos de forma desconocida conservan la discriminacion por
+    rango heredada hasta que lleguen los tags por tipo."""
+
+    CASES = {
+        "var_flotante_cero": (
+            "main(): none\n"
+            "    x: Real = 0.0\n"
+            "    print(x)\n"
+            "    print(-x)\n"
+            "    print(x + 0)\n"
+            "    print(x + 0.0)\n"
+        ),
+        "var_entero_grande": (
+            "main(): none\n"
+            "    y: Real = 9007199254740993\n"
+            "    print(y)\n"
+            "    print(y + 0)\n"
+            "    print(y + 0.0)\n"
+            "    print(-y)\n"
+        ),
+        "retornos_con_forma": (
+            "f(): Real\n"
+            "    return 0.0\n"
+            "g(): Real\n"
+            "    return 9007199254740993\n"
+            "h(): Real\n"
+            "    return 2.5\n"
+            "main(): none\n"
+            "    print(f())\n"
+            "    print(g())\n"
+            "    print(h())\n"
+        ),
+        "parametro_desconocido_valores_normales": (
+            "f(a: Real): none\n"
+            "    print(a)\n"
+            "main(): none\n"
+            "    f(2.5)\n"
+            "    f(2)\n"
+        ),
+        "asignacion_mixta_normales": (
+            "main(): none\n"
+            "    z: Real = 2\n"
+            "    z = 2.5\n"
+            "    print(z)\n"
+            "    w: Real = 0.0\n"
+            "    if true\n"
+            "        w = 3\n"
+            "    print(w)\n"
+        ),
+        "lista_literal_con_formas": (
+            "main(): none\n"
+            "    print([0.0, 2, 2.5])\n"
+        ),
+    }
+
+    def test_numeric_form_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 
