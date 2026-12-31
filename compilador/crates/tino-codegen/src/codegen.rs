@@ -528,6 +528,10 @@ pub struct Frame {
     /// tipo declarado de cada slot (VarDecl/parametros): coercion
     /// Int -> Real en asignaciones
     tys: std::collections::HashMap<i32, Ty>,
+    /// nombre del constructor que construyo el valor vigente de
+    /// cada slot (la identidad nominal del espec sigue al
+    /// constructor, no al tipo declarado; ver eq_shape_var)
+    ctor_names: HashMap<i32, String>,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -544,6 +548,7 @@ struct Binder {
     n: i32,
     clos: i32,
     tys: HashMap<i32, Ty>,
+    ctor_names: HashMap<i32, String>,
 }
 
 impl Binder {
@@ -554,6 +559,7 @@ impl Binder {
             n: 112,
             clos: -1,
             tys: HashMap::new(),
+            ctor_names: HashMap::new(),
         }
     }
     fn alloc(&mut self, name: &str) -> Binding {
@@ -588,6 +594,7 @@ impl Binder {
             lp2: -104,
             frame,
             tys: std::mem::take(&mut self.tys),
+            ctor_names: std::mem::take(&mut self.ctor_names),
         }
     }
 }
@@ -2276,6 +2283,24 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             st.slot.set(off);
             if off != -1 {
                 b.tys.insert(off, ty.clone());
+                match &init.kind {
+                    Kind::Ctor { name, .. } => {
+                        b.ctor_names.insert(off, name.clone());
+                    }
+                    Kind::Var(src) => {
+                        // el tag viaja con el valor: copiar el origen
+                        let copia = b.lookup(src).and_then(|bd| match bd {
+                            Binding::Slot(soff) => {
+                                b.ctor_names.get(&soff).cloned()
+                            }
+                            _ => None,
+                        });
+                        if let Some(cn) = copia {
+                            b.ctor_names.insert(off, cn);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Kind::Assign { name, path, init } => {
@@ -2289,6 +2314,34 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 Some(Binding::Slot(off)) => off,
                 _ => -1,
             });
+            if path.is_empty() {
+                if let Some(Binding::Slot(off)) = b.lookup(name) {
+                    match &init.kind {
+                        Kind::Ctor { name: cn, .. } => {
+                            b.ctor_names.insert(off, cn.clone());
+                        }
+                        Kind::Var(src) => {
+                            let copia = b.lookup(src).and_then(|bd| match bd {
+                                Binding::Slot(soff) => {
+                                    b.ctor_names.get(&soff).cloned()
+                                }
+                                _ => None,
+                            });
+                            match copia {
+                                Some(cn) => {
+                                    b.ctor_names.insert(off, cn);
+                                }
+                                None => {
+                                    b.ctor_names.remove(&off);
+                                }
+                            }
+                        }
+                        _ => {
+                            b.ctor_names.remove(&off);
+                        }
+                    }
+                }
+            }
             for step in path {
                 if let tino_syntax::parser::TargetStep::Index { idx, .. } = step {
                     bind_expr(idx, b);
@@ -2523,7 +2576,7 @@ impl Asm {
                 self.emit(b, frame, ctx, aliases)?;
                 self.pop_rcx(); // b
                 self.pop_rax(); // a
-                self.binop(e, op, a, b, ctx, aliases)?;
+                self.binop(e, op, a, b, frame, ctx, aliases)?;
             }
             Kind::Un { a } => {
                 self.emit(a, frame, ctx, aliases)?;
@@ -3689,12 +3742,13 @@ impl Asm {
     fn emit_eq_values(
         &mut self,
         e: &Node,
-        ta: &Ty,
-        tb: &Ty,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        let sa = eq_shape(ta, aliases, 0);
-        let sb = eq_shape(tb, aliases, 0);
+        let sa = eq_shape_var(a, frame, aliases);
+        let sb = eq_shape_var(b, frame, aliases);
         self.emit_eq_shape(e, &sa, &sb)
     }
 
@@ -3974,6 +4028,7 @@ impl Asm {
         op: &str,
         a: &Node,
         b: &Node,
+        frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
@@ -3988,7 +4043,7 @@ impl Asm {
                         || matches!(t, Ty::Struct(_) | Ty::List(_, ..) | Ty::Map(..))
                 };
                 if especial(&ta) || especial(&tb) {
-                    self.emit_eq_values(e, &a.ty(), &b.ty(), aliases)?;
+                    self.emit_eq_values(e, a, b, frame, aliases)?;
                     if op == "<>" {
                         self.b.extend(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
                     }
@@ -4940,6 +4995,26 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
         }
         _ => EqShape::Dyn,
     }
+}
+
+/// Forma de igualdad de un operando: la de su tipo estatico, salvo
+/// que sea una variable cuyo valor vigente nacio de un constructor
+/// (`r: R = P(..)`): el espec etiqueta el valor con el nombre del
+/// constructor al construirlo, asi que la identidad nominal sigue
+/// ese nombre y no el declarado. Aproximacion de flujo: el binder
+/// anota el constructor de cada declaracion/asignacion en orden de
+/// programa; parametros, capturas y ramas conservan el nombre
+/// declarado (residual documentado en el roadmap).
+fn eq_shape_var(n: &Node, frame: &Frame, aliases: &Aliases) -> EqShape {
+    let sh = eq_shape(&n.ty(), aliases, 0);
+    if let Kind::Var(_) = &n.kind {
+        if let EqShape::Struct(_, fields) = &sh {
+            if let Some(cn) = frame.ctor_names.get(&n.slot.get()) {
+                return EqShape::Struct(cn.clone(), fields.clone());
+            }
+        }
+    }
+    sh
 }
 
 /// ¿El tipo `hint` (una union, tipicamente) contiene ramas de la
