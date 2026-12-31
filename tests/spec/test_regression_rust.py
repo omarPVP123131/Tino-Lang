@@ -1661,6 +1661,63 @@ class TestUndispatchableUnionsT0029(RustBase):
                 self.assertNotEqual(rc_s, 2)
 
 
+class TestStructNominalIdT0030(RustBase):
+    """T-0030: la identidad nominal del struct viaja en la palabra
+    0 del valor (id del constructor que lo construyo), asi que la
+    igualdad nominal sigue al valor por parametros, retornos,
+    contenedores y campos, no solo por declaracion/asignacion
+    directa. Antes: salida falsa rc 0 en esos flujos."""
+
+    PARITY = {
+        "por_parametro": (
+            "P = (x: Int)\nR = P\nf(v: R): Bool\n"
+            "    return v == P(x: 1)\nmain(): none\n"
+            "    print(f(P(x: 1)))\n"
+        ),
+        "por_retorno": (
+            "P = (x: Int)\nR = P\nf(): R\n"
+            "    return P(x: 1)\nmain(): none\n"
+            "    print(f() == P(x: 1))\n"
+        ),
+        "por_retorno_de_var": (
+            "P = (x: Int)\nf(): P\n"
+            "    v = P(x: 1)\n    return v\nmain(): none\n"
+            "    print(f() == P(x: 1))\n"
+        ),
+        "por_lista": (
+            "P = (x: Int)\nR = P\nmain(): none\n"
+            "    xs: [R] = [P(x: 1)]\n"
+            "    print(xs[0] == P(x: 1))\n"
+        ),
+        "por_mapa": (
+            "P = (x: Int)\nR = P\nmain(): none\n"
+            "    m: [Text: R] = [\"a\": P(x: 1)]\n"
+            "    print(m[\"a\"] == P(x: 1))\n"
+        ),
+        "por_campo_de_struct": (
+            "P = (x: Int)\nS = (p: P)\nR = P\nmain(): none\n"
+            "    s = S(p: P(x: 1))\n"
+            "    print(s.p == P(x: 1))\n"
+        ),
+        "constructor_distinto_mismos_campos": (
+            "P = (x: Int)\nQ = (x: Int)\nmain(): none\n"
+            "    print(P(x: 1) == Q(x: 1))\n"
+        ),
+        "ctor_por_alias": (
+            "P = (x: Int)\nR = P\ng(v: R): Bool\n"
+            "    return v == R(x: 1)\nmain(): none\n"
+            "    print(g(R(x: 1)))\n    print(g(P(x: 1)))\n"
+        ),
+    }
+
+    def test_nominal_id_flows(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestNumericUnionsT0026(RustBase):
     """T-0026 (uniones numericas): los elementos/campos/valores
     `Int | Real` (y las uniones con `Real` en general) viajan

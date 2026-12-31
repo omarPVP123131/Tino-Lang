@@ -4735,7 +4735,8 @@ impl<'a> Checker<'a> {
                                 // offset en bytes con los campos
                                 // `Real` exactos pareados (payload,
                                 // tag): 16 bytes por campo pareado
-                                let mut o = 0;
+                                // palabra 0: id nominal (T-0030)
+                                let mut o = 8;
                                 for (_, oft) in fields.iter().take(i) {
                                     o += if Self::is_paired_field_ty(
                                         oft, self.aliases,

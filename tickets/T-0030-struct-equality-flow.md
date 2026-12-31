@@ -1,6 +1,6 @@
 # T-0030 — Igualdad nominal de structs: el flujo por parámetros, ramas y contenedores no se sigue
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: paridad
 - RFC relacionado: RFC 0004
@@ -33,5 +33,16 @@ Las tres anteriores.
 
 ## Resolución
 
-Pendiente. La aproximación actual cubre declaración/asignación directa
-y copia variable a variable (ver `eq_shape_var` en codegen).
+Cerrado con id nominal en runtime: el layout del struct gana
+una palabra 0 con el id del constructor escrito (`ctor_id` en
+codegen, espejado el offset en el checker). Ese id viaja con el
+valor por parametros, retornos (copia por `emit_copy_to`),
+listas, mapas, campos y capturas, y `emit_eq_shape` compara ids
+en la palabra 0 antes que los campos: dos valores construidos
+con distinto nombre nunca son iguales aunque el flujo estatico
+los confunda, y dos del mismo constructor lo son por cualquier
+camino. `merge_numeric_shapes` ya no exige el mismo nombre
+estatico (la compatibilidad la dan los campos; la identidad, el
+id). Regresiones: `TestStructNominalIdT0030` (8 casos de paridad
+por tupla completa: parametro, retorno, lista, mapa, campo,
+constructor distinto, constructor por alias).

@@ -195,6 +195,8 @@ struct Asm {
     rodata: Vec<(String, Vec<u8>)>,
     fails: Vec<Fail>,
     atom_map: HashMap<String, i32>,
+    /// T-0030: ids nominales de constructor (palabra 0 del valor)
+    ctor_map: HashMap<String, i64>,
     atom_slots: Vec<Option<String>>,
     user_funcs: std::collections::HashSet<String>,
     /// T-0026 fase 1: tipos de parametro por funcion definida
@@ -232,6 +234,7 @@ impl Asm {
             rodata: Vec::new(),
             fails: Vec::new(),
             atom_map: HashMap::new(),
+            ctor_map: HashMap::new(),
             atom_slots: Vec::new(),
             user_funcs: std::collections::HashSet::new(),
             fn_param_tys: HashMap::new(),
@@ -520,6 +523,19 @@ impl Asm {
         v.extend(bs);
         self.str_blob(v)
     }
+    /// Id nominal de un constructor (palabra 0 del struct en
+    /// memoria); 0 queda reservado como invalido.
+    fn ctor_id(&mut self, name: &str) -> i64 {
+        match self.ctor_map.get(name) {
+            Some(&i) => i,
+            None => {
+                let i = self.ctor_map.len() as i64 + 1;
+                self.ctor_map.insert(name.to_string(), i);
+                i
+            }
+        }
+    }
+
     fn atom_id(&mut self, name: &str) -> i32 {
         let id = match self.atom_map.get(name) {
             Some(&i) => i,
@@ -3446,7 +3462,7 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             // exacto (payload, tag) ocupa dos slots (T-0026)
             let (_, total) = layout_of_ty(&e.ty(), &b.aliases);
             let total = if total == 0 {
-                8 * args.len() as i32
+                8 + 8 * args.len() as i32
             } else {
                 total
             };
@@ -3931,7 +3947,7 @@ impl Asm {
                     let (off, paired) = layout
                         .get(idx)
                         .copied()
-                        .unwrap_or((idx as i32 * 8, false));
+                        .unwrap_or((8 + idx as i32 * 8, false));
                     if paired {
                         // el tag queda en rcx (rcx_tagged); se lee
                         // antes que el payload pise rax
@@ -3950,14 +3966,19 @@ impl Asm {
                     }
                 }
             }
-            Kind::Ctor { args, .. } => {
-                let ptr = e as *const Node as usize;
-                let _ = ptr;
+            Kind::Ctor { name, args } => {
                 let base = e.slot.get();
                 if base == -1 {
                     return Err(internal("slot de ctor sin asignar"));
                 }
                 let (layout, _) = layout_of_ty(&e.ty(), aliases);
+                // palabra 0: id nominal del constructor escrito
+                // (la identidad viaja con el valor por cualquier
+                // flujo: parametros, contenedores, retornos)
+                let cid = self.ctor_id(name);
+                self.b.extend(&[0x48, 0xB8]); // movabs rax, id
+                self.b.extend(&cid.to_le_bytes());
+                self.store_rbp(base, Reg::Rax);
                 for (i, arg) in args.iter().enumerate() {
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
@@ -3983,7 +4004,7 @@ impl Asm {
                     let (off, paired) = layout
                         .get(i)
                         .copied()
-                        .unwrap_or((8 * i as i32, false));
+                        .unwrap_or((8 + 8 * i as i32, false));
                     self.store_rbp(base + off, Reg::Rax);
                     if paired {
                         self.emit_tag_for(&arg.v, frame, aliases);
@@ -4928,6 +4949,11 @@ impl Asm {
                 self.b.extend(&[0x50]); // push origen
                 heap_alloc(self, total as i64); // rax = dst
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
+                // palabra 0: el id nominal viaja con la copia
+                self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax,[rsp+8]
+                self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
+                self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
+                self.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
                 for (i, (_, ft)) in fields.iter().enumerate() {
                     let (off, paired) = layout[i];
                     // valor = [origen + off]
@@ -6060,15 +6086,28 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xCE]); // mov rsi, rcx
                 self.call("r_eq_bytes");
             }
-            (EqShape::Struct(na, fa), EqShape::Struct(nb, fb))
-                if na == nb =>
-            {
+            (EqShape::Struct(_, fa), EqShape::Struct(_, fb)) => {
+                if fa.len() != fb.len() {
+                    // aridades distintas: nunca iguales
+                    self.mov_rax_imm32(0);
+                    return Ok(());
+                }
                 let false_l = self.label();
                 let end_l = self.label();
                 self.push_rax(); // a
                 self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
-                let mut offa: i32 = 0;
-                let mut offb: i32 = 0;
+                // T-0030: la identidad nominal la decide la
+                // palabra 0 en runtime, no el flujo estatico;
+                // distinto constructor => nunca iguales aunque
+                // los campos coincidan
+                self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                self.load_mem(Reg::Rax, Reg::Rax, 0);
+                self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                self.load_mem(Reg::Rcx, Reg::Rcx, 0);
+                self.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.jcc(5, &false_l); // jne: otro constructor
+                let mut offa: i32 = 8;
+                let mut offb: i32 = 8;
                 for ((_, fsa, pa), (_, fsb, pb)) in
                     fa.iter().zip(fb.iter())
                 {
@@ -7596,14 +7635,11 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
     }
 }
 
-/// Forma de igualdad de un operando: la de su tipo estatico, salvo
-/// que sea una variable cuyo valor vigente nacio de un constructor
-/// (`r: R = P(..)`): el espec etiqueta el valor con el nombre del
-/// constructor al construirlo, asi que la identidad nominal sigue
-/// ese nombre y no el declarado. Aproximacion de flujo: el binder
-/// anota el constructor de cada declaracion/asignacion en orden de
-/// programa; parametros, capturas y ramas conservan el nombre
-/// declarado (residual documentado en el roadmap).
+/// Forma de igualdad de un operando: la del tipo estatico.
+/// Desde T-0030 la identidad nominal la lleva la palabra 0 del
+/// valor en runtime (id del constructor que lo construyo), asi
+/// que el seguimiento estatico de `ctor_names` solo afina la
+/// compatibilidad de formas; la comparacion decide por id.
 fn eq_shape_var(n: &Node, frame: &Frame, aliases: &Aliases) -> EqShape {
     let sh = eq_shape(&eff_ty(n, frame, aliases), aliases, 0);
     if let Kind::Var(_) = &n.kind {
@@ -8870,8 +8906,8 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
                 *pva && *pvb,
             ))
         }
-        (EqShape::Struct(na, fa), EqShape::Struct(nb, fb))
-            if na == nb && fa.len() == fb.len() =>
+        (EqShape::Struct(na, fa), EqShape::Struct(_, fb))
+            if fa.len() == fb.len() =>
         {
             let mut out = Vec::new();
             for ((na, ta, pa), (nb, tb, _)) in fa.iter().zip(fb.iter()) {
@@ -8912,14 +8948,15 @@ fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
 }
 
 /// Layout de un struct en memoria: (offset, pareado) por campo y
-/// total en bytes. Campo `Real` exacto: (payload, tag), 16 bytes;
-/// el resto, 8 (T-0026 fase 1, contenedores).
+/// total en bytes. Palabra 0: id nominal del constructor
+/// (T-0030); los campos siguen. Campo `Real` exacto: (payload,
+/// tag), 16 bytes; el resto, 8 (T-0026 fase 1, contenedores).
 fn struct_layout(
     fields: &[(String, Ty)],
     aliases: &Aliases,
 ) -> (Vec<(i32, bool)>, i32) {
     let mut out = Vec::with_capacity(fields.len());
-    let mut off = 0;
+    let mut off = 8; // palabra 0: id nominal del constructor
     for (_, ft) in fields {
         let paired = field_paired(ft, aliases);
         out.push((off, paired));
