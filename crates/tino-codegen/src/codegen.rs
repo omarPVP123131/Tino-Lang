@@ -341,6 +341,61 @@ impl Asm {
         self.jmp(int_l);
         self.mark(&no_l);
     }
+    /// Fija el tag de forma (en rcx) para guardar junto al payload
+    /// que ya esta en rax: forma estatica si se demuestra; si no, el
+    /// tag de la variable origen; si no, la discriminacion por rango
+    /// heredada (transicion hasta etiquetar parametros y retornos).
+    fn emit_tag_for(&mut self, init: &Node, frame: &Frame, _aliases: &Aliases) {
+        match form_of(init, frame) {
+            NumForm::Float => {
+                self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+            }
+            NumForm::Int => {
+                self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+            }
+            NumForm::Unknown => {
+                if let Some(toff) = var_tag_slot(init, frame) {
+                    self.load_rbp(toff, Reg::Rcx);
+                } else {
+                    let int_l = self.label();
+                    let done_l = self.label();
+                    self.jcc_intform(0, &int_l);
+                    self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+                    self.jmp(&done_l);
+                    self.mark(&int_l);
+                    self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                    self.mark(&done_l);
+                }
+            }
+        }
+    }
+
+    /// Salta a `int_l` si `n` tiene forma entera: por forma estatica,
+    /// por tag en memoria (locales etiquetados) o, en transicion, por
+    /// la discriminacion por rango heredada.
+    fn emit_jump_if_intform(
+        &mut self,
+        n: &Node,
+        frame: &Frame,
+        src: u8,
+        int_l: &str,
+        aliases: &Aliases,
+    ) {
+        match form_of(n, frame) {
+            NumForm::Int => self.jmp(int_l),
+            NumForm::Float => {}
+            NumForm::Unknown => {
+                if let Some(toff) = tagged_real(n, frame, aliases) {
+                    self.load_rbp(toff, Reg::R10);
+                    self.b.extend(&[0x4D, 0x85, 0xD2]); // test r10, r10
+                    self.jcc(4, int_l); // je: tag entero
+                } else if may_intform(n, aliases) {
+                    self.jcc_intform(src, int_l);
+                }
+            }
+        }
+    }
+
     fn mov_rsi_label(&mut self, label: &str) {
         self.b.extend(&[0x48, 0xBE]);
         self.abs.push((self.here(), label.to_string()));
@@ -520,6 +575,9 @@ pub struct Frame {
     /// del valor (un Int en contexto Real imprime como entero); el
     /// analisis estatico la rastrea por variable y por retorno.
     forms: HashMap<i32, NumForm>,
+    /// T-0026 fase 1: slot de tag de forma junto al payload, por
+    /// variable local `Real` (payload -> tag).
+    tag_slots: HashMap<i32, i32>,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -536,16 +594,20 @@ struct Binder {
     n: i32,
     ctor_names: HashMap<i32, String>,
     forms: HashMap<i32, NumForm>,
+    tag_slots: HashMap<i32, i32>,
+    aliases: Aliases,
 }
 
 impl Binder {
-    fn new(seed: HashMap<i32, NumForm>) -> Binder {
+    fn new(seed: HashMap<i32, NumForm>, aliases: Aliases) -> Binder {
         // n deja fijos: clos=-8, pred=-16, buf_end=-80 (iguales en todo marco)
         Binder {
             scopes: vec![HashMap::new()],
             n: 112,
             ctor_names: HashMap::new(),
             forms: seed,
+            tag_slots: HashMap::new(),
+            aliases,
         }
     }
     fn alloc(&mut self, name: &str) -> Binding {
@@ -581,6 +643,7 @@ impl Binder {
             frame,
             ctor_names: std::mem::take(&mut self.ctor_names),
             forms: std::mem::take(&mut self.forms),
+            tag_slots: std::mem::take(&mut self.tag_slots),
         }
     }
 }
@@ -1617,6 +1680,18 @@ fn emit_print_literal(
             a.pop_rax();
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
             register_print_ty(a, &el.ty(), aliases);
+            if let Some(toff) = tagged_real(el, frame, aliases) {
+                let int_l = a.label();
+                let done_l = a.label();
+                a.load_rbp(toff, Reg::Rcx);
+                a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                a.jcc(4, &int_l); // je: forma entera (tag)
+                a.call("q_real_f");
+                a.jmp(&done_l);
+                a.mark(&int_l);
+                a.call("q_int");
+                a.mark(&done_l);
+            } else {
             let pr = if is_real_ty(&el.ty(), aliases) {
                 match form_of(el, frame) {
                     NumForm::Float => "q_real_f".to_string(),
@@ -1633,6 +1708,7 @@ fn emit_print_literal(
                 q_printer_nested(&el.ty(), aliases)
             };
             a.call(&pr);
+            }
         }
     }
     a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
@@ -1727,7 +1803,7 @@ pub fn compile(
     for _ in 0..16 {
         let mut changed = false;
         for (name, params, body) in &defs {
-            let fr = bind_body(params, body);
+            let fr = bind_body(params, body, aliases);
             let rf = return_form(body, &fr);
             let prev =
                 FN_FORMS.with(|f| f.borrow_mut().insert((*name).clone(), rf));
@@ -1742,7 +1818,7 @@ pub fn compile(
     }
     let mut top_seed: HashMap<i32, NumForm> = HashMap::new();
     let mut top_frame = {
-        let mut b = Binder::new(top_seed.clone());
+        let mut b = Binder::new(top_seed.clone(), aliases.clone());
         for e in &top_exprs {
             bind_expr(e, &mut b);
         }
@@ -1753,7 +1829,7 @@ pub fn compile(
             break;
         }
         top_seed = top_frame.forms.clone();
-        let mut b = Binder::new(top_seed.clone());
+        let mut b = Binder::new(top_seed.clone(), aliases.clone());
         for e in &top_exprs {
             bind_expr(e, &mut b);
         }
@@ -2298,15 +2374,19 @@ fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
 /// Anota slots/capturas en todos los nodos de un cuerpo de funcion.
 /// Las formas por slot se iteran hasta el punto fijo (una asignacion
 /// dentro de un bucle debe ensanchar la forma de usos anteriores).
-fn bind_body(params: &[tino_syntax::parser::Param], body: &[Node]) -> Frame {
+fn bind_body(
+    params: &[tino_syntax::parser::Param],
+    body: &[Node],
+    aliases: &Aliases,
+) -> Frame {
     let mut seed: HashMap<i32, NumForm> = HashMap::new();
-    let mut frame = bind_body_once(params, body, seed.clone());
+    let mut frame = bind_body_once(params, body, seed.clone(), aliases);
     for _ in 0..15 {
         if frame.forms == seed {
             break;
         }
         seed = frame.forms.clone();
-        frame = bind_body_once(params, body, seed.clone());
+        frame = bind_body_once(params, body, seed.clone(), aliases);
     }
     frame
 }
@@ -2315,8 +2395,9 @@ fn bind_body_once(
     params: &[tino_syntax::parser::Param],
     body: &[Node],
     seed: HashMap<i32, NumForm>,
+    aliases: &Aliases,
 ) -> Frame {
-    let mut b = Binder::new(seed);
+    let mut b = Binder::new(seed, aliases.clone());
     for pr in params {
         b.alloc(&pr.name);
     }
@@ -2374,7 +2455,7 @@ fn bind_block(stmts: &[Node], b: &mut Binder) {
 
 fn bind_stmt(st: &Node, b: &mut Binder) {
     match &st.kind {
-        Kind::VarDecl { name, init, .. } => {
+        Kind::VarDecl { name, ty, init, .. } => {
             bind_expr(init, b);
             b.alloc(name);
             let off = match b.lookup(name) {
@@ -2382,6 +2463,17 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 _ => -1,
             };
             st.slot.set(off);
+            if off != -1
+                && (is_real_ty(ty, &b.aliases)
+                    || is_real_ty(&init.ty(), &b.aliases))
+            {
+                // T-0026 fase 1: cada local Real lleva su tag de forma
+                // en el slot siguiente al payload
+                let tag_binding = b.alloc(&format!("\0tag\0{name}"));
+                if let Binding::Slot(toff) = tag_binding {
+                    b.tag_slots.insert(off, toff);
+                }
+            }
             if off != -1 {
                 // declaracion: sin forma previa en este pase manda la
                 // del inicializador; con semilla de un pase anterior
@@ -2557,7 +2649,7 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             }
             e.cap_src.replace(Some(srcs));
             // cuerpo del literal: marco propio, capturas primero
-            let mut fb = Binder::new(HashMap::new());
+            let mut fb = Binder::new(HashMap::new(), b.aliases.clone());
             for (i, c) in caps.iter().enumerate() {
                 fb.scopes[0].insert(c.clone(), Binding::Cap(i));
             }
@@ -2662,6 +2754,10 @@ impl Asm {
                     self.load_rbp(frame.pred, Reg::Rax);
                 } else if e.slot.get() != -1 {
                     self.load_rbp(e.slot.get(), Reg::Rax);
+                    if let Some(toff) = frame.tag_slots.get(&e.slot.get()).copied() {
+                        // convencion de la fase 1: el tag viaja en rcx
+                        self.load_rbp(toff, Reg::Rcx);
+                    }
                 } else if e.cap_idx.get() >= 0 {
                     // valor copiado en el cierre: [clos + 8 + 8*idx]
                     self.load_rbp(frame.clos, Reg::Rax);
@@ -2707,6 +2803,28 @@ impl Asm {
                 self.emit(a, frame, ctx, aliases)?;
                 self.pop_rax();
                 if is_real_ty(&a.ty(), aliases) {
+                    if let Some(toff) = tagged_real(a, frame, aliases) {
+                        let int_l = self.label();
+                        let done_l = self.label();
+                        self.load_rbp(toff, Reg::Rcx);
+                        self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                        self.jcc(4, &int_l); // je: forma entera (tag)
+                        self.movabs_rcx_imm(i64::MIN);
+                        self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                        self.jmp(&done_l);
+                        self.mark(&int_l);
+                        let fail = self.new_fail(
+                            &format!(
+                                "overflow: -({}) does not fit Int64 (line {})",
+                                i64::MIN, e.line
+                            ),
+                            ctx.upto,
+                        );
+                        self.cmp_rax_imm(i64::MIN);
+                        self.jcc(4, &fail); // je: INT64_MIN
+                        self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+                        self.mark(&done_l);
+                    } else {
                     match form_of(a, frame) {
                         NumForm::Float => {
                             // bits f64 puros: voltear el signo
@@ -2745,6 +2863,7 @@ impl Asm {
                                 self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
                             }
                         }
+                    }
                     }
                 } else {
                     // -INT64_MIN no cabe en Int64: mismo overflow de runtime
@@ -3004,6 +3123,18 @@ impl Asm {
                             self.pop_rax();
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &arg.ty(), aliases);
+                            if let Some(toff) = tagged_real(arg, frame, aliases) {
+                                let int_l = self.label();
+                                let done_l = self.label();
+                                self.load_rbp(toff, Reg::Rcx);
+                                self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                                self.jcc(4, &int_l); // je: forma entera (tag)
+                                self.call("q_real_f");
+                                self.jmp(&done_l);
+                                self.mark(&int_l);
+                                self.call("q_int");
+                                self.mark(&done_l);
+                            } else {
                             let pr = if is_real_ty(&arg.ty(), aliases) {
                                 match form_of(arg, frame) {
                                     NumForm::Float => "q_real_f".to_string(),
@@ -3020,6 +3151,7 @@ impl Asm {
                                 q_printer_for(&arg.ty(), aliases)
                             };
                             self.call(&pr);
+                            }
                         }
                     }
                     self.call("nl");
@@ -3605,6 +3737,10 @@ impl Asm {
                     return Err(internal("slot de declaracion sin asignar"));
                 }
                 self.store_rbp(off, Reg::Rax);
+                if let Some(toff) = frame.tag_slots.get(&off).copied() {
+                    self.emit_tag_for(init, frame, aliases);
+                    self.store_rbp(toff, Reg::Rcx);
+                }
                 if want_value {
                     self.push_rax();
                 }
@@ -3623,6 +3759,10 @@ impl Asm {
                         return Err(internal("slot de asignacion sin asignar"));
                     }
                     self.store_rbp(off, Reg::Rax);
+                    if let Some(toff) = frame.tag_slots.get(&off).copied() {
+                        self.emit_tag_for(init, frame, aliases);
+                        self.store_rbp(toff, Reg::Rcx);
+                    }
                     if want_value {
                         self.push_rax();
                     }
@@ -4354,6 +4494,19 @@ impl Asm {
 
     /// rax (a) -> xmm0 como flotante: bits si Real, conversion si Int.
     fn load_num_xmm0(&mut self, n: &Node, frame: &Frame, aliases: &Aliases) {
+        if let Some(toff) = tagged_real(n, frame, aliases) {
+            let int_l = self.label();
+            let done_l = self.label();
+            self.load_rbp(toff, Reg::R10);
+            self.b.extend(&[0x4D, 0x85, 0xD2]); // test r10, r10
+            self.jcc(4, &int_l); // je: forma entera (tag)
+            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+            self.jmp(&done_l);
+            self.mark(&int_l);
+            self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+            self.mark(&done_l);
+            return;
+        }
         if is_real_ty(&n.ty(), aliases) {
             match form_of(n, frame) {
                 NumForm::Float => {
@@ -4385,6 +4538,19 @@ impl Asm {
 
     /// rcx (b) -> xmm1 como flotante.
     fn load_num_xmm1(&mut self, n: &Node, frame: &Frame, aliases: &Aliases) {
+        if let Some(toff) = tagged_real(n, frame, aliases) {
+            let int_l = self.label();
+            let done_l = self.label();
+            self.load_rbp(toff, Reg::R10);
+            self.b.extend(&[0x4D, 0x85, 0xD2]); // test r10, r10
+            self.jcc(4, &int_l); // je: forma entera (tag)
+            self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+            self.jmp(&done_l);
+            self.mark(&int_l);
+            self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+            self.mark(&done_l);
+            return;
+        }
         if is_real_ty(&n.ty(), aliases) {
             match form_of(n, frame) {
                 NumForm::Float => {
@@ -4466,10 +4632,10 @@ impl Asm {
             if !both_int {
                 let a_int = self.label();
                 let int_l = self.label();
-                self.jcc_intform(0, &a_int);
+                self.emit_jump_if_intform(a, frame, 0, &a_int, aliases);
                 self.jmp(&float_l);
                 self.mark(&a_int);
-                self.jcc_intform(1, &int_l);
+                self.emit_jump_if_intform(b, frame, 1, &int_l, aliases);
                 self.jmp(&float_l);
                 self.mark(&int_l);
             }
@@ -5780,6 +5946,26 @@ fn num_form_in(
 
 fn form_of(n: &Node, frame: &Frame) -> NumForm {
     num_form(n, &frame.forms)
+}
+
+/// Slot de tag de una variable local con tag (None si no lleva).
+fn var_tag_slot(n: &Node, frame: &Frame) -> Option<i32> {
+    if let Kind::Var(_) = &n.kind {
+        let slot = n.slot.get();
+        if slot != -1 {
+            return frame.tag_slots.get(&slot).copied();
+        }
+    }
+    None
+}
+
+/// Tag en memoria si `n` es una variable local `Real` etiquetada.
+fn tagged_real(n: &Node, frame: &Frame, aliases: &Aliases) -> Option<i32> {
+    if is_real_ty(&n.ty(), aliases) {
+        var_tag_slot(n, frame)
+    } else {
+        None
+    }
 }
 
 /// Clase numerica estatica: 0 entero, 1 real, 2 otro.
