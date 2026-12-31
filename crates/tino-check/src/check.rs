@@ -961,6 +961,15 @@ impl<'a> Checker<'a> {
                         x.guard.replace(Some(u.clone()));
                     }
                 }
+                // ramas contenedor de pareado mixto (p. ej.
+                // [Int] | [Int|Real] como elemento): los literales
+                // elemento se construyen planos uniformes, que es
+                // como los lee el impresor plano del exterior
+                if Self::mixed_container_union(&u, self.aliases) {
+                    for x in elems {
+                        self.force_flat_literal(x);
+                    }
+                }
                 Ok(Ty::List(Box::new(u), 0, 0))
             }
             Kind::Map { pairs } => {
@@ -1009,6 +1018,11 @@ impl<'a> Checker<'a> {
                     let vxb = bounds_ty(&vx.ty(), self.atom_ids, self.aliases);
                     if subset3(&vxb, &vt, self.aliases) == Trit::Unknown {
                         vx.guard.replace(Some(vt.clone()));
+                    }
+                }
+                if Self::mixed_container_union(&vt, self.aliases) {
+                    for (_, vx) in pairs {
+                        self.force_flat_literal(vx);
                     }
                 }
                 Ok(Ty::Map(Box::new(kt), Box::new(vt), 0, 0))
@@ -4029,6 +4043,21 @@ impl<'a> Checker<'a> {
                     for x in elems {
                         self.retype_to(x, &et);
                     }
+                } else if let Some((nty, cet)) =
+                    Self::union_list_dest(dest, self.aliases)
+                {
+                    // destino union de listas con ramas de pareado
+                    // mixto: construccion plana uniforme (ty =
+                    // union) para que la impresora plana por
+                    // defecto lea cualquier rama
+                    if node.src_ty.borrow().is_none() {
+                        let orig = node.ty.borrow().clone();
+                        node.src_ty.replace(orig);
+                    }
+                    node.ty.replace(Some(nty));
+                    for x in elems {
+                        self.retype_to(x, &cet);
+                    }
                 }
             }
             Kind::Map { pairs } => {
@@ -4042,6 +4071,19 @@ impl<'a> Checker<'a> {
                     let vt = (**vt).clone();
                     for (_, v) in pairs {
                         self.retype_to(v, &vt);
+                    }
+                } else if let Some((nty, ckt, cvt)) =
+                    Self::union_map_dest(dest, self.aliases)
+                {
+                    // destino union de mapas mixto: plano uniforme
+                    if node.src_ty.borrow().is_none() {
+                        let orig = node.ty.borrow().clone();
+                        node.src_ty.replace(orig);
+                    }
+                    node.ty.replace(Some(nty));
+                    for (k, v) in pairs {
+                        self.retype_to(k, &ckt);
+                        self.retype_to(v, &cvt);
                     }
                 }
             }
@@ -4060,6 +4102,226 @@ impl<'a> Checker<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Ramas hoja de una union/interseccion (tras alias/Where).
+    fn union_branches(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                Self::union_branches(&a, aliases, out);
+                Self::union_branches(&b, aliases, out);
+            }
+            Ty::Where { base, .. } => {
+                Self::union_branches(&base, aliases, out)
+            }
+            other => out.push(other),
+        }
+    }
+
+    /// Destino union de listas con ramas de pareado mixto:
+    /// (ty a anotar en el nodo = la union, elemento comun).
+    /// None si las ramas son uniformes (el inferido ya sirve).
+    fn union_list_dest(
+        t: &Ty,
+        aliases: &Aliases,
+    ) -> Option<(Ty, Ty)> {
+        let mut branches = Vec::new();
+        Self::union_branches(t, aliases, &mut branches);
+        let mut elems: Vec<Ty> = Vec::new();
+        for b in &branches {
+            match b {
+                Ty::List(e, ..) => elems.push((**e).clone()),
+                _ => return None,
+            }
+        }
+        if elems.len() < 2 {
+            return None;
+        }
+        let p0 = Self::is_paired_elem_ty(&elems[0], aliases);
+        let mixed = elems
+            .iter()
+            .any(|e| Self::is_paired_elem_ty(e, aliases) != p0);
+        if !mixed {
+            return None;
+        }
+        let common = elems
+            .into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))?;
+        Some((t.clone(), common))
+    }
+
+    /// Destino union de mapas con valores de pareado mixto:
+    /// (ty a anotar = la union, llave y valor comunes).
+    fn union_map_dest(
+        t: &Ty,
+        aliases: &Aliases,
+    ) -> Option<(Ty, Ty, Ty)> {
+        let mut branches = Vec::new();
+        Self::union_branches(t, aliases, &mut branches);
+        let mut ks: Vec<Ty> = Vec::new();
+        let mut vs: Vec<Ty> = Vec::new();
+        for b in &branches {
+            match b {
+                Ty::Map(k, v, ..) => {
+                    ks.push((**k).clone());
+                    vs.push((**v).clone());
+                }
+                _ => return None,
+            }
+        }
+        if vs.len() < 2 {
+            return None;
+        }
+        let p0 = Self::is_paired_elem_ty(&vs[0], aliases);
+        let mixed = vs
+            .iter()
+            .any(|v| Self::is_paired_elem_ty(v, aliases) != p0);
+        if !mixed {
+            return None;
+        }
+        let ck = ks
+            .into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))?;
+        let cv = vs
+            .into_iter()
+            .reduce(|a, b| Ty::Union(Box::new(a), Box::new(b)))?;
+        Some((t.clone(), ck, cv))
+    }
+
+    /// Hojas de un tipo ya desplegadas: solo Int/Real/rango tras
+    /// listas/mapas/uniones (sin `none`).
+    fn leaves_numeric(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                Self::leaves_numeric(&a, aliases)
+                    && Self::leaves_numeric(&b, aliases)
+            }
+            Ty::Where { base, .. } => {
+                Self::leaves_numeric(&base, aliases)
+            }
+            Ty::List(e, ..) => Self::leaves_numeric(&e, aliases),
+            Ty::Map(k, v, ..) => {
+                Self::leaves_numeric(&k, aliases)
+                    && Self::leaves_numeric(&v, aliases)
+            }
+            Ty::Base(b) => matches!(b.as_str(), "Int" | "Real"),
+            Ty::Range { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// ¿Union de ramas lista/mapa con pareado mixto y hojas
+    /// numericas sin `none`? (p. ej. `[Int] | [Int | Real]`.)
+    fn mixed_container_union(t: &Ty, aliases: &Aliases) -> bool {
+        let mut branches = Vec::new();
+        Self::union_branches(t, aliases, &mut branches);
+        if branches.len() < 2 {
+            return false;
+        }
+        let mut p0: Option<bool> = None;
+        let mut mixed = false;
+        for b in &branches {
+            let p = match b {
+                Ty::List(e, ..) => Self::is_paired_elem_ty(e, aliases),
+                Ty::Map(k, v, ..) => {
+                    Self::is_paired_elem_ty(k, aliases)
+                        || Self::is_paired_elem_ty(v, aliases)
+                }
+                _ => return false,
+            };
+            match p0 {
+                None => p0 = Some(p),
+                Some(q) => {
+                    if q != p {
+                        mixed = true;
+                    }
+                }
+            }
+        }
+        mixed && Self::leaves_numeric(t, aliases)
+    }
+
+    /// Fuerza construccion plana (stride sin tags) en un literal
+    /// contenedor y sus literales anidados: el elemento pareado
+    /// de cada nivel se anota con un sustituto plano (Int). El
+    /// `src_ty` conserva el tipo inferido original.
+    fn force_flat_literal(&self, node: &Node) {
+        match &node.kind {
+            Kind::List { elems } => {
+                if node.src_ty.borrow().is_none() {
+                    let orig = node.ty.borrow().clone();
+                    node.src_ty.replace(orig);
+                }
+                let et = match resolve(&node.ty(), self.aliases) {
+                    Ty::List(e, ..) => (*e).clone(),
+                    _ => Ty::Base("Int".into()),
+                };
+                let flat = if Self::is_paired_elem_ty(&et, self.aliases) {
+                    Ty::Base("Int".into())
+                } else {
+                    et
+                };
+                node.ty.replace(Some(Ty::List(Box::new(flat), 0, 0)));
+                for x in elems {
+                    self.force_flat_literal(x);
+                }
+            }
+            Kind::Map { pairs } => {
+                if node.src_ty.borrow().is_none() {
+                    let orig = node.ty.borrow().clone();
+                    node.src_ty.replace(orig);
+                }
+                let (kt, vt) = match resolve(&node.ty(), self.aliases) {
+                    Ty::Map(k, v, ..) => ((*k).clone(), (*v).clone()),
+                    _ => {
+                        (Ty::Base("Int".into()), Ty::Base("Int".into()))
+                    }
+                };
+                let fk = if Self::is_paired_elem_ty(&kt, self.aliases) {
+                    Ty::Base("Int".into())
+                } else {
+                    kt
+                };
+                let fv = if Self::is_paired_elem_ty(&vt, self.aliases) {
+                    Ty::Base("Int".into())
+                } else {
+                    vt
+                };
+                node.ty.replace(Some(Ty::Map(
+                    Box::new(fk),
+                    Box::new(fv),
+                    0,
+                    0,
+                )));
+                for (k, v) in pairs {
+                    self.force_flat_literal(k);
+                    self.force_flat_literal(v);
+                }
+            }
+            Kind::If { then, els, .. } => {
+                self.force_flat_block(then);
+                if let Some(b) = els {
+                    self.force_flat_block(b);
+                }
+            }
+            Kind::Cases { arms, other, .. } => {
+                for arm in arms {
+                    self.force_flat_block(&arm.body);
+                }
+                if let Some(b) = other {
+                    self.force_flat_block(b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn force_flat_block(&self, block: &[Node]) {
+        if let Some(last) = block.last() {
+            if let Kind::ExprStmt { e } = &last.kind {
+                self.force_flat_literal(e);
+            }
         }
     }
 
@@ -4083,6 +4345,72 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Elemento/campo que viaja pareado (payload, tag): `Real`
+    /// exacto o union numerica con Real sin `none` (`Int | Real`
+    /// en listas, mapas y campos de struct).
+    fn is_paired_elem_ty(t: &Ty, aliases: &Aliases) -> bool {
+        if Self::is_exact_real_ty(t, aliases) {
+            return true;
+        }
+        fn members(t: &Ty, aliases: &Aliases, has_real: &mut bool) -> bool {
+            match resolve(t, aliases) {
+                Ty::Union(a, b) | Ty::Inter(a, b) => {
+                    members(&a, aliases, has_real)
+                        && members(&b, aliases, has_real)
+                }
+                Ty::Where { base, .. } => members(&base, aliases, has_real),
+                Ty::Base(b) if b == "Int" => true,
+                Ty::Base(b) if b == "Real" => {
+                    *has_real = true;
+                    true
+                }
+                Ty::Range { .. } | Ty::None_ => true,
+                _ => false,
+            }
+        }
+        let mut has_real = false;
+        members(t, aliases, &mut has_real) && has_real
+    }
+
+    /// Campo de struct pareado: `Real` exacto o union numerica
+    /// con Real sin `none` (el campo `Real or none` sigue plano
+    /// por centinela).
+    fn is_paired_field_ty(t: &Ty, aliases: &Aliases) -> bool {
+        if Self::is_exact_real_ty(t, aliases) {
+            return true;
+        }
+        fn has_none(t: &Ty, aliases: &Aliases) -> bool {
+            match resolve(t, aliases) {
+                Ty::None_ => true,
+                Ty::Union(a, b) | Ty::Inter(a, b) => {
+                    has_none(&a, aliases) || has_none(&b, aliases)
+                }
+                Ty::Where { base, .. } => has_none(&base, aliases),
+                _ => false,
+            }
+        }
+        fn members(t: &Ty, aliases: &Aliases, has_real: &mut bool) -> bool {
+            match resolve(t, aliases) {
+                Ty::Union(a, b) | Ty::Inter(a, b) => {
+                    members(&a, aliases, has_real)
+                        && members(&b, aliases, has_real)
+                }
+                Ty::Where { base, .. } => members(&base, aliases, has_real),
+                Ty::Base(b) if b == "Int" => true,
+                Ty::Base(b) if b == "Real" => {
+                    *has_real = true;
+                    true
+                }
+                Ty::Range { .. } | Ty::None_ => true,
+                _ => false,
+            }
+        }
+        let mut has_real = false;
+        members(t, aliases, &mut has_real)
+            && has_real
+            && !has_none(t, aliases)
     }
 
     /// ¿La lista tiene elemento Real exacto?
@@ -4137,7 +4465,7 @@ impl<'a> Checker<'a> {
                                 // tag): 16 bytes por campo pareado
                                 let mut o = 0;
                                 for (_, oft) in fields.iter().take(i) {
-                                    o += if Self::is_exact_real_ty(
+                                    o += if Self::is_paired_field_ty(
                                         oft, self.aliases,
                                     ) {
                                         16
@@ -4146,7 +4474,7 @@ impl<'a> Checker<'a> {
                                     };
                                 }
                                 off.set(o);
-                                paired.set(Self::is_exact_real_ty(
+                                paired.set(Self::is_paired_field_ty(
                                     ft, self.aliases,
                                 ));
                                 ty = ft.clone();
@@ -4195,7 +4523,7 @@ impl<'a> Checker<'a> {
                             // elemento Real exacto: lista pareada
                             // (payload, tag) en el heap (T-0026 f.1);
                             // `Where` sobre Real (p. ej. Pos) tambien
-                            if Self::is_exact_real_ty(elem, self.aliases) {
+                            if Self::is_paired_elem_ty(elem, self.aliases) {
                                 paired.set(true);
                             }
                         }
@@ -4221,7 +4549,7 @@ impl<'a> Checker<'a> {
                             ty = (**v).clone();
                             // valor Real exacto: el mapa va pareado
                             // (clave, payload, tag) con paso 24
-                            if Self::is_exact_real_ty(v, self.aliases) {
+                            if Self::is_paired_elem_ty(v, self.aliases) {
                                 paired.set(true);
                             }
                         }

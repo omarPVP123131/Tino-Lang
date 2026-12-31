@@ -146,3 +146,45 @@ el interno no entraba en las capturas del externo), y
 `collect_fnlits` no descendia a los cuerpos (los fnlit anidados
 no se emitian: `label sin marcar`). El binder anota `cap_idx`
 tambien en destinos de `Assign`. Regresiones: `TestCapturesT0026`.
+
+### Avance: uniones numericas con `Real` y copia con conversion
+
+Las uniones numericas con `Real` (`Int | Real`, tambien `Real or
+none` como elemento) viajan pareadas igual que el `Real` exacto:
+el checker marca `paired` en elementos de lista y valores de
+mapa con `is_paired_elem_ty` (admite la rama `none`) y en campos
+de struct con `is_paired_field_ty` (sin `none`); codegen espeja
+con `elem_paired`/`field_paired`/`needs_form_tag`, clase de tag 2
+para uniones con `Real` (1 = solo forma), literal `none` con tag
+2 estatico e impresoras pareadas que despachan `none` en tag 2.
+Los slots de tag de escalares (parametros y locales) se reservan
+tambien para estos tipos, y `Ctx` lleva el tipo de retorno
+(`ret_ty`) para las copias de salida.
+
+`emit_copy` pasa a `emit_copy_to(src, dst)`: cuando el layout
+difiere (plano vs pareado) la copia convierte stride y crea los
+tags (0) en destino pareado desde origen plano. Se aplica en
+declaraciones, asignaciones (raiz, mapa y anidadas; el destino
+sale del tipo declarado registrado en el binder, `var_tys`/
+`cap_tys`), constructores por campo, retornos explicitos e
+implicitos y argumentos a funciones del usuario. `emit_fits_h`
+rechaza una forma flotante viva hacia un destino que solo admite
+formas enteras (`[Real]` nunca cabe en `[Int]`).
+
+Las uniones de listas (o de mapas, como valores) con ramas de
+pareado mixto (`[Int] | [Int | Real]` como elemento) se leen con
+impresora plana, asi que sus literales se construyen planos
+uniformes: `retype_to` anota la union en destino declarado y la
+inferencia fuerza `force_flat_literal` (el elemento pareado se
+sustituye por `Int`, conservando `src_ty`) sobre los elementos
+del literal, recursivo a literales anidados y colas de `if`/
+`cases`. Regresiones: `TestNumericUnionsT0026`.
+
+Queda fuera (preexistente, ver T-0029): imprimir una union de
+mapas (`[["a": 1, "b": 2.5], ["a": 1]]`) no despacha en el
+impresor y sale basura en silencio. Siguen abiertos en este
+ticket: `spawn` con `Real` (rc 2 honesto vigente) y el
+writeback de `change` con tag (retirado deliberadamente: la
+vista `change` puede apuntar a heap o captura sin slot de tag).
+La impresion de uniones no despachables (`[Real | Text]`) sigue
+en T-0029.

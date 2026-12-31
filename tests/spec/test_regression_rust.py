@@ -1473,5 +1473,93 @@ class TestAuditTail(RustBase):
                 self.assertEqual(rc_s, 0)
 
 
+class TestNumericUnionsT0026(RustBase):
+    """T-0026 (uniones numericas): los elementos/campos/valores
+    `Int | Real` (y las uniones con `Real` en general) viajan
+    pareados (payload, tag) como el `Real` exacto: impresion por
+    tag en escalares, listas, mapas y campos de struct, y copia
+    con conversion de layout plano<->pareado en asignaciones,
+    retornos, argumentos y constructores. Las uniones de listas
+    de pareado mixto se construyen planas uniformes."""
+
+    CASES = {
+        "campo_struct_union": (
+            "P = (x: Int | Real)\n"
+            "main(): none\n"
+            "    p = P(x: 0.0)\n"
+            "    print(p)\n"
+            "    print(p.x)\n"
+        ),
+        "mapa_union": (
+            "main(): none\n"
+            "    m: [Text: Int | Real] = [\"a\": 0.0, \"b\": 2]\n"
+            "    print(m)\n"
+            "    print(m[\"a\"])\n"
+        ),
+        "copia_int_a_real": (
+            "main(): none\n"
+            "    a: [Int] = [1, 2]\n"
+            "    b: [Real] = a\n"
+            "    print(b)\n"
+        ),
+        "lista_union_a_real": (
+            "main(): none\n"
+            "    xs: [Int | Real] = [0.0, 2, 2.5]\n"
+            "    print(xs == [0.0, 2, 2.5])\n"
+            "    print(xs == [0, 2.0, 2.5])\n"
+            "    ys: [Real] = xs\n"
+            "    print(ys)\n"
+        ),
+        "inferida_con_none": (
+            "main(): none\n"
+            "    x: Int | Real = 0.0\n"
+            "    print(x)\n"
+            "    y: Int | Real = 2\n"
+            "    print(y)\n"
+            "    z = [0.0, none, 2]\n"
+            "    print(z)\n"
+        ),
+        "retorno_conv": (
+            "g(): [Real]\n"
+            "    a: [Int] = [1, 2]\n"
+            "    return a\n"
+            "main(): none\n"
+            "    print(g())\n"
+        ),
+        "argumento_conv": (
+            "h(xs: [Real]): none\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    a: [Int] = [1, 2]\n"
+            "    h(a)\n"
+        ),
+        "ctor_conv": (
+            "P = (xs: [Real])\n"
+            "main(): none\n"
+            "    a: [Int] = [1, 2]\n"
+            "    p = P(xs: a)\n"
+            "    print(p)\n"
+        ),
+        "literal_mixto_anidado": (
+            "main(): none\n"
+            "    zs = [[1, 2.5], [3]]\n"
+            "    print(zs)\n"
+        ),
+        "real_a_int_error": (
+            "main(): none\n"
+            "    b: [Real] = [0.0, 2]\n"
+            "    a: [Int] = b\n"
+            "    print(a)\n"
+        ),
+    }
+
+    def test_numeric_union_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 if __name__ == "__main__":
     unittest.main()

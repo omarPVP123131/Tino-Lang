@@ -349,6 +349,11 @@ impl Asm {
     /// tag de la variable origen; si no, la discriminacion por rango
     /// heredada (transicion hasta etiquetar parametros y retornos).
     fn emit_tag_for(&mut self, init: &Node, frame: &Frame, aliases: &Aliases) {
+        if matches!(init.kind, Kind::Lit(Lit::None_)) {
+            // literal none: tag de ausencia
+            self.b.extend(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
+            return;
+        }
         match form_of(init, frame) {
             NumForm::Float => {
                 self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
@@ -564,6 +569,9 @@ struct Ctx {
     /// T-0026 fase 1: la funcion actual devuelve `Real` etiquetado
     /// (el tag de retorno viaja en rcx)
     ret_tagged: bool,
+    /// tipo de retorno declarado de la funcion actual (copia
+    /// de retornos agregados con conversion de layout)
+    ret_ty: Option<Ty>,
 }
 
 /// Marco de una funcion (o del fragmento): temporales + tamanio.
@@ -595,6 +603,11 @@ pub struct Frame {
     /// numero de capturas del fnlit cuyo cuerpo es este marco
     /// (0 en funciones normales): dimensiona la region de tags.
     ncap: usize,
+    /// tipo declarado de cada slot local (destino de las copias
+    /// con conversion de layout en asignaciones)
+    var_tys: HashMap<i32, Ty>,
+    /// tipos de las capturas de este marco (indice -> tipo)
+    cap_tys: HashMap<usize, Ty>,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -617,6 +630,8 @@ struct Binder {
     /// (para empaquetar al crear un fnlit dentro del cuerpo)
     cap_tags: HashMap<usize, i32>,
     ncap: usize,
+    var_tys: HashMap<i32, Ty>,
+    cap_tys: HashMap<usize, Ty>,
     aliases: Aliases,
 }
 
@@ -632,6 +647,8 @@ impl Binder {
             params: Vec::new(),
             cap_tags: HashMap::new(),
             ncap: 0,
+            var_tys: HashMap::new(),
+            cap_tys: HashMap::new(),
             aliases,
         }
     }
@@ -664,8 +681,16 @@ impl Binder {
         (payload, toff)
     }
 
-    fn alloc_param(&mut self, name: &str, tagged: bool) -> Binding {
+    fn alloc_param(
+        &mut self,
+        name: &str,
+        tagged: bool,
+        ty: &Ty,
+    ) -> Binding {
         let (payload, toff) = self.alloc_tagged(name, tagged);
+        if let Binding::Slot(o) = payload {
+            self.var_tys.insert(o, ty.clone());
+        }
         self.params.push(match payload {
             Binding::Slot(o) => (o, toff),
             Binding::Cap(_) => (-1, toff),
@@ -704,6 +729,8 @@ impl Binder {
             params: std::mem::take(&mut self.params),
             cap_tags: std::mem::take(&mut self.cap_tags),
             ncap: self.ncap,
+            var_tys: std::mem::take(&mut self.var_tys),
+            cap_tys: std::mem::take(&mut self.cap_tys),
         }
     }
 }
@@ -716,9 +743,9 @@ fn cap_tag_off(i: usize, n: usize) -> i32 {
 
 /// 1 = tag de forma (Real exacto), 2 = presencia (Real or none).
 fn tag_class(t: &Ty, aliases: &Aliases) -> i32 {
-    if is_exact_real(t, aliases) {
+    if is_exact_real(t, aliases) || numeric_union_no_none(t, aliases) {
         1
-    } else if is_real_ty(t, aliases) {
+    } else if is_real_ty(t, aliases) || numeric_union_real(t, aliases) {
         2
     } else {
         0
@@ -932,8 +959,8 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
                 // `[Int] | [Int | Real]`: impresora de lista comun; si
                 // el elemento comun es Real pero las ramas no son
                 // todas [Real] exacto, las listas van planas.
-                if is_exact_real(&elem, aliases)
-                    && !union_lists_all_real(t, aliases)
+                if elem_paired(&elem, aliases)
+                    && !union_lists_all_paired(t, aliases)
                 {
                     "p_list_rp".into()
                 } else {
@@ -1160,7 +1187,7 @@ fn union_list_elem(t: &Ty, aliases: &Aliases) -> Option<Ty> {
 /// ¿Todos los miembros lista de la union tienen elemento Real
 /// exacto? (sus listas van pareadas; si no, el elemento comun Real
 /// se imprime con la impresora plana p_list_rp.)
-fn union_lists_all_real(t: &Ty, aliases: &Aliases) -> bool {
+fn union_lists_all_paired(t: &Ty, aliases: &Aliases) -> bool {
     fn members(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) -> bool {
         match resolve(t, aliases) {
             Ty::Union(a, b) | Ty::Inter(a, b) => {
@@ -1176,7 +1203,7 @@ fn union_lists_all_real(t: &Ty, aliases: &Aliases) -> bool {
     }
     let mut elems = Vec::new();
     members(t, aliases, &mut elems) && !elems.is_empty()
-        && elems.iter().all(|e| is_exact_real(e, aliases))
+        && elems.iter().all(|e| elem_paired(e, aliases))
 }
 
 /// Si (a, b) es `T or none` (en algun orden), devuelve T.
@@ -1221,8 +1248,8 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
             } else if let Some(elem) =
                 union_list_elem(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
-                let name = if is_exact_real(&elem, aliases)
-                    && !union_lists_all_real(
+                let name = if elem_paired(&elem, aliases)
+                    && !union_lists_all_paired(
                         &Ty::Union(ua.clone(), ub.clone()), aliases)
                 {
                     "p_list_rp".to_string()
@@ -1364,7 +1391,7 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     // imprime por su tag, sin discriminar por rango (T-0026 f.1).
     // p_list_rp (elemento comun Real de una union de listas no
     // puras) va plana: sus listas se construyeron sin parear.
-    let paired = is_exact_real(elem, aliases) && name != "p_list_rp";
+    let paired = elem_paired(elem, aliases) && name != "p_list_rp";
     register_print_ty(a, elem, aliases);
     let qn = format!("q{}", &name[1..]);
     let el = q_printer_nested(elem, aliases);
@@ -1408,8 +1435,12 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     a.mark(&lp_first);
     a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
     if paired {
-        // tag en [rbx+8]: entero -> q_int, flotante -> q_real_f
+        // tag en [rbx+8]: 2 ausente -> q_none, entero -> q_int,
+        // flotante -> q_real_f
         a.b.extend(&[0x48, 0x8B, 0x43, 0x08]); // mov rax, [rbx+8]
+        let lp_none = a.label();
+        a.b.extend(&[0x48, 0x83, 0xF8, 0x02]); // cmp rax, 2
+        a.jcc(4, &lp_none); // je: ausente
         a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
         let lp_int = a.label();
         let lp_done2 = a.label();
@@ -1419,6 +1450,17 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
         a.push_reg(Reg::R13);
         a.push_reg(Reg::R14);
         a.call("q_real_f");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.jmp(&lp_done2);
+        a.mark(&lp_none);
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_none");
         a.pop_reg(Reg::R14);
         a.pop_reg(Reg::R13);
         a.pop_reg(Reg::R12);
@@ -1655,7 +1697,7 @@ fn emit_opt_printer(a: &mut Asm, name: &str, t: &Ty, aliases: &Aliases) {
 
 fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases) {
     // valor Real exacto: entradas pareadas (clave, payload, tag)
-    let paired_v = is_exact_real(vt, aliases);
+    let paired_v = elem_paired(vt, aliases);
     a.mark(name);
     a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
     a.b.push(0x53); // push rbx
@@ -1712,14 +1754,21 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
     if paired_v {
-        // tag en [rax+8]: entero -> q_int, flotante -> q_real_f
+        // tag en [rax+8]: 2 ausente -> q_none, entero -> q_int,
+        // flotante -> q_real_f
         a.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, [rax+8] = tag
         a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax] = payload
+        let lp_none = a.label();
+        a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+        a.jcc(4, &lp_none); // je: ausente
         a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
         let lp_int = a.label();
         let lp_fin = a.label();
         a.jcc(4, &lp_int); // je: forma entera
         a.call("q_real_f");
+        a.jmp(&lp_fin);
+        a.mark(&lp_none);
+        a.call("q_none");
         a.jmp(&lp_fin);
         a.mark(&lp_int);
         a.call("q_int");
@@ -2208,6 +2257,7 @@ pub fn compile(
         user_print: checked.user_print,
         expect: Vec::new(),
         ret_tagged: false,
+        ret_ty: None,
     };
     a.b.push(0x55); // push rbp
     a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
@@ -2276,6 +2326,8 @@ pub fn compile(
             let save_ep = ctx.epilogue.replace(ret_l.clone());
             let save_ret_tagged = ctx.ret_tagged;
             ctx.ret_tagged = fundef_ret_tagged(item, aliases);
+            let save_ret_ty =
+                std::mem::replace(&mut ctx.ret_ty, fundef_ret_ty(item));
             let save_loops = std::mem::take(&mut ctx.loops);
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
@@ -2283,7 +2335,15 @@ pub fn compile(
             // valor implicito del ultimo renglon: copia si es agregado
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
                 if is_aggregate(&e.ty(), aliases) {
-                    a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                    let dst_ty =
+                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                    a.emit_copy_to(
+                        &e.ty(),
+                        &dst_ty,
+                        &frame,
+                        &mut ctx,
+                        aliases,
+                    )?;
                 } else if ctx.ret_tagged {
                     a.emit_tag_for(e, &frame, aliases);
                 }
@@ -2296,6 +2356,7 @@ pub fn compile(
             a.b.push(0xC3); // ret
             ctx.epilogue = save_ep;
             ctx.ret_tagged = save_ret_tagged;
+            ctx.ret_ty = save_ret_ty;
             ctx.loops = save_loops;
         }
     }
@@ -2318,13 +2379,28 @@ pub fn compile(
         let save_ep = ctx.epilogue.replace(ret_l.clone());
         let save_ret_tagged = ctx.ret_tagged;
         ctx.ret_tagged = fnlit_ret_tagged(node, aliases);
+        let save_ret_ty = std::mem::replace(
+            &mut ctx.ret_ty,
+            match resolve(&node.ty(), aliases) {
+                Ty::Func(_, ret) => Some((*ret).clone()),
+                _ => None,
+            },
+        );
         if let Kind::Fnlit { body, .. } = &node.kind {
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
             }
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
                 if is_aggregate(&e.ty(), aliases) {
-                    a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                    let dst_ty =
+                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                    a.emit_copy_to(
+                        &e.ty(),
+                        &dst_ty,
+                        &frame,
+                        &mut ctx,
+                        aliases,
+                    )?;
                 } else if ctx.ret_tagged {
                     a.emit_tag_for(e, &frame, aliases);
                 }
@@ -2338,6 +2414,7 @@ pub fn compile(
         a.b.push(0xC3); // ret
         ctx.epilogue = save_ep;
         ctx.ret_tagged = save_ret_tagged;
+        ctx.ret_ty = save_ret_ty;
     }
 
     if needs_sched && !checked.has_main {
@@ -2772,8 +2849,8 @@ fn bind_body_once(
 ) -> Frame {
     let mut b = Binder::new(seed, aliases.clone());
     for pr in params {
-        let tagged = is_real_ty(&pr.ty, aliases);
-        b.alloc_param(&pr.name, tagged);
+        let tagged = needs_form_tag(&pr.ty, aliases);
+        b.alloc_param(&pr.name, tagged, &pr.ty);
     }
     bind_block(body, &mut b);
     b.finish(0)
@@ -2817,7 +2894,7 @@ fn stmt_returns_form(stmts: &[Node], fr: &Frame, acc: &mut Option<NumForm>) {
 /// el tipo de algun `return` alcanzable (retorno inferido).
 fn body_returns_real_ty(stmts: &[Node], aliases: &Aliases) -> bool {
     stmts.iter().any(|st| match &st.kind {
-        Kind::Return { e } => is_real_ty(&e.ty(), aliases),
+        Kind::Return { e } => needs_form_tag(&e.ty(), aliases),
         Kind::If { then, els, .. } => {
             body_returns_real_ty(then, aliases)
                 || els.as_ref().map_or(false, |eb| body_returns_real_ty(eb, aliases))
@@ -2832,13 +2909,20 @@ fn body_returns_real_ty(stmts: &[Node], aliases: &Aliases) -> bool {
     })
 }
 
+fn fundef_ret_ty(item: &tino_syntax::parser::Item) -> Option<Ty> {
+    match item {
+        tino_syntax::parser::Item::Fundef { ret, .. } => ret.clone(),
+        _ => None,
+    }
+}
+
 fn fundef_ret_tagged(
     item: &tino_syntax::parser::Item,
     aliases: &Aliases,
 ) -> bool {
     match item {
         tino_syntax::parser::Item::Fundef { ret, body, .. } => {
-            ret.as_ref().map_or(false, |t| is_real_ty(t, aliases))
+            ret.as_ref().map_or(false, |t| needs_form_tag(t, aliases))
                 || body_returns_real_ty(body, aliases)
         }
         _ => false,
@@ -2847,7 +2931,7 @@ fn fundef_ret_tagged(
 
 fn fnlit_ret_tagged(node: &Node, aliases: &Aliases) -> bool {
     match resolve(&node.ty(), aliases) {
-        Ty::Func(_, ret) => is_real_ty(&ret, aliases),
+        Ty::Func(_, ret) => needs_form_tag(&ret, aliases),
         _ => false,
     }
 }
@@ -2877,8 +2961,8 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             };
             st.slot.set(off);
             if off != -1
-                && (is_real_ty(ty, &b.aliases)
-                    || is_real_ty(&init.ty(), &b.aliases))
+                && (needs_form_tag(ty, &b.aliases)
+                    || needs_form_tag(&init.ty(), &b.aliases))
             {
                 // T-0026 fase 1: cada local Real lleva su tag de forma
                 // en el slot siguiente al payload
@@ -2886,6 +2970,9 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 if let Binding::Slot(toff) = tag_binding {
                     b.tag_slots.insert(off, toff);
                 }
+            }
+            if off != -1 {
+                b.var_tys.insert(off, ty.clone());
             }
             if off != -1 {
                 // declaracion: sin forma previa en este pase manda la
@@ -2926,7 +3013,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             let declares = path.is_empty() && b.lookup(name).is_none();
             if declares {
                 b.alloc(name);
-                if is_real_ty(&init.ty(), &b.aliases) {
+                if needs_form_tag(&init.ty(), &b.aliases) {
                     if let Some(Binding::Slot(off)) = b.lookup(name) {
                         let tag_binding =
                             b.alloc(&format!("\0tag\0{name}"));
@@ -2934,6 +3021,11 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                             b.tag_slots.insert(off, toff);
                         }
                     }
+                }
+            }
+            if declares {
+                if let Some(Binding::Slot(off)) = b.lookup(name) {
+                    b.var_tys.insert(off, init.ty());
                 }
             }
             st.slot.set(match b.lookup(name) {
@@ -2996,6 +3088,12 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             let vb = b.alloc_tagged(var, tagged).0; // siempre fresca
             if let Binding::Slot(off) = vb {
                 st.slot.set(off);
+                let vty = match resolve(&seq.ty(), &b.aliases) {
+                    Ty::List(e, ..) => (*e).clone(),
+                    Ty::Map(k, ..) => (*k).clone(),
+                    _ => seq.ty(),
+                };
+                b.var_tys.insert(off, vty);
             }
             bind_block(body, b);
         }
@@ -3115,11 +3213,15 @@ fn bind_expr(e: &Node, b: &mut Binder) {
                 if cls != 0 || t != 0 {
                     fb.cap_tags.insert(i, if cls != 0 { cls } else { 1 });
                 }
+                fb.cap_tys.insert(
+                    i,
+                    cap_tys.get(i).cloned().unwrap_or(Ty::None_),
+                );
             }
             fb.ncap = caps.len();
             for pr in params {
-                let tagged = is_real_ty(&pr.ty, &b.aliases);
-                fb.alloc_param(&pr.name, tagged);
+                let tagged = needs_form_tag(&pr.ty, &b.aliases);
+                fb.alloc_param(&pr.name, tagged, &pr.ty);
             }
             bind_block(body, &mut fb);
             let fr = fb.finish(0);
@@ -3551,6 +3653,25 @@ impl Asm {
                 for (i, arg) in args.iter().enumerate() {
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
+                    if is_aggregate(&arg.v.ty(), aliases) {
+                        // conversion de layout al campo destino
+                        if let Ty::Struct(fields) =
+                            resolve(&e.ty(), aliases)
+                        {
+                            if let Some((_, ft)) = fields.get(i) {
+                                if layout_differs(&arg.v.ty(), ft, aliases) {
+                                    let ft = ft.clone();
+                                    self.emit_copy_to(
+                                        &arg.v.ty(),
+                                        &ft,
+                                        frame,
+                                        ctx,
+                                        aliases,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     let (off, paired) = layout
                         .get(i)
                         .copied()
@@ -3707,7 +3828,7 @@ impl Asm {
                             self.emit_map_get(
                                 arg,
                                 &kt,
-                                is_exact_real(&vt, aliases),
+                                elem_paired(&vt, aliases),
                                 aliases,
                                 true,
                             )?;
@@ -3717,7 +3838,7 @@ impl Asm {
                             self.jcc(4, &absent_l); // je: clave ausente
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &vt, aliases);
-                            if is_exact_real(&vt, aliases) {
+                            if elem_paired(&vt, aliases) {
                                 // valor pareado: el tag viaja en r8
                                 // (rcx lleva la presencia)
                                 let int_l = self.label();
@@ -3849,7 +3970,7 @@ impl Asm {
                         args.iter().enumerate().map(|(i, _)| {
                             param_tys
                                 .get(i)
-                                .map_or(false, |t| is_real_ty(t, aliases))
+                                .map_or(false, |t| needs_form_tag(t, aliases))
                         }).collect();
                     for (i, arg) in args.iter().enumerate() {
                         if arg.change_sig.get()
@@ -3858,10 +3979,36 @@ impl Asm {
                         {
                             self.emit(arg, frame, ctx, aliases)?;
                             self.pop_rax();
-                            self.emit_copy(&arg.ty(), frame, ctx, aliases)?;
+                            let dst_ty = param_tys
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| arg.ty());
+                            self.emit_copy_to(
+                                &arg.ty(),
+                                &dst_ty,
+                                frame,
+                                ctx,
+                                aliases,
+                            )?;
                             self.push_rax();
                         } else {
                             self.emit(arg, frame, ctx, aliases)?;
+                            if is_aggregate(&arg.ty(), aliases) {
+                                if let Some(pt) = param_tys.get(i) {
+                                    if layout_differs(&arg.ty(), pt, aliases)
+                                    {
+                                        self.pop_rax();
+                                        self.emit_copy_to(
+                                            &arg.ty(),
+                                            pt,
+                                            frame,
+                                            ctx,
+                                            aliases,
+                                        )?;
+                                        self.push_rax();
+                                    }
+                                }
+                            }
                             if tagged_args[i] {
                                 // tag sobre el payload en la pila
                                 self.emit_tag_for(arg, frame, aliases);
@@ -4299,7 +4446,23 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        let rt = resolve(ty, aliases);
+        self.emit_copy_to(ty, ty, frame, ctx, aliases)
+    }
+
+    /// Copia un agregado convirtiendo el layout entre el origen
+    /// (`src_ty`, en rax) y el destino (`dst_ty`, en rax): con
+    /// pareados distintos los tags se crean (origen plano: tag
+    /// entero) o se descartan (destino plano). Mismo layout =
+    /// copia palabra a palabra como hasta ahora.
+    fn emit_copy_to(
+        &mut self,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let rt = resolve(src_ty, aliases);
         match rt {
             Ty::List(elem, ..) => {
                 // ---- salvar r12-r15 (los usa el bucle) ----
@@ -4310,9 +4473,11 @@ impl Asm {
                 self.b.extend(&[0x50]); // push origen
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[origen]
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
-                // bytes = 8 + stride*n (16 si la lista es pareada)
-                let paired = is_exact_real(&elem, aliases);
-                self.b.extend(&[0x48, 0xC1, 0xE2, if paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
+                // bytes = 8 + stride_dst*n (16 si el destino es pareado)
+                let src_paired = elem_paired(&elem, aliases);
+                let (dst_elem, dst_paired) =
+                    dst_list_elem(dst_ty, &elem, aliases);
+                self.b.extend(&[0x48, 0xC1, 0xE2, if dst_paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
@@ -4335,8 +4500,8 @@ impl Asm {
                 self.mark(&loop_l);
                 self.b.extend(&[0x4D, 0x39, 0xEC]); // cmp r13, r12
                 self.jcc(4, &done); // je (i == n)
-                // valor = [r14 + 8 + stride*i]
-                if paired {
+                // valor = [r14 + 8 + stride_src*i]
+                if src_paired {
                     self.b.extend(&[0x4D, 0x89, 0xE0]); // mov r8, r12
                     self.b.extend(&[0x49, 0xC1, 0xE0, 0x04]); // shl r8, 4
                     self.b.extend(&[0x4F, 0x8D, 0x44, 0x06, 0x08]); // lea r8,[r14+r8+8]
@@ -4348,11 +4513,11 @@ impl Asm {
                 // si el elemento es agregado, copiar
                 if is_aggregate(&elem, aliases) {
                     self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
-                    self.emit_copy(&elem, frame, ctx, aliases)?;
+                    self.emit_copy_to(&elem, &dst_elem, frame, ctx, aliases)?;
                     self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
                 }
-                // [dst + 8 + stride*i] = valor (+ tag si pareada)
-                if paired {
+                // [dst + 8 + stride_dst*i] = valor (+ tag si pareada)
+                if dst_paired {
                     self.b.extend(&[0x4D, 0x89, 0xE1]); // mov r9, r12
                     self.b.extend(&[0x49, 0xC1, 0xE1, 0x04]); // shl r9, 4
                     self.b.extend(&[0x4F, 0x8D, 0x4C, 0x0F, 0x08]); // lea r9,[r15+r9+8]
@@ -4360,7 +4525,11 @@ impl Asm {
                     self.b.extend(&[0x4F, 0x8D, 0x4C, 0xE7, 0x08]); // lea r9,[r15+r12*8+8]
                 }
                 self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
-                if paired {
+                if dst_paired {
+                    if !src_paired {
+                        // origen plano: tag entero
+                        self.b.extend(&[0x4D, 0x31, 0xDB]); // xor r11, r11
+                    }
                     self.b.extend(&[0x4D, 0x89, 0x59, 0x08]); // mov [r9+8], r11
                 }
                 self.b.extend(&[0x49, 0xFF, 0xC4]); // inc r12
@@ -4421,7 +4590,13 @@ impl Asm {
                 // [next][cap][n][k0][v0]...: copia profunda como en
                 // listas, con paso de 16 por par (24 si el valor va
                 // pareado) y capacidad = largo.
-                let paired_v = is_exact_real(vty.as_ref(), aliases);
+                let src_paired_v = elem_paired(vty.as_ref(), aliases);
+                let (dst_kty, dst_vty, dst_paired_v) = dst_map_elems(
+                    dst_ty,
+                    kty.as_ref(),
+                    vty.as_ref(),
+                    aliases,
+                );
                 self.emit_resolve_map(Reg::Rax); // origen vigente
                 // ---- salvar r12-r15 (los usa el bucle) ----
                 self.b.push(0x41); self.b.push(0x54); // push r12
@@ -4433,7 +4608,7 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
                 // bytes = 24 + paso*n
                 self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
-                if paired_v {
+                if dst_paired_v {
                     self.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
                     self.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (8*n)
                     self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax (24*n)
@@ -4460,9 +4635,13 @@ impl Asm {
                 let loop_l = self.label();
                 let done = self.label();
                 // direccion de celda en r8/r9: reg*16 + base + disp
-                let celda = |a: &mut Asm, dir_reg: &[u8], base: &[u8], disp: u8| {
+                let celda = |a: &mut Asm,
+                             dir_reg: &[u8],
+                             base: &[u8],
+                             disp: u8,
+                             paired: bool| {
                     a.b.extend(dir_reg); // mov r?, r12
-                    if paired_v {
+                    if paired {
                         // r? = 24*i (16i + 8i, rax de scratch)
                         a.b.extend(&[0x4C, 0x89, 0xC0 | (dir_reg[2] & 0x07)]); // mov rax, r?
                         a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
@@ -4477,45 +4656,59 @@ impl Asm {
                 self.mark(&loop_l);
                 self.b.extend(&[0x4D, 0x39, 0xEC]); // cmp r13, r12
                 self.jcc(4, &done); // je (i == n)
-                for (disp, cty) in [(24u8, kty.as_ref()), (32u8, vty.as_ref())] {
-                    // valor = [r14 + 16*i + disp] -> r8
+                for (disp, cty, dty) in [
+                    (24u8, kty.as_ref(), &dst_kty),
+                    (32u8, vty.as_ref(), &dst_vty),
+                ] {
+                    // valor = [r14 + paso_src*i + disp] -> r8
                     celda(
                         self,
                         &[0x4D, 0x89, 0xE0], // mov r8, r12
                         &[0x4D, 0x01, 0xF0], // add r8, r14
                         disp,
+                        src_paired_v,
                     );
                     self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
                     if is_aggregate(cty, aliases) {
                         self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
-                        self.emit_copy(cty, frame, ctx, aliases)?;
+                        self.emit_copy_to(cty, dty, frame, ctx, aliases)?;
                         self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
                     }
-                    // [r15 + 16*i + disp] = r8
+                    // [r15 + paso_dst*i + disp] = r8
                     celda(
                         self,
                         &[0x4D, 0x89, 0xE1], // mov r9, r12
                         &[0x4D, 0x01, 0xF9], // add r9, r15
                         disp,
+                        dst_paired_v,
                     );
                     self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 }
-                if paired_v {
-                    // tag del valor: [origen+40+paso*i] -> [dst+40+paso*i]
-                    celda(
-                        self,
-                        &[0x4D, 0x89, 0xE0], // mov r8, r12
-                        &[0x4D, 0x01, 0xF0], // add r8, r14
-                        40,
-                    );
-                    self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
-                    celda(
-                        self,
-                        &[0x4D, 0x89, 0xE1], // mov r9, r12
-                        &[0x4D, 0x01, 0xF9], // add r9, r15
-                        40,
-                    );
-                    self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                if src_paired_v || dst_paired_v {
+                    // tag del valor: [origen+40+paso_src*i] ->
+                    // [dst+40+paso_dst*i] (origen plano: tag entero)
+                    if src_paired_v {
+                        celda(
+                            self,
+                            &[0x4D, 0x89, 0xE0], // mov r8, r12
+                            &[0x4D, 0x01, 0xF0], // add r8, r14
+                            40,
+                            src_paired_v,
+                        );
+                        self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
+                    } else {
+                        self.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8
+                    }
+                    if dst_paired_v {
+                        celda(
+                            self,
+                            &[0x4D, 0x89, 0xE1], // mov r9, r12
+                            &[0x4D, 0x01, 0xF9], // add r9, r15
+                            40,
+                            dst_paired_v,
+                        );
+                        self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                    }
                 }
                 self.b.extend(&[0x49, 0xFF, 0xC4]); // inc r12
                 self.jmp(&loop_l);
@@ -4544,12 +4737,22 @@ impl Asm {
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
         match &st.kind {
-            Kind::VarDecl { init, .. } => {
+            Kind::VarDecl { ty: dty, init, .. } => {
                 self.emit(init, frame, ctx, aliases)?;
                 self.pop_rax();
                 // RFC 0004, 3: valor agregado que no nacio fresco => copia
-                if is_aggregate(&init.ty(), aliases) && !is_fresh(&init.kind) {
-                    self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                // (o conversion de layout origen -> destino)
+                if is_aggregate(&init.ty(), aliases)
+                    && (!is_fresh(&init.kind)
+                        || layout_differs(&init.ty(), dty, aliases))
+                {
+                    self.emit_copy_to(
+                        &init.ty(),
+                        dty,
+                        frame,
+                        ctx,
+                        aliases,
+                    )?;
                 }
                 let off = st.slot.get();
                 if off == -1 {
@@ -4568,10 +4771,18 @@ impl Asm {
                 if path.is_empty() {
                     self.emit(init, frame, ctx, aliases)?;
                     self.pop_rax();
+                    let dst_ty = assign_dst_ty(st, frame);
                     if is_aggregate(&init.ty(), aliases)
-                        && !is_fresh(&init.kind)
+                        && (!is_fresh(&init.kind)
+                            || layout_differs(&init.ty(), &dst_ty, aliases))
                     {
-                        self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                        self.emit_copy_to(
+                            &init.ty(),
+                            &dst_ty,
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
                     }
                     if st.slot.get() == -1 && st.cap_idx.get() >= 0 {
                         // escritura en la copia capturada del cierre
@@ -4672,11 +4883,23 @@ impl Asm {
                     )?;
                     self.b.extend(&[0x50]); // push mapa: [mapa][valor]
                     self.emit(&idx_node, frame, ctx, aliases)?; // [clave][mapa][valor]
+                    let dst_ty = path_leaf_ty(
+                        &assign_dst_ty(st, frame),
+                        path,
+                        aliases,
+                    );
                     if is_aggregate(&init.ty(), aliases)
-                        && !is_fresh(&init.kind)
+                        && (!is_fresh(&init.kind)
+                            || layout_differs(&init.ty(), &dst_ty, aliases))
                     {
                         self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x10]); // rax=[rsp+16]
-                        self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                        self.emit_copy_to(
+                            &init.ty(),
+                            &dst_ty,
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
                         self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x10]); // [rsp+16]=rax
                     }
                     // rdi = mapa, rsi = clave, rdx = valor (, rcx = tag)
@@ -4722,12 +4945,24 @@ impl Asm {
                     self.emit(init, frame, ctx, aliases)?; // valor en pila
                     self.emit_place_rooted(st, path, frame, ctx, aliases)?; // dir
                     self.pop_rcx(); // valor
+                    let dst_ty = path_leaf_ty(
+                        &assign_dst_ty(st, frame),
+                        path,
+                        aliases,
+                    );
                     if is_aggregate(&init.ty(), aliases)
-                        && !is_fresh(&init.kind)
+                        && (!is_fresh(&init.kind)
+                            || layout_differs(&init.ty(), &dst_ty, aliases))
                     {
                         self.b.extend(&[0x50]); // push dir
                         self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
-                        self.emit_copy(&init.ty(), frame, ctx, aliases)?;
+                        self.emit_copy_to(
+                            &init.ty(),
+                            &dst_ty,
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
                         self.pop_rcx(); // dir
                         self.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
                     } else {
@@ -4944,7 +5179,9 @@ impl Asm {
                 self.pop_rax();
                 // RFC 0004, 3: el retorno de un agregado es una copia
                 if is_aggregate(&e.ty(), aliases) {
-                    self.emit_copy(&e.ty(), frame, ctx, aliases)?;
+                    let dst_ty =
+                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                    self.emit_copy_to(&e.ty(), &dst_ty, frame, ctx, aliases)?;
                 }
                 if ctx.ret_tagged {
                     // el tag de retorno viaja en rcx junto al payload
@@ -6494,6 +6731,11 @@ impl Asm {
                 self.b.extend(&[0x48, 0xC1, 0xE0, if paired_walk { 0x04 } else { 0x03 }]); // shl rax, 3|4
                 self.add_rr(Reg::Rcx, Reg::Rax);
                 self.load_mem(Reg::Rax, Reg::Rcx, 8); // elemento i
+                if paired_walk && is_int_target(elem, aliases) {
+                    // con tag flotante el elemento no es Int
+                    self.b.extend(&[0x48, 0x83, 0x79, 0x08, 0x00]); // cmp qword [rcx+8], 0
+                    self.jcc(5, &false_l); // jne: forma flotante
+                }
                 let eh = hint.and_then(|h| list_elem_hint(h, aliases));
                 let lh = layout.and_then(|h| list_elem_hint(h, aliases));
                 self.emit_fits_h(
@@ -6566,6 +6808,14 @@ impl Asm {
                     self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ptr
                     self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                     self.b.extend(&[0x48, 0x83, 0xC0, disp as u8]);
+                    if disp == 32
+                        && paired_walk
+                        && is_int_target(ct, aliases)
+                    {
+                        // valor con tag flotante no es Int
+                        self.b.extend(&[0x48, 0x83, 0x78, 0x08, 0x00]); // cmp qword [rax+8], 0
+                        self.jcc(5, &false_l); // jne: forma flotante
+                    }
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                     let ct: &Ty = ct;
                     self.emit_fits_h(
@@ -6667,7 +6917,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                     fields
                         .into_iter()
                         .map(|(n, ft)| {
-                            (n, eq_shape(&ft, aliases, depth + 1), is_exact_real(&ft, aliases))
+                            (n, eq_shape(&ft, aliases, depth + 1), field_paired(&ft, aliases))
                         })
                         .collect(),
                 );
@@ -6689,12 +6939,12 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
         Ty::Never => EqShape::Never,
         Ty::List(e, ..) => EqShape::List(
             Box::new(eq_shape(&e, aliases, depth + 1)),
-            is_exact_real(&e, aliases),
+            elem_paired(&e, aliases),
         ),
         Ty::Map(k, v, ..) => EqShape::Map(
             Box::new(eq_shape(&k, aliases, depth + 1)),
             Box::new(eq_shape(&v, aliases, depth + 1)),
-            is_exact_real(&v, aliases),
+            elem_paired(&v, aliases),
         ),
         Ty::Struct(fields) => {
             // El nombre canonico forma parte de la forma: structs
@@ -6709,7 +6959,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                 name,
                 fields
                     .into_iter()
-                    .map(|(n, ft)| (n, eq_shape(&ft, aliases, depth + 1), is_exact_real(&ft, aliases)))
+                    .map(|(n, ft)| (n, eq_shape(&ft, aliases, depth + 1), field_paired(&ft, aliases)))
                     .collect(),
             )
         }
@@ -7314,7 +7564,7 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
             Ty::Struct(fields) => fields
                 .iter()
                 .find(|(f, _)| f == name)
-                .map(|(_, ft)| is_exact_real(ft, aliases))
+                .map(|(_, ft)| field_paired(ft, aliases))
                 .unwrap_or(false),
             _ => false,
         },
@@ -7348,9 +7598,164 @@ fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
 
 /// Lista de `Real` exacto: en el heap va pareada (payload, tag)
 /// por elemento (T-0026 fase 1, contenedores).
+/// ¿El layout en heap difiere entre origen y destino (pareado
+/// vs plano en algun nivel)? Fuerza copia con conversion.
+fn layout_differs(a: &Ty, b: &Ty, aliases: &Aliases) -> bool {
+    match (resolve(a, aliases), resolve(b, aliases)) {
+        (Ty::List(e1, ..), Ty::List(e2, ..)) => {
+            elem_paired(&e1, aliases) != elem_paired(&e2, aliases)
+                || layout_differs(&e1, &e2, aliases)
+        }
+        (Ty::Map(_, v1, ..), Ty::Map(_, v2, ..)) => {
+            elem_paired(&v1, aliases) != elem_paired(&v2, aliases)
+                || layout_differs(&v1, &v2, aliases)
+        }
+        (Ty::Struct(f1), Ty::Struct(f2)) => {
+            f1.len() != f2.len()
+                || f1.iter().zip(f2.iter()).any(|((_, t1), (_, t2))| {
+                    field_paired(t1, aliases) != field_paired(t2, aliases)
+                        || layout_differs(t1, t2, aliases)
+                })
+        }
+        _ => elem_paired(a, aliases) != elem_paired(b, aliases),
+    }
+}
+
+/// Elemento destino y pareado destino de una copia de lista.
+fn dst_list_elem(
+    dst: &Ty,
+    src_elem: &Ty,
+    aliases: &Aliases,
+) -> (Ty, bool) {
+    match resolve(dst, aliases) {
+        Ty::List(e, ..) => {
+            let p = elem_paired(&e, aliases);
+            ((*e).clone(), p)
+        }
+        Ty::Union(..) | Ty::Inter(..) => match union_list_elem(dst, aliases) {
+            Some(e) => {
+                let p = elem_paired(&e, aliases)
+                    && union_lists_all_paired(dst, aliases);
+                (e, p)
+            }
+            None => (src_elem.clone(), false),
+        },
+        _ => (src_elem.clone(), false),
+    }
+}
+
+/// Clave/valor destinos y pareado destino de una copia de mapa.
+fn dst_map_elems(
+    dst: &Ty,
+    src_k: &Ty,
+    src_v: &Ty,
+    aliases: &Aliases,
+) -> (Ty, Ty, bool) {
+    match resolve(dst, aliases) {
+        Ty::Map(k, v, ..) => {
+            let p = elem_paired(&v, aliases);
+            ((*k).clone(), (*v).clone(), p)
+        }
+        _ => (src_k.clone(), src_v.clone(), elem_paired(src_v, aliases)),
+    }
+}
+
+/// Tipo hoja de un destino por camino (para copias con conversion).
+fn path_leaf_ty(
+    root: &Ty,
+    path: &[tino_syntax::parser::TargetStep],
+    aliases: &Aliases,
+) -> Ty {
+    use tino_syntax::parser::TargetStep;
+    let mut t = root.clone();
+    for step in path {
+        t = match resolve(&t, aliases) {
+            Ty::Struct(fields) => match step {
+                TargetStep::Field { name, .. } => fields
+                    .iter()
+                    .find(|(f, _)| f == name)
+                    .map(|(_, ft)| ft.clone())
+                    .unwrap_or(Ty::None_),
+                _ => Ty::None_,
+            },
+            Ty::List(e, ..) => match step {
+                TargetStep::Index { .. } => (*e).clone(),
+                _ => Ty::None_,
+            },
+            Ty::Map(_, v, ..) => match step {
+                TargetStep::Index { .. } => (*v).clone(),
+                _ => Ty::None_,
+            },
+            _ => Ty::None_,
+        };
+    }
+    t
+}
+
+/// Tipo destino de una asignacion: el declarado de la variable
+/// raiz (slot local o captura), para copiar con conversion.
+fn assign_dst_ty(st: &Node, frame: &Frame) -> Ty {
+    if st.slot.get() != -1 {
+        if let Some(t) = frame.var_tys.get(&st.slot.get()) {
+            return t.clone();
+        }
+    } else if st.cap_idx.get() >= 0 {
+        if let Some(t) = frame.cap_tys.get(&(st.cap_idx.get() as usize)) {
+            return t.clone();
+        }
+    }
+    st.ty()
+}
+
+/// Destino de la guarda que solo admite formas enteras (Int/rango).
+fn is_int_target(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Base(b) => b == "Int",
+        Ty::Range { .. } => true,
+        _ => false,
+    }
+}
+
+/// ¿La union contiene `none` en alguna rama (recursivo)?
+fn union_has_none(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::None_ => true,
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            union_has_none(&a, aliases) || union_has_none(&b, aliases)
+        }
+        Ty::Where { base, .. } => union_has_none(&base, aliases),
+        _ => false,
+    }
+}
+
+/// Union numerica con Real y sin `none` (`Int | Real`): sus
+/// valores llevan tag de forma (T-0026, frente de uniones).
+fn numeric_union_no_none(t: &Ty, aliases: &Aliases) -> bool {
+    numeric_union_real(t, aliases) && !union_has_none(t, aliases)
+}
+
+/// Elemento de lista o valor de mapa que viaja pareado
+/// (payload, tag): `Real` exacto o union numerica con Real
+/// (`Int | Real`, tambien con rama `none`: tags 0/1/2).
+fn elem_paired(t: &Ty, aliases: &Aliases) -> bool {
+    is_exact_real(t, aliases) || numeric_union_real(t, aliases)
+}
+
+/// Campo de struct pareado: `Real` exacto o union numerica con
+/// Real sin `none`.
+fn field_paired(t: &Ty, aliases: &Aliases) -> bool {
+    is_exact_real(t, aliases) || numeric_union_no_none(t, aliases)
+}
+
+/// Escalar local/parametro/retorno que lleva slot de tag:
+/// `Real` (incluido `Real or none`) o union numerica con Real.
+fn needs_form_tag(t: &Ty, aliases: &Aliases) -> bool {
+    is_real_ty(t, aliases) || numeric_union_real(t, aliases)
+}
+
 fn list_paired(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
-        Ty::List(e, ..) => is_exact_real(&e, aliases),
+        Ty::List(e, ..) => elem_paired(&e, aliases),
         _ => false,
     }
 }
@@ -7359,7 +7764,7 @@ fn list_paired(t: &Ty, aliases: &Aliases) -> bool {
 /// con paso 24 por entrada (T-0026 fase 1, contenedores).
 fn map_paired(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
-        Ty::Map(_, v, ..) => is_exact_real(&v, aliases),
+        Ty::Map(_, v, ..) => elem_paired(&v, aliases),
         _ => false,
     }
 }
@@ -7496,7 +7901,7 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                     .contains_key(&(n.cap_idx.get() as usize))
         }
         Kind::Call { .. } => {
-            is_real_ty(&n.ty(), aliases) && n.guard.borrow().is_none()
+            needs_form_tag(&n.ty(), aliases) && n.guard.borrow().is_none()
         }
         Kind::Neg { a } => rcx_tagged(a, frame, aliases),
         Kind::Bin { op, .. } => {
@@ -7510,7 +7915,7 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
             Ty::Struct(fields) => fields
                 .iter()
                 .find(|(f, _)| f == name)
-                .map(|(_, ft)| is_exact_real(ft, aliases))
+                .map(|(_, ft)| field_paired(ft, aliases))
                 .unwrap_or(false),
             _ => false,
         },
@@ -7520,7 +7925,7 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
 
 /// Tag en memoria si `n` es una variable local `Real` etiquetada.
 fn tagged_real(n: &Node, frame: &Frame, aliases: &Aliases) -> Option<i32> {
-    if is_real_ty(&n.ty(), aliases) {
+    if needs_form_tag(&n.ty(), aliases) {
         var_tag_slot(n, frame)
     } else {
         None
@@ -7628,7 +8033,7 @@ fn struct_layout(
     let mut out = Vec::with_capacity(fields.len());
     let mut off = 0;
     for (_, ft) in fields {
-        let paired = is_exact_real(ft, aliases);
+        let paired = field_paired(ft, aliases);
         out.push((off, paired));
         off += if paired { 16 } else { 8 };
     }
