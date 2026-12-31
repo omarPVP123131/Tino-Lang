@@ -993,6 +993,82 @@ class TestMapPresenceT0027(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestScalarPresenceT0027(RustBase):
+    """T-0027 fase 2: presencia escalar para `T | none` (variables,
+    parametros, retornos, campos, elementos de lista y valores de
+    mapa) con tag de clase 2; igualdad y guardas por presencia."""
+
+    CASES = {
+        "var_int_none": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    print(x)\n"
+            "    print(x == none)\n"
+            "    x = 0\n"
+            "    print(x)\n"
+            "    print(x == none)\n"
+            "    print(x == 0)\n"
+        ),
+        "var_bool_none": (
+            "main(): none\n"
+            "    b: Bool | none = false\n"
+            "    print(b)\n"
+            "    print(b == none)\n"
+            "    print(b == false)\n"
+        ),
+        "elem_none_a_int_guarda": (
+            "main(): none\n"
+            "    ys: [Int | none] = [none]\n"
+            "    y: Int = ys[0]\n"
+            "    print(y)\n"
+        ),
+        "elem_none_a_bool_guarda": (
+            "main(): none\n"
+            "    ys: [Bool | none] = [none]\n"
+            "    y: Bool = ys[0]\n"
+            "    print(y)\n"
+        ),
+        "suma_con_none": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    print(x + 1)\n"
+        ),
+        "each_sobre_bool_none": (
+            "main(): none\n"
+            "    xs: [Bool | none] = [false, none]\n"
+            "    each v in xs\n"
+            "        print(v)\n"
+        ),
+        "each_sobre_mapa_pareado": (
+            "main(): none\n"
+            "    m: [Text: Int | none] = [\"a\": 0, \"b\": none]\n"
+            "    each k in m\n"
+            "        print(k)\n"
+        ),
+        "copia_entre_listas_de_presencia": (
+            "main(): none\n"
+            "    xs: [Int | none] = [0, none]\n"
+            "    ys = xs\n"
+            "    print(ys)\n"
+        ),
+        "struct_campo_none": (
+            "P = (x: Int | none)\n"
+            "main(): none\n"
+            "    p = P(x: 0)\n"
+            "    print(p)\n"
+            "    print(p.x == none)\n"
+            "    print(p.x)\n"
+        ),
+    }
+
+    def test_scalar_presence_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestPairedMapsT0026(RustBase):
     """T-0026 (contenedores): mapas de valor Real exacto van
     pareados (clave, payload, tag) con paso 24; la variable que

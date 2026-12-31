@@ -1,6 +1,6 @@
 # T-0027 — Centinela `none`: un valor `0` en un mapa se lee e imprime `none`
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: alta
 - Tipo: bug
 - RFC relacionado: RFC 0004
@@ -25,6 +25,22 @@ hay forma de distinguir «valor 0» de «ausente». Afecta a cualquier valor
 cuyo crudo sea 0 (p. ej. `false` en `[Text: Bool]`, `none` en
 `[Text: T or none]`). Ver `ROADMAP.md`, prioridad 1 (misma decisión que
 T-0026).
+
+**Cerrado con la fase 2:** un `T | none` escalar viaja pareado
+`(payload, tag)` con tag de clase 2 (2 = ausente) en variables,
+parámetros, retornos, campos de struct, elementos de lista y
+valores de mapa. Incluye igualdad con presencia (`x == none`),
+aritmética y orden que fallan en runtime con el mensaje del espec
+(`'+' needs numbers, got none and Int`; `cannot compare none with
+Int`), la guarda runtime al asignar un `none` vivo a un destino sin
+`none` (`value none does not fit ...`), las copias entre tipos
+declarados con distinta presencia, y una corrección preexistente
+del avance de `each` sobre mapas pareados (el fin calculaba 32n en
+vez de 24n: segfault al salir del bucle). Quedan fuera, con rc 2
+honesto: imprimir uniones mixtas no despachables
+(`[Int | Bool | none]`, `[Bool | Real | none]`) — ver T-0029.
+Regresiones: `TestScalarPresenceT0027` y `TestMapPresenceT0027`.
+Suite completa (367) y corpus oracle (89/89) en verde.
 
 ## Reproducción
 

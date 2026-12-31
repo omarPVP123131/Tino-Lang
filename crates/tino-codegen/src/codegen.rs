@@ -745,7 +745,10 @@ fn cap_tag_off(i: usize, n: usize) -> i32 {
 fn tag_class(t: &Ty, aliases: &Aliases) -> i32 {
     if is_exact_real(t, aliases) || numeric_union_no_none(t, aliases) {
         1
-    } else if is_real_ty(t, aliases) || numeric_union_real(t, aliases) {
+    } else if is_real_ty(t, aliases)
+        || numeric_union_real(t, aliases)
+        || presence_union(t, aliases)
+    {
         2
     } else {
         0
@@ -1435,15 +1438,29 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     a.mark(&lp_first);
     a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
     if paired {
-        // tag en [rbx+8]: 2 ausente -> q_none, entero -> q_int,
-        // flotante -> q_real_f
+        // tag en [rbx+8]: 2 ausente -> q_none; presente: forma
+        // (entero -> q_int, flotante -> q_real_f) o la base de la
+        // union de presencia (`Bool | none` -> false)
         a.b.extend(&[0x48, 0x8B, 0x43, 0x08]); // mov rax, [rbx+8]
         let lp_none = a.label();
+        let lp_done2 = a.label();
         a.b.extend(&[0x48, 0x83, 0xF8, 0x02]); // cmp rax, 2
         a.jcc(4, &lp_none); // je: ausente
+        if let Some(base) = presence_strip(elem, aliases) {
+            let pr = q_printer_nested(&base, aliases);
+            a.push_reg(Reg::Rbx);
+            a.push_reg(Reg::R12);
+            a.push_reg(Reg::R13);
+            a.push_reg(Reg::R14);
+            a.call(&pr);
+            a.pop_reg(Reg::R14);
+            a.pop_reg(Reg::R13);
+            a.pop_reg(Reg::R12);
+            a.pop_reg(Reg::Rbx);
+            a.jmp(&lp_done2);
+        }
         a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
         let lp_int = a.label();
-        let lp_done2 = a.label();
         a.jcc(4, &lp_int); // je: forma entera
         a.push_reg(Reg::Rbx);
         a.push_reg(Reg::R12);
@@ -1639,6 +1656,10 @@ impl Asm {
             } else {
                 self.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx,[rax+8]
             }
+        } else if !track_present {
+            // presente sin tag guardado: rcx = 0 (convencion de
+            // presencia: 2 = ausente, el resto presente)
+            self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
         }
         self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax] = valor
         if track_present {
@@ -1655,9 +1676,8 @@ impl Asm {
             if paired_v {
                 self.b.extend(&[0x41, 0xB8, 0x02, 0x00, 0x00, 0x00]); // mov r8d, 2 (ausente)
             }
-        } else if paired_v {
-            // ausente: tag 2 (la fase 2 de T-0027 separara la
-            // presencia; hoy el consumidor Real-or-none lo lee none)
+        } else {
+            // ausente: tag 2 (presencia) tambien sin valor pareado
             self.b.extend(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
         }
         self.mark(&done_l);
@@ -1754,16 +1774,21 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
     if paired_v {
-        // tag en [rax+8]: 2 ausente -> q_none, entero -> q_int,
-        // flotante -> q_real_f
+        // tag en [rax+8]: 2 ausente -> q_none; presente: forma o
+        // la base de la union de presencia
         a.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, [rax+8] = tag
         a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax] = payload
         let lp_none = a.label();
+        let lp_fin = a.label();
         a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
         a.jcc(4, &lp_none); // je: ausente
+        if let Some(base) = presence_strip(vt, aliases) {
+            let pr = q_printer_nested(&base, aliases);
+            a.call(&pr);
+            a.jmp(&lp_fin);
+        }
         a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
         let lp_int = a.label();
-        let lp_fin = a.label();
         a.jcc(4, &lp_int); // je: forma entera
         a.call("q_real_f");
         a.jmp(&lp_fin);
@@ -2016,7 +2041,7 @@ fn emit_print_literal(
             a.emit(el, frame, ctx, aliases)?;
             a.pop_rax();
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-            register_print_ty(a, &el.ty(), aliases);
+            register_print_ty(a, &eff_ty(el, frame, aliases), aliases);
             if let Some(toff) = tagged_real(el, frame, aliases) {
                 let int_l = a.label();
                 let done_l = a.label();
@@ -2024,6 +2049,11 @@ fn emit_print_literal(
                 a.load_rbp(toff, Reg::Rcx);
                 a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
                 a.jcc(4, &none_l);
+                if let Some(base) = presence_strip(&eff_ty(el, frame, aliases), aliases) {
+                    let pr = q_printer_for(&base, aliases);
+                    a.call(&pr);
+                    a.jmp(&done_l);
+                }
                 a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                 a.jcc(4, &int_l); // je: forma entera (tag)
                 a.call("q_real_f");
@@ -2100,15 +2130,35 @@ fn emit_struct_printer(
         let (off, paired) = layout[i];
         a.load_mem(Reg::Rdi, Reg::R12, off); // payload del campo
         if paired {
-            // tag en [r12+off+8]: entero -> q_int, flotante -> q_real_f
+            // tag en [r12+off+8]: 2 ausente -> q_none; presente:
+            // forma o la base de la union de presencia
             a.load_mem(Reg::R8, Reg::R12, off + 8);
-            a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
             let int_l = a.label();
             let fin_l = a.label();
+            let none_l = a.label();
+            a.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+            a.jcc(4, &none_l); // je: ausente
+            if let Some(base) = presence_strip(ft, aliases) {
+                let pr = q_printer_nested(&base, aliases);
+                a.b.push(0x41);
+                a.b.push(0x54); // push r12
+                a.call(&pr);
+                a.b.push(0x41);
+                a.b.push(0x5C); // pop r12
+                a.jmp(&fin_l);
+            }
+            a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
             a.jcc(4, &int_l); // je: forma entera
             a.b.push(0x41);
             a.b.push(0x54); // push r12
             a.call("q_real_f");
+            a.b.push(0x41);
+            a.b.push(0x5C); // pop r12
+            a.jmp(&fin_l);
+            a.mark(&none_l);
+            a.b.push(0x41);
+            a.b.push(0x54); // push r12
+            a.call("q_none");
             a.b.push(0x41);
             a.b.push(0x5C); // pop r12
             a.jmp(&fin_l);
@@ -2849,7 +2899,7 @@ fn bind_body_once(
 ) -> Frame {
     let mut b = Binder::new(seed, aliases.clone());
     for pr in params {
-        let tagged = needs_form_tag(&pr.ty, aliases);
+        let tagged = tag_candidate(&pr.ty, aliases);
         b.alloc_param(&pr.name, tagged, &pr.ty);
     }
     bind_block(body, &mut b);
@@ -2960,9 +3010,10 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 _ => -1,
             };
             st.slot.set(off);
+            let eff_init = binder_eff_ty(init, b);
             if off != -1
-                && (needs_form_tag(ty, &b.aliases)
-                    || needs_form_tag(&init.ty(), &b.aliases))
+                && (tag_candidate(ty, &b.aliases)
+                    || tag_candidate(&eff_init, &b.aliases))
             {
                 // T-0026 fase 1: cada local Real lleva su tag de forma
                 // en el slot siguiente al payload
@@ -2972,7 +3023,14 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 }
             }
             if off != -1 {
-                b.var_tys.insert(off, ty.clone());
+                let vty = if !needs_form_tag(ty, &b.aliases)
+                    && needs_form_tag(&eff_init, &b.aliases)
+                {
+                    Ty::union(ty.clone(), eff_init.clone())
+                } else {
+                    ty.clone()
+                };
+                b.var_tys.insert(off, vty);
             }
             if off != -1 {
                 // declaracion: sin forma previa en este pase manda la
@@ -3011,9 +3069,10 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             // `y = expr` sin declaracion previa declara (Assign sin
             // camino): si el valor es Real lleva tag como VarDecl
             let declares = path.is_empty() && b.lookup(name).is_none();
+            let eff_init = binder_eff_ty(init, b);
             if declares {
                 b.alloc(name);
-                if needs_form_tag(&init.ty(), &b.aliases) {
+                if tag_candidate(&eff_init, &b.aliases) {
                     if let Some(Binding::Slot(off)) = b.lookup(name) {
                         let tag_binding =
                             b.alloc(&format!("\0tag\0{name}"));
@@ -3025,7 +3084,7 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             }
             if declares {
                 if let Some(Binding::Slot(off)) = b.lookup(name) {
-                    b.var_tys.insert(off, init.ty());
+                    b.var_tys.insert(off, eff_init.clone());
                 }
             }
             st.slot.set(match b.lookup(name) {
@@ -3037,6 +3096,25 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             }
             if path.is_empty() {
                 if let Some(Binding::Slot(off)) = b.lookup(name) {
+                    // `y = none; y = 5`: el tipo efectivo de la
+                    // variable declarada con `none` se une con el
+                    // del nuevo valor (presencia `T | none`)
+                    let cur_none = matches!(
+                        b.var_tys.get(&off), Some(Ty::None_)
+                    );
+                    if cur_none && !matches!(eff_init, Ty::None_) {
+                        let joined =
+                            Ty::union(eff_init.clone(), Ty::None_);
+                        b.var_tys.insert(off, joined);
+                    } else if let Some(cur) = b.var_tys.get(&off).cloned() {
+                        if !needs_form_tag(&cur, &b.aliases)
+                            && needs_form_tag(&eff_init, &b.aliases)
+                        {
+                            let joined =
+                                Ty::union(cur, eff_init.clone());
+                            b.var_tys.insert(off, joined);
+                        }
+                    }
                     let f = num_form(init, &b.forms);
                     let old = b.forms.get(&off).copied().unwrap_or(NumForm::Unknown);
                     b.forms.insert(off, old.join(f));
@@ -3084,11 +3162,21 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
         Kind::Each { var, seq, body } => {
             bind_expr(seq, b);
             // sobre [Real] exacto la variable lleva tag (contenedores)
-            let tagged = list_paired(&seq.ty(), &b.aliases);
+            let seq_eff = if matches!(seq.kind, Kind::Var(_))
+                && seq.slot.get() != -1
+            {
+                b.var_tys
+                    .get(&seq.slot.get())
+                    .cloned()
+                    .unwrap_or_else(|| seq.ty())
+            } else {
+                seq.ty()
+            };
+            let tagged = list_paired(&seq_eff, &b.aliases);
             let vb = b.alloc_tagged(var, tagged).0; // siempre fresca
             if let Binding::Slot(off) = vb {
                 st.slot.set(off);
-                let vty = match resolve(&seq.ty(), &b.aliases) {
+                let vty = match resolve(&seq_eff, &b.aliases) {
                     Ty::List(e, ..) => (*e).clone(),
                     Ty::Map(k, ..) => (*k).clone(),
                     _ => seq.ty(),
@@ -3220,7 +3308,7 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             }
             fb.ncap = caps.len();
             for pr in params {
-                let tagged = needs_form_tag(&pr.ty, &b.aliases);
+                let tagged = tag_candidate(&pr.ty, &b.aliases);
                 fb.alloc_param(&pr.name, tagged, &pr.ty);
             }
             bind_block(body, &mut fb);
@@ -3380,7 +3468,13 @@ impl Asm {
                         || paired_tag_read(a, frame, aliases)
                         || paired_tag_read(b, frame, aliases)
                         || cap_tagged_var(a, frame)
-                        || cap_tagged_var(b, frame))
+                        || cap_tagged_var(b, frame)
+                        || ((presence_tagged_reg(a, frame, aliases)
+                            || presence_tagged_reg(b, frame, aliases)
+                            || sentinel_operand(a, frame, aliases)
+                            || sentinel_operand(b, frame, aliases))
+                            && (can_absent(a, frame, aliases)
+                                || can_absent(b, frame, aliases))))
                 {
                     // sin return: el envoltorio empuja el rax final
                     self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
@@ -3390,7 +3484,11 @@ impl Asm {
                 ) && (paired_tag_read(a, frame, aliases)
                     || paired_tag_read(b, frame, aliases)
                     || cap_tagged_var(a, frame)
-                    || cap_tagged_var(b, frame))
+                    || cap_tagged_var(b, frame)
+                    || ((presence_tagged_reg(a, frame, aliases)
+                        || presence_tagged_reg(b, frame, aliases))
+                        && (can_absent(a, frame, aliases)
+                            || can_absent(b, frame, aliases))))
                 {
                     self.emit_bin_tagged(e, op, a, b, frame, ctx, aliases)?;
                 } else {
@@ -3537,7 +3635,7 @@ impl Asm {
                     self.emit_map_get(
                         e,
                         &kt,
-                        map_paired(&a.ty(), aliases),
+                        map_paired(&eff_ty(a, frame, aliases), aliases),
                         aliases,
                         false,
                     )?;
@@ -3575,7 +3673,7 @@ impl Asm {
                 self.mark(&chk);
                 self.b.extend(&[0x49, 0x39, 0xD2]); // cmp r10, rdx: real vs n
                 self.jcc(13, &fail); // jge: real >= n
-                let paired = list_paired(&a.ty(), aliases);
+                let paired = list_paired(&eff_ty(a, frame, aliases), aliases);
                 self.b.extend(&[0x49, 0xC1, 0xE2, if paired { 0x04 } else { 0x03 }]); // shl r10, 3|4
                 self.b.extend(&[0x4E, 0x8D, 0x44, 0x10, 0x08]); // lea r8,[rax+r10+8]
                 if paired {
@@ -3806,7 +3904,10 @@ impl Asm {
                         let map_get: Option<(&Node, &Node, Ty, Ty)> =
                             match &arg.kind {
                                 Kind::Index { a, idx } => {
-                                    match resolve(&a.ty(), aliases) {
+                                    match resolve(
+                                        &eff_ty(a, frame, aliases),
+                                        aliases,
+                                    ) {
                                         Ty::Map(k, v, ..) => Some((
                                             a,
                                             idx,
@@ -3843,13 +3944,25 @@ impl Asm {
                                 // (rcx lleva la presencia)
                                 let int_l = self.label();
                                 let fin_l = self.label();
-                                self.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
-                                self.jcc(4, &int_l); // je: forma entera
-                                self.call("q_real_f");
-                                self.jmp(&fin_l);
-                                self.mark(&int_l);
-                                self.call("q_int");
-                                self.mark(&fin_l);
+                                if let Some(base) = presence_strip(&vt, aliases) {
+                                    let none_v = self.label();
+                                    self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+                                    self.jcc(4, &none_v); // je: ausente
+                                    let pr = q_printer_for(&base, aliases);
+                                    self.call(&pr);
+                                    self.jmp(&fin_l);
+                                    self.mark(&none_v);
+                                    self.call("q_none");
+                                    self.mark(&fin_l);
+                                } else {
+                                    self.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+                                    self.jcc(4, &int_l); // je: forma entera
+                                    self.call("q_real_f");
+                                    self.jmp(&fin_l);
+                                    self.mark(&int_l);
+                                    self.call("q_int");
+                                    self.mark(&fin_l);
+                                }
                             } else {
                                 let pr = q_printer_for(&vt, aliases);
                                 self.call(&pr);
@@ -3865,7 +3978,8 @@ impl Asm {
                             self.emit(arg, frame, ctx, aliases)?;
                             self.pop_rax();
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-                            register_print_ty(self, &arg.ty(), aliases);
+                            let arg_eff = eff_ty(arg, frame, aliases);
+                            register_print_ty(self, &arg_eff, aliases);
                             let call_ret_tag = rcx_tagged(arg, frame, aliases);
                             if call_ret_tag {
                                 let int_l = self.label();
@@ -3873,6 +3987,14 @@ impl Asm {
                                 let none_l = self.label();
                                 self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
                                 self.jcc(4, &none_l);
+                                if let Some(base) = presence_strip(
+                                    &eff_ty(arg, frame, aliases),
+                                    aliases,
+                                ) {
+                                    let pr = q_printer_for(&base, aliases);
+                                    self.call(&pr);
+                                    self.jmp(&done_l);
+                                }
                                 self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                                 self.jcc(4, &int_l); // je: forma entera (tag)
                                 self.call("q_real_f");
@@ -3892,6 +4014,14 @@ impl Asm {
                                 self.load_rbp(toff, Reg::Rcx);
                                 self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
                                 self.jcc(4, &none_l);
+                                if let Some(base) = presence_strip(
+                                    &eff_ty(arg, frame, aliases),
+                                    aliases,
+                                ) {
+                                    let pr = q_printer_for(&base, aliases);
+                                    self.call(&pr);
+                                    self.jmp(&done_l);
+                                }
                                 self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                                 self.jcc(4, &int_l); // je: forma entera (tag)
                                 self.call("q_real_f");
@@ -3903,7 +4033,7 @@ impl Asm {
                                 self.call("q_int");
                                 self.mark(&done_l);
                             } else {
-                            let pr = if is_real_ty(&arg.ty(), aliases) {
+                            let pr = if is_real_ty(&arg_eff, aliases) {
                                 match form_of(arg, frame) {
                                     NumForm::Float => "q_real_f".to_string(),
                                     NumForm::Int => "q_int".to_string(),
@@ -3911,12 +4041,12 @@ impl Asm {
                                         if !may_intform(arg, aliases) {
                                             "q_real_f".to_string()
                                         } else {
-                                            q_printer_for(&arg.ty(), aliases)
+                                            q_printer_for(&arg_eff, aliases)
                                         }
                                     }
                                 }
                             } else {
-                                q_printer_for(&arg.ty(), aliases)
+                                q_printer_for(&arg_eff, aliases)
                             };
                             self.call(&pr);
                             }
@@ -3970,7 +4100,7 @@ impl Asm {
                         args.iter().enumerate().map(|(i, _)| {
                             param_tys
                                 .get(i)
-                                .map_or(false, |t| needs_form_tag(t, aliases))
+                                .map_or(false, |t| tag_candidate(t, aliases))
                         }).collect();
                     for (i, arg) in args.iter().enumerate() {
                         if arg.change_sig.get()
@@ -3983,8 +4113,9 @@ impl Asm {
                                 .get(i)
                                 .cloned()
                                 .unwrap_or_else(|| arg.ty());
+                            let src_ty = eff_ty(arg, frame, aliases);
                             self.emit_copy_to(
-                                &arg.ty(),
+                                &src_ty,
                                 &dst_ty,
                                 frame,
                                 ctx,
@@ -3995,11 +4126,12 @@ impl Asm {
                             self.emit(arg, frame, ctx, aliases)?;
                             if is_aggregate(&arg.ty(), aliases) {
                                 if let Some(pt) = param_tys.get(i) {
-                                    if layout_differs(&arg.ty(), pt, aliases)
+                                    if layout_differs(&eff_ty(arg, frame, aliases), pt, aliases)
                                     {
                                         self.pop_rax();
+                                        let src_ty = eff_ty(arg, frame, aliases);
                                         self.emit_copy_to(
-                                            &arg.ty(),
+                                            &src_ty,
                                             pt,
                                             frame,
                                             ctx,
@@ -4211,6 +4343,18 @@ impl Asm {
                     self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
                     self.mov_eax(33); // dup2(2, 1)
                     self.syscall();
+                    let val_none_l = self.label();
+                    let val_done_l = self.label();
+                    self.b.extend(&[0x49, 0x83, 0xFA, 0x02]); // cmp r10, 2
+                    self.jcc(5, &val_none_l); // jne: valor presente
+                    let nol2 = self.str_blob(b"none".to_vec());
+                    self.mov_rsi_label(&nol2);
+                    self.mov_edx(4);
+                    self.mov_edi(1);
+                    self.mov_eax(1);
+                    self.syscall();
+                    self.jmp(&val_done_l);
+                    self.mark(&val_none_l);
                     match &plan {
                         GuardPrint::Label(pr) => {
                             self.mov_rr(Reg::Rdi, Reg::R9);
@@ -4233,6 +4377,7 @@ impl Asm {
                             self.mark(&fin_l);
                         }
                     }
+                    self.mark(&val_done_l);
                     self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
                     self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
                     self.mov_eax(33); // dup2(r13, 1)
@@ -4746,8 +4891,9 @@ impl Asm {
                     && (!is_fresh(&init.kind)
                         || layout_differs(&init.ty(), dty, aliases))
                 {
+                    let src_ty = eff_ty(init, frame, aliases);
                     self.emit_copy_to(
-                        &init.ty(),
+                        &src_ty,
                         dty,
                         frame,
                         ctx,
@@ -4776,8 +4922,9 @@ impl Asm {
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
                     {
+                        let src_ty = eff_ty(init, frame, aliases);
                         self.emit_copy_to(
-                            &init.ty(),
+                            &src_ty,
                             &dst_ty,
                             frame,
                             ctx,
@@ -5029,10 +5176,11 @@ impl Asm {
                 self.pop_rax(); // rax = puntero de la secuencia
                 // listas: [len][e0]... (paso 8, base +8);
                 // mapas: [cap][n][k0][v0]... (claves a +16, paso 16)
-                let paired_each = list_paired(&seq.ty(), aliases);
+                let seq_eff = eff_ty(seq, frame, aliases);
+                let paired_each = list_paired(&seq_eff, aliases);
                 let es_mapa =
-                    matches!(resolve(&seq.ty(), aliases), Ty::Map(..));
-                let paired_map = map_paired(&seq.ty(), aliases);
+                    matches!(resolve(&seq_eff, aliases), Ty::Map(..));
+                let paired_map = map_paired(&seq_eff, aliases);
                 if es_mapa {
                     self.emit_resolve_map(Reg::Rax);
                     self.b.extend(&[0x48, 0x8B, 0x50, 0x10]); // mov rdx,[rax+16]
@@ -5040,7 +5188,7 @@ impl Asm {
                         self.b.extend(&[0x48, 0x89, 0xD1]); // mov rcx, rdx (= n)
                         self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3 (8*n)
                         self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
-                        self.b.extend(&[0x48, 0x01, 0xD2]); // add rdx, rcx (24*n)
+                        self.b.extend(&[0x48, 0x01, 0xCA]); // add rdx, rcx (24*n)
                     } else {
                         self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
                     }
@@ -5078,9 +5226,9 @@ impl Asm {
                 }
                 self.b.extend(&[0x48, 0x83, 0x45]); // add qword [rbp+d8], paso
                 self.b.push(frame.lp1 as u8);
-                self.b.push(if paired_map {
-                    0x18
-                } else if es_mapa || paired_each {
+                self.b.push(if es_mapa {
+                    if paired_map { 0x18 } else { 0x10 }
+                } else if paired_each {
                     0x10
                 } else {
                     0x08
@@ -5181,7 +5329,8 @@ impl Asm {
                 if is_aggregate(&e.ty(), aliases) {
                     let dst_ty =
                         ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
-                    self.emit_copy_to(&e.ty(), &dst_ty, frame, ctx, aliases)?;
+                    let src_ty = eff_ty(e, frame, aliases);
+                    self.emit_copy_to(&src_ty, &dst_ty, frame, ctx, aliases)?;
                 }
                 if ctx.ret_tagged {
                     // el tag de retorno viaja en rcx junto al payload
@@ -5256,6 +5405,17 @@ impl Asm {
                 self.b.extend(&[0x48, 0xC7, 0xC1, 0x02, 0x00, 0x00, 0x00]); // mov rcx, 2
             } else if !ctx.in_pred && presence_tagged_reg(n, frame, aliases) {
                 // rcx ya lleva el tag (convencion rcx_tagged)
+            } else if !ctx.in_pred && sentinel_operand(n, frame, aliases) {
+                // puntero|none: presencia por centinela (0 = ausente)
+                let pres_l = self.label();
+                let done_l = self.label();
+                self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                self.jcc(5, &pres_l); // jne: presente
+                self.b.extend(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
+                self.jmp(&done_l);
+                self.mark(&pres_l);
+                self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                self.mark(&done_l);
             } else {
                 // sin tag dinamico: presente por construccion
                 self.b.extend(&[0x48, 0x31, 0xC9]); // xor ecx, ecx
@@ -5317,8 +5477,10 @@ impl Asm {
             paired_tag_read(a, frame, aliases) || cap_tagged_var(a, frame);
         let b_idx =
             paired_tag_read(b, frame, aliases) || cap_tagged_var(b, frame);
-        let (na, nb) =
-            (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
+        let (na, nb) = (
+            num_kind(&eff_ty(a, frame, aliases), aliases),
+            num_kind(&eff_ty(b, frame, aliases), aliases),
+        );
         let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
         if (a_idx || b_idx) && numeric {
             if a_idx {
@@ -5364,11 +5526,163 @@ impl Asm {
             self.jmp(&done);
         } else if numeric {
             self.emit_float_cmp(op, a, b, frame, aliases);
+        } else if let Some((sa, sb)) =
+            stripped_eq_shapes(a, b, frame, aliases)
+        {
+            self.emit_eq_shape(e, &sa, &sb)?;
         } else {
             self.binop(e, op, a, b, frame, ctx, aliases)?;
         }
         self.mark(&done);
         Ok(())
+    }
+
+    /// Falla en runtime si un operando ausente (tag 2) entra en
+    /// aritmetica u orden: mensajes del espec, rc 1. Al entrar:
+    /// rax = payload a, rcx = payload b, r9 = tag a, r8 = tag b.
+    /// Si pasa, los registros quedan intactos para el llamador.
+    fn emit_absent_fail(
+        &mut self,
+        e: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        ca: bool,
+        cb: bool,
+        frame: &Frame,
+        aliases: &Aliases,
+    ) {
+        let ok_l = self.label();
+        let fail_l = self.label();
+        if ca {
+            self.b.extend(&[0x49, 0x83, 0xF9, 0x02]); // cmp r9, 2
+            self.jcc(4, &fail_l); // je: a ausente
+        }
+        if cb {
+            self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+            self.jcc(4, &fail_l); // je: b ausente
+        }
+        self.jmp(&ok_l);
+        self.mark(&fail_l);
+        self.b.push(0x50); // push rax (payload a)
+        self.b.push(0x51); // push rcx (payload b)
+        self.push_reg(Reg::R9); // tag a
+        self.push_reg(Reg::R8); // tag b
+        // pila: [rsp]=tb [rsp+8]=ta [rsp+16]=b [rsp+24]=a
+        let arith = matches!(op, "+" | "-" | "*" | "/" | "%");
+        let pre = if arith {
+            format!("error: '{op}' needs numbers, got ")
+        } else {
+            "error: cannot compare ".to_string()
+        };
+        let prel = self.str_blob(pre.clone().into_bytes());
+        self.mov_rsi_label(&prel);
+        self.mov_edx(pre.len() as i32);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+        self.b.extend(&[0x41, 0x55]); // push r13
+        self.mov_edi(1);
+        self.mov_eax(32); // dup(1)
+        self.syscall();
+        self.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax
+        self.mov_edi(2);
+        self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+        self.mov_eax(33); // dup2(2, 1)
+        self.syscall();
+        // pila: [rsp]=r13 [rsp+8]=tb [rsp+16]=ta [rsp+24]=b [rsp+32]=a
+        self.emit_absent_operand(a, 32, 16, frame, aliases);
+        let sep = if arith { " and " } else { " with " };
+        let sepl = self.str_blob(sep.as_bytes().to_vec());
+        self.mov_rsi_label(&sepl);
+        self.mov_edx(sep.len() as i32);
+        self.mov_edi(1);
+        self.mov_eax(1);
+        self.syscall();
+        self.emit_absent_operand(b, 24, 8, frame, aliases);
+        self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+        self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+        self.mov_eax(33); // dup2(r13, 1)
+        self.syscall();
+        self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+        self.mov_eax(3); // close(r13)
+        self.syscall();
+        self.b.extend(&[0x41, 0x5D]); // pop r13
+        let suf = format!(" (line {})\n", e.line);
+        let sufl = self.str_blob(suf.clone().into_bytes());
+        self.mov_rsi_label(&sufl);
+        self.mov_edx(suf.len() as i32);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+        self.mov_edi(1);
+        self.mov_eax(60); // exit(1)
+        self.syscall();
+        self.b.push(0xCC); // int3 (inalcanzable)
+        self.mark(&ok_l);
+    }
+
+    /// Escribe el nombre de tipo (espejo de `type_name` del
+    /// espec) de un operando del fallo por ausencia: `none` si su
+    /// tag ([rsp+tag_off]) es 2; si no, el nombre segun su tipo
+    /// efectivo (la forma Real/Int la decide el tag).
+    fn emit_absent_operand(
+        &mut self,
+        n: &Node,
+        _payload_off: i32,
+        tag_off: i32,
+        frame: &Frame,
+        aliases: &Aliases,
+    ) {
+        fn write_str(a: &mut Asm, txt: &str) {
+            let l = a.str_blob(txt.as_bytes().to_vec());
+            a.mov_rsi_label(&l);
+            a.mov_edx(txt.len() as i32);
+            a.mov_edi(1);
+            a.mov_eax(1);
+            a.syscall();
+        }
+        fn type_name_of_ty(t: &Ty, aliases: &Aliases) -> String {
+            match resolve(t, aliases) {
+                Ty::Base(b) => b.clone(),
+                Ty::Range { .. } => "Int".to_string(),
+                Ty::List(..) => "list".to_string(),
+                Ty::Map(..) => "map".to_string(),
+                Ty::Struct(_) => {
+                    canonical_struct_name(t, aliases).unwrap_or_default()
+                }
+                Ty::Name(nm, ..) => nm.clone(),
+                Ty::Where { base, .. } => type_name_of_ty(&base, aliases),
+                Ty::None_ => "none".to_string(),
+                Ty::Chan(..) => "chan".to_string(),
+                _ => "?".to_string(),
+            }
+        }
+        let none_l = self.label();
+        let done_l = self.label();
+        self.load_mem(Reg::Rcx, Reg::Rsp, tag_off); // tag
+        self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+        self.jcc(4, &none_l); // je: ausente
+        let eff = eff_ty(n, frame, aliases);
+        if numeric_union_real(&eff, aliases) || is_real_ty(&eff, aliases) {
+            let int_l = self.label();
+            self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+            self.jcc(4, &int_l); // je: forma entera
+            write_str(self, "Real");
+            self.jmp(&done_l);
+            self.mark(&int_l);
+            write_str(self, "Int");
+        } else {
+            let base = presence_strip(&eff, aliases)
+                .or_else(|| sentinel_strip(&eff, aliases))
+                .unwrap_or(eff);
+            let nm = type_name_of_ty(&base, aliases);
+            write_str(self, &nm);
+        }
+        self.jmp(&done_l);
+        self.mark(&none_l);
+        write_str(self, "none");
+        self.mark(&done_l);
     }
 
     /// Aritmetica/comparacion numerica con un operando pareado:
@@ -5385,11 +5699,18 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        let (na, nb) =
-            (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
+        let (na, nb) = (
+            num_kind(&eff_ty(a, frame, aliases), aliases),
+            num_kind(&eff_ty(b, frame, aliases), aliases),
+        );
         let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
         self.emit_operands_with_tags(a, b, frame, ctx, aliases)?;
         self.pop_operands_with_tags();
+        let ca = can_absent(a, frame, aliases);
+        let cb = can_absent(b, frame, aliases);
+        if ca || cb {
+            self.emit_absent_fail(e, op, a, b, ca, cb, frame, aliases);
+        }
         if !numeric {
             return self.binop(e, op, a, b, frame, ctx, aliases);
         }
@@ -6384,6 +6705,24 @@ impl Asm {
     /// (fit_in del espec). Si el elemento origen esta contenido en el
     /// destino, pasa; si son disjuntos en ambos sentidos, no pasa; en
     /// el resto se desreferencia el bloque y se prueba el valor.
+    /// ¿El tipo admite el valor `none` segun `fit_in` del espec
+    /// (Any/none/uniones e intersecciones recursivas)?
+    fn ty_admits_none(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Any | Ty::None_ => true,
+            Ty::Union(a, b) => {
+                Self::ty_admits_none(&a, aliases)
+                    || Self::ty_admits_none(&b, aliases)
+            }
+            Ty::Inter(a, b) => {
+                Self::ty_admits_none(&a, aliases)
+                    && Self::ty_admits_none(&b, aliases)
+            }
+            Ty::Where { base, .. } => Self::ty_admits_none(&base, aliases),
+            _ => false,
+        }
+    }
+
     fn emit_guard(
         &mut self,
         e: &Node,
@@ -6392,6 +6731,29 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
+        // Valor ausente contra un destino sin `none`: no
+        // pertenece (fit_in del espec es False; rc 1). El literal
+        // `none` lo decide en estatico; una lectura etiquetada,
+        // por su tag en rcx (2 = ausente).
+        let absent_end = self.label();
+        self.b.extend(&[0x41, 0x31, 0xD2]); // xor r10d, r10d (marcador de ausencia)
+        if !Self::ty_admits_none(g, aliases) {
+            if matches!(e.kind, Kind::Lit(Lit::None_)) {
+                self.mov_r9_rax();
+                self.mov_rax_imm32(0);
+                return Ok(());
+            }
+            if !ctx.in_pred && presence_tagged_reg(e, frame, aliases) {
+                let present_l = self.label();
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                self.jcc(5, &present_l); // jne: presente
+                self.mov_r9_rax();
+                self.mov_rax_imm32(0);
+                self.b.extend(&[0x41, 0xBA, 0x02, 0x00, 0x00, 0x00]); // mov r10d, 2
+                self.jmp(&absent_end);
+                self.mark(&present_l);
+            }
+        }
         fn cap_elem(t: &Ty) -> Option<Ty> {
             match t {
                 Ty::Shared(el, ..) | Ty::Permit(el, ..) => Some((**el).clone()),
@@ -6512,7 +6874,11 @@ impl Asm {
             self.mov_rax_imm32(0);
             return Ok(());
         }
-        self.emit_fits_h(Reg::Rax, g, Some(&src_t), Some(&layout_t), frame, ctx, aliases)
+        let r = self.emit_fits_h(
+            Reg::Rax, g, Some(&src_t), Some(&layout_t), frame, ctx, aliases,
+        );
+        self.mark(&absent_end);
+        r
     }
 
     /// Como emit_fits, con el tipo estatico del valor como pista
@@ -6992,7 +7358,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
 /// programa; parametros, capturas y ramas conservan el nombre
 /// declarado (residual documentado en el roadmap).
 fn eq_shape_var(n: &Node, frame: &Frame, aliases: &Aliases) -> EqShape {
-    let sh = eq_shape(&n.ty(), aliases, 0);
+    let sh = eq_shape(&eff_ty(n, frame, aliases), aliases, 0);
     if let Kind::Var(_) = &n.kind {
         if let EqShape::Struct(_, fields) = &sh {
             if let Some(cn) = frame.ctor_names.get(&n.slot.get()) {
@@ -7558,7 +7924,12 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                         .contains_key(&(n.cap_idx.get() as usize)))
         }
         Kind::Index { a, .. } => {
-            list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
+            list_paired(&eff_ty(a, frame, aliases), aliases)
+                || map_paired(&eff_ty(a, frame, aliases), aliases)
+                || matches!(
+                    resolve(&eff_ty(a, frame, aliases), aliases),
+                    Ty::Map(..)
+                )
         }
         Kind::Field { a, name } => match resolve(&a.ty(), aliases) {
             Ty::Struct(fields) => fields
@@ -7570,6 +7941,93 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
         },
         _ => false,
     }
+}
+
+/// ¿El operando puede valer `none` en runtime (literal o union
+/// de presencia segun su tipo efectivo)?
+fn can_absent(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
+    matches!(n.kind, Kind::Lit(Lit::None_))
+        || union_has_none(&eff_ty(n, frame, aliases), aliases)
+}
+
+/// Union con `none` donde todo miembro no-`none` es clase puntero:
+/// el payload 0 es exactamente `none` (centinela honesto).
+fn sentinel_presence_ty(t: &Ty, aliases: &Aliases) -> bool {
+    if !union_has_none(t, aliases) {
+        return false;
+    }
+    fn members(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                members(&a, aliases) && members(&b, aliases)
+            }
+            Ty::Where { base, .. } => members(&base, aliases),
+            Ty::None_ => true,
+            Ty::Base(b) => !matches!(b.as_str(), "Int" | "Bool" | "Real"),
+            Ty::Range { .. } => false,
+            _ => true,
+        }
+    }
+    members(t, aliases)
+}
+
+/// Base no-`none` de una union centinela (para formas de
+/// igualdad): miembros no-`none` unidos, sin duplicados.
+fn sentinel_strip(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    if !sentinel_presence_ty(t, aliases) {
+        return None;
+    }
+    fn collect(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                collect(&a, aliases, out);
+                collect(&b, aliases, out);
+            }
+            Ty::None_ => {}
+            _ => {
+                if !out.iter().any(|x| x == t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+    }
+    let mut ms = Vec::new();
+    collect(t, aliases, &mut ms);
+    ms.into_iter().reduce(Ty::union)
+}
+
+/// Formas de igualdad de dos operandos ya presentes: las de sus
+/// bases sin `none` (si alguno puede estar ausente). `Dyn` en
+/// algun lado -> None (delega en la via habitual).
+fn stripped_eq_shapes(
+    a: &Node,
+    b: &Node,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> Option<(EqShape, EqShape)> {
+    if !can_absent(a, frame, aliases) && !can_absent(b, frame, aliases) {
+        return None;
+    }
+    let base = |n: &Node| {
+        let e = eff_ty(n, frame, aliases);
+        presence_strip(&e, aliases)
+            .or_else(|| sentinel_strip(&e, aliases))
+            .unwrap_or(e)
+    };
+    let sa = eq_shape(&base(a), aliases, 0);
+    let sb = eq_shape(&base(b), aliases, 0);
+    if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
+        None
+    } else {
+        Some((sa, sb))
+    }
+}
+
+/// Operando sin tag en memoria cuya presencia se lee del
+/// payload por centinela (puntero|none).
+fn sentinel_operand(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
+    !presence_tagged_reg(n, frame, aliases)
+        && sentinel_presence_ty(&eff_ty(n, frame, aliases), aliases)
 }
 
 /// Lectura pareada (indexada o campo de struct) con el tag en
@@ -7717,6 +8175,85 @@ fn is_int_target(t: &Ty, aliases: &Aliases) -> bool {
 }
 
 /// ¿La union contiene `none` en alguna rama (recursivo)?
+/// Union con rama `none` sobre escalares planos (Int/Bool/Real/
+/// rango, tambien el tipo `none` solo): sus valores viajan con tag
+/// de presencia (clase 2: 2 = ausente) en variables, parametros,
+/// retornos, campos y elementos (T-0027 fase 2). `Bool` con `Real`
+/// queda fuera: sin despacho de forma honesto posible.
+fn presence_union(t: &Ty, aliases: &Aliases) -> bool {
+    fn members(
+        t: &Ty,
+        aliases: &Aliases,
+        has_none: &mut bool,
+        has_bool: &mut bool,
+        has_real: &mut bool,
+    ) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                members(&a, aliases, has_none, has_bool, has_real)
+                    && members(&b, aliases, has_none, has_bool, has_real)
+            }
+            Ty::Where { base, .. } => {
+                members(&base, aliases, has_none, has_bool, has_real)
+            }
+            Ty::Base(b) if b == "Int" => true,
+            Ty::Base(b) if b == "Bool" => {
+                *has_bool = true;
+                true
+            }
+            Ty::Base(b) if b == "Real" => {
+                *has_real = true;
+                true
+            }
+            Ty::Range { .. } => true,
+            Ty::None_ => {
+                *has_none = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    let (mut hn, mut hb, mut hr) = (false, false, false);
+    members(t, aliases, &mut hn, &mut hb, &mut hr) && hn && !(hb && hr)
+}
+
+/// Base imprimible de una union de presencia sin forma numerica
+/// (`Int | none` -> `Int`, `Bool | none` -> `Bool`): presente se
+/// imprime con la impresora de la base. Un solo miembro no-`none`
+/// (si no, sin despacho honesto: None). Con `Real` manda la forma.
+fn presence_strip(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    if matches!(resolve(t, aliases), Ty::None_) {
+        return Some(Ty::None_);
+    }
+    if !presence_union(t, aliases)
+        || numeric_union_real(t, aliases)
+        || is_exact_real(t, aliases)
+    {
+        return None;
+    }
+    fn collect(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                collect(&a, aliases, out);
+                collect(&b, aliases, out);
+            }
+            Ty::None_ => {}
+            _ => {
+                if !out.iter().any(|x| x == t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+    }
+    let mut ms = Vec::new();
+    collect(t, aliases, &mut ms);
+    if ms.len() == 1 {
+        Some(ms.into_iter().next().unwrap())
+    } else {
+        None
+    }
+}
+
 fn union_has_none(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::None_ => true,
@@ -7735,22 +8272,82 @@ fn numeric_union_no_none(t: &Ty, aliases: &Aliases) -> bool {
 }
 
 /// Elemento de lista o valor de mapa que viaja pareado
-/// (payload, tag): `Real` exacto o union numerica con Real
-/// (`Int | Real`, tambien con rama `none`: tags 0/1/2).
+/// (payload, tag): `Real` exacto, union numerica con Real
+/// (`Int | Real`, tambien con rama `none`: tags 0/1/2) o union
+/// de presencia (`Int | none`, `Bool | none`: tags 0/2).
 fn elem_paired(t: &Ty, aliases: &Aliases) -> bool {
-    is_exact_real(t, aliases) || numeric_union_real(t, aliases)
+    is_exact_real(t, aliases)
+        || numeric_union_real(t, aliases)
+        || presence_union(t, aliases)
 }
 
-/// Campo de struct pareado: `Real` exacto o union numerica con
-/// Real sin `none`.
+/// Campo de struct pareado: `Real` exacto, union numerica con
+/// Real sin `none`, o union de presencia.
 fn field_paired(t: &Ty, aliases: &Aliases) -> bool {
-    is_exact_real(t, aliases) || numeric_union_no_none(t, aliases)
+    is_exact_real(t, aliases)
+        || numeric_union_no_none(t, aliases)
+        || presence_union(t, aliases)
 }
 
 /// Escalar local/parametro/retorno que lleva slot de tag:
-/// `Real` (incluido `Real or none`) o union numerica con Real.
+/// `Real` (incluido `Real or none`), union numerica con Real o
+/// union de presencia escalar.
 fn needs_form_tag(t: &Ty, aliases: &Aliases) -> bool {
-    is_real_ty(t, aliases) || numeric_union_real(t, aliases)
+    is_real_ty(t, aliases)
+        || numeric_union_real(t, aliases)
+        || presence_union(t, aliases)
+}
+
+/// Candidato a slot de tag en locales/parametros: lo de
+/// `needs_form_tag` mas el escalar plano (Int/Bool/rango y
+/// uniones suyas), porque un `none` en runtime puede llegar a
+/// una variable `Int` sin guarda (el espec lo deja pasar y lo
+/// imprime `none`; T-0027 f.2). Alinear en emisor y binder.
+fn tag_candidate(t: &Ty, aliases: &Aliases) -> bool {
+    if needs_form_tag(t, aliases) {
+        return true;
+    }
+    fn members(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                members(&a, aliases) && members(&b, aliases)
+            }
+            Ty::Where { base, .. } => members(&base, aliases),
+            Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool"),
+            Ty::Range { .. } => true,
+            _ => false,
+        }
+    }
+    members(t, aliases)
+}
+
+/// Tipo efectivo en el binder (sin marco aun): el declarado de la
+/// variable si se conoce; el elemento declarado si es indexacion.
+fn binder_eff_ty(n: &Node, b: &Binder) -> Ty {
+    match &n.kind {
+        Kind::Var(name) => match b.lookup(name) {
+            Some(Binding::Slot(off)) => b
+                .var_tys
+                .get(&off)
+                .cloned()
+                .unwrap_or_else(|| n.ty()),
+            Some(Binding::Cap(i)) => b
+                .cap_tys
+                .get(&(i as usize))
+                .cloned()
+                .unwrap_or_else(|| n.ty()),
+            None => n.ty(),
+        },
+        Kind::Index { a, .. } => {
+            let ct = binder_eff_ty(a, b);
+            match resolve(&ct, &b.aliases) {
+                Ty::List(e, ..) => (*e).clone(),
+                Ty::Map(_, v, ..) => Ty::union((*v).clone(), Ty::None_),
+                _ => n.ty(),
+            }
+        }
+        _ => n.ty(),
+    }
 }
 
 fn list_paired(t: &Ty, aliases: &Aliases) -> bool {
@@ -7909,7 +8506,12 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                 && is_real_ty(&n.ty(), aliases)
         }
         Kind::Index { a, .. } => {
-            list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
+            list_paired(&eff_ty(a, frame, aliases), aliases)
+                || map_paired(&eff_ty(a, frame, aliases), aliases)
+                || matches!(
+                    resolve(&eff_ty(a, frame, aliases), aliases),
+                    Ty::Map(..)
+                )
         }
         Kind::Field { a, name } => match resolve(&a.ty(), aliases) {
             Ty::Struct(fields) => fields
@@ -7923,9 +8525,37 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
     }
 }
 
-/// Tag en memoria si `n` es una variable local `Real` etiquetada.
+/// Tipo efectivo de despacho para una lectura: el declarado de la
+/// variable (frame), no el ensanchado del checker (`Bool | none`,
+/// no `Bool | Int`). Para el resto de nodos, su tipo estatico.
+fn eff_ty(n: &Node, frame: &Frame, aliases: &Aliases) -> Ty {
+    if matches!(n.kind, Kind::Var(_)) {
+        if n.slot.get() != -1 {
+            if let Some(t) = frame.var_tys.get(&n.slot.get()) {
+                return t.clone();
+            }
+        } else if n.cap_idx.get() >= 0 {
+            if let Some(t) = frame.cap_tys.get(&(n.cap_idx.get() as usize)) {
+                return t.clone();
+            }
+        }
+    }
+    if let Kind::Index { a, .. } = &n.kind {
+        // el elemento declarado del contenedor, no el ensanchado
+        // del checker (`[Int | none][i]` -> `Int | none`)
+        let ct = eff_ty(a, frame, aliases);
+        return match resolve(&ct, aliases) {
+            Ty::List(e, ..) => (*e).clone(),
+            Ty::Map(_, v, ..) => Ty::union((*v).clone(), Ty::None_),
+            _ => n.ty(),
+        };
+    }
+    n.ty()
+}
+
+/// Tag en memoria si `n` es una variable local etiquetada.
 fn tagged_real(n: &Node, frame: &Frame, aliases: &Aliases) -> Option<i32> {
-    if needs_form_tag(&n.ty(), aliases) {
+    if needs_form_tag(&eff_ty(n, frame, aliases), aliases) {
         var_tag_slot(n, frame)
     } else {
         None
@@ -8687,7 +9317,7 @@ impl Asm {
         let n = args.len();
         let mut tag_mask: u64 = 0;
         for (i, t) in param_tys.iter().enumerate() {
-            if needs_form_tag(t, aliases) && i < 64 {
+            if tag_candidate(t, aliases) && i < 64 {
                 tag_mask |= 1u64 << i;
             }
         }
@@ -8700,7 +9330,7 @@ impl Asm {
         for (i, arg) in args.iter().enumerate() {
             let tagged = param_tys
                 .get(i)
-                .map_or(false, |t| needs_form_tag(t, aliases));
+                .map_or(false, |t| tag_candidate(t, aliases));
             self.emit(arg, frame, ctx, aliases)?;
             let pty = param_tys.get(i).cloned();
             if is_aggregate(&arg.ty(), aliases)
@@ -8770,7 +9400,7 @@ impl Asm {
     ) -> Result<(), StaticError> {
         match name {
             "push" => {
-                if list_paired(&args[0].ty(), aliases) {
+                if list_paired(&eff_ty(&args[0], frame, aliases), aliases) {
                     // pareada (segun la lista fuente, cuyo layout es
                     // el que se copia): rdi = lista, rsi = payload,
                     // rdx = tag

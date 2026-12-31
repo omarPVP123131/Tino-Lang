@@ -62,6 +62,11 @@ pub struct FnInfo {
 #[derive(Default)]
 pub struct Scope {
     pub types: Env,
+    /// Tipo declarado/inferido SIN ensanchar (T-0027 fase 2): el
+    /// `types` guardado va ensanchado por `widen` (espejo del espec),
+    /// pero la impresion y los tags de captura necesitan la union
+    /// original (`Bool | none`, no `Bool | Int`).
+    pub decl: HashMap<String, Ty>,
     pub muts: HashMap<String, Mut>,
     pub blocks: Vec<HashSet<String>>,
     pub locals: HashSet<String>,
@@ -85,6 +90,16 @@ impl Scope {
     pub fn empty() -> Scope {
         Scope::default()
     }
+    /// Declara con tipo almacenado ensanchado y tipo declarado crudo.
+    fn declare2(&mut self, name: &str, stored: Ty, declared: Ty, m: Mut) {
+        self.decl.insert(name.to_string(), declared);
+        self.types.insert(name.to_string(), stored);
+        self.muts.insert(name.to_string(), m);
+        if let Some(b) = self.blocks.last_mut() {
+            b.insert(name.to_string());
+        }
+        self.locals.insert(name.to_string());
+    }
     fn push_block(&mut self) {
         self.blocks.push(HashSet::new());
     }
@@ -95,6 +110,7 @@ impl Scope {
         self.blocks.last().map(|b| b.contains(name)).unwrap_or(false)
     }
     fn declare(&mut self, name: &str, t: Ty, m: Mut) {
+        self.decl.insert(name.to_string(), t.clone());
         self.types.insert(name.to_string(), t);
         self.muts.insert(name.to_string(), m);
         if let Some(b) = self.blocks.last_mut() {
@@ -107,17 +123,12 @@ impl Scope {
 /// RFC 0003 seccion 3: los tipos cuyo conjunto son enteros se ensanchan
 /// a Int (recursivo dentro de estructuras); el resto tal cual.
 pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
-    // none no se ensancha a Int: el compilado despacha la impresion
-    // por el tipo estatico y perder none imprimiria 0 en su lugar
-    // (el espec imprime por valor y no lo necesita). Las uniones con
-    // none tampoco colapsan a Int: siguen la via estructural.
-    let r0 = resolve(t, aliases);
-    if matches!(r0, Ty::None_) {
-        return t.clone();
-    }
-    if !(matches!(r0, Ty::Union(..)) && has_none(t, aliases))
-        && is_intish(t, aliases)
-    {
+    // RFC 0003, seccion 3 (espejo fiel del espec): los tipos cuyo
+    // conjunto son enteros se ensanchan a Int, con `none` incluido
+    // (`is_intish(none) = true`). La presencia de `T | none` viaja
+    // en el tag (T-0027 fase 2), no en el tipo almacenado: el
+    // layout lo fija la anotacion/el inicializador, no este tipo.
+    if is_intish(t, aliases) {
         return Ty::Base("Int".into());
     }
     // Un alias de struct conserva su nombre: es la etiqueta que el
@@ -1164,7 +1175,11 @@ impl<'a> Checker<'a> {
                             "call it first or pass a value".to_string());
                         return Err(err);
                     }
-                    if !printable_arg(&ta, self.aliases)
+                    // T-0027 f.2: una variable se imprime por su tipo
+                    // declarado, no por el ensanchado (`Bool | none`,
+                    // no `Bool | Int`).
+                    let ta_eff = self.eff_decl_ty(a, env);
+                    if !printable_arg(&ta_eff, self.aliases)
                         && !literal_printable(a, self.aliases)
                     {
                         let mut err = StaticError::new(
@@ -1731,6 +1746,7 @@ impl<'a> Checker<'a> {
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
         let outer_t = std::mem::take(&mut env.types);
+        let outer_d = std::mem::take(&mut env.decl);
         let outer_m = std::mem::take(&mut env.muts);
         let outer_sigs = std::mem::take(&mut env.local_sigs);
         let outer_blocks = std::mem::take(&mut env.blocks);
@@ -1742,6 +1758,7 @@ impl<'a> Checker<'a> {
         let outer_cs = env.cs.clone();
         let outer_fn = env.fn_ctx.take();
         env.types = outer_t.clone();
+        env.decl = outer_d.clone();
         env.muts = outer_m.clone();
         env.local_sigs = outer_sigs.clone();
         env.blocks = Vec::new();
@@ -1773,6 +1790,7 @@ impl<'a> Checker<'a> {
                 break;
             }
             env.types.insert(pr.name.clone(), pr.ty.clone());
+            env.decl.insert(pr.name.clone(), pr.ty.clone());
             env.muts.insert(pr.name.clone(), Mut {
                 change: pr.change, loop_: false, param: true,
             });
@@ -1814,12 +1832,17 @@ impl<'a> Checker<'a> {
             caps.sort();
             let captys: Vec<Ty> = caps
                 .iter()
-                .map(|n| outer_t.get(n).cloned().unwrap_or(Ty::None_))
+                .map(|n| {
+                    outer_d.get(n).cloned()
+                        .or_else(|| outer_t.get(n).cloned())
+                        .unwrap_or(Ty::None_)
+                })
                 .collect();
             e.captures.replace(Some(caps));
             e.cap_ty.replace(Some(captys));
         }
         env.types = outer_t;
+        env.decl = outer_d;
         env.muts = outer_m;
         env.local_sigs = outer_sigs;
         env.blocks = outer_blocks;
@@ -2096,6 +2119,7 @@ impl<'a> Checker<'a> {
                 return Err(err);
             }
             env.types.insert(pr.name.clone(), pr.ty.clone());
+            env.decl.insert(pr.name.clone(), pr.ty.clone());
             env.muts.insert(pr.name.clone(), Mut {
                 change: pr.change, loop_: false, param: true,
             });
@@ -2189,6 +2213,7 @@ impl<'a> Checker<'a> {
         statics: &mut Vec<StaticError>,
     ) -> Result<Ty, StaticError> {
         let snap_t = env.types.clone();
+        let snap_d = env.decl.clone();
         let snap_m = env.muts.clone();
         let snap_s = env.local_sigs.clone();
         let snap_cs = env.cs.clone();
@@ -2209,6 +2234,7 @@ impl<'a> Checker<'a> {
         }
         env.pop_block();
         env.types = snap_t;
+        env.decl = snap_d;
         env.muts = snap_m;
         env.local_sigs = snap_s;
         if snap_cs.is_some() {
@@ -2226,7 +2252,7 @@ impl<'a> Checker<'a> {
                 if !env.types.contains_key(name)
                     && !env.in_current_block(name)
                 {
-                    env.declare(name, widen(ty, self.aliases), Mut::default());
+                    env.declare2(name, widen(ty, self.aliases), ty.clone(), Mut::default());
                 }
             }
             Kind::Assign { name, path, .. } => {
@@ -2277,7 +2303,7 @@ impl<'a> Checker<'a> {
                             .to_string());
                     return Err(err);
                 }
-                env.declare(name, widen(ty, self.aliases), Mut::default());
+                env.declare2(name, widen(ty, self.aliases), ty.clone(), Mut::default());
                 {
                     let ctx = self.ctx();
                     contract::set_var(env, name, init, &ti, Some(ty),
@@ -2340,8 +2366,10 @@ impl<'a> Checker<'a> {
                     }
                     let mut want = env.types[name].clone();
                     if !path.is_empty() {
+                        let root_decl = env.decl.get(name).cloned();
                         want = self.path_target_type(
-                            path, &want, st.line, st.col, env, statics)?;
+                            path, &want, root_decl, st.line, st.col, env,
+                            statics)?;
                     }
                     let r = subset3(&ti, &want, self.aliases);
                     match r {
@@ -2375,7 +2403,7 @@ impl<'a> Checker<'a> {
                     return Err(err);
                 }
                 // declaracion implicita con inferencia
-                env.declare(name, widen(&ti, self.aliases), Mut::default());
+                env.declare2(name, widen(&ti, self.aliases), ti.clone(), Mut::default());
                 {
                     let ctx = self.ctx();
                     contract::set_var(env, name, init, &ti, None, true, &ctx);
@@ -2456,7 +2484,8 @@ impl<'a> Checker<'a> {
             Kind::If { .. } => self.check_if_node(st, env, statics),
             Kind::Each { var, seq, body } => {
                 let ts = self.check_expr(seq, env, statics)?;
-                let rs = resolve(&ts, self.aliases);
+                let seq_decl = self.eff_decl_ty(seq, env);
+                let rs = resolve(&seq_decl, self.aliases);
                 let elem = match &rs {
                     Ty::List(e, ..) => (**e).clone(),
                     Ty::Map(k, _, ..) => (**k).clone(),
@@ -2489,10 +2518,13 @@ impl<'a> Checker<'a> {
                     env.cs = Some(entry);
                 }
                 let snap_t = std::mem::take(&mut env.types);
+                let snap_d = std::mem::take(&mut env.decl);
                 let snap_m = std::mem::take(&mut env.muts);
                 env.types = snap_t.clone();
+                env.decl = snap_d.clone();
                 env.muts = snap_m.clone();
                 env.types.insert(var.clone(), widen(&elem, self.aliases));
+                env.decl.insert(var.clone(), elem.clone());
                 env.muts.insert(var.clone(), Mut {
                     change: false, loop_: true, param: false,
                 });
@@ -2500,6 +2532,7 @@ impl<'a> Checker<'a> {
                 let r = self.check_block(body, env, statics);
                 env.loop_depth -= 1;
                 env.types = snap_t;
+                env.decl = snap_d;
                 env.muts = snap_m;
                 if let Some(pre) = &pre_cs {
                     let mut post = pre.clone();
@@ -4358,70 +4391,82 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Recolecta las banderas de un tipo para las decisiones de
+    /// pareado: `num_ok` = miembros en {Int, Real, rango, none};
+    /// `pres_ok` = miembros en {Int, Bool, Real, rango, none}.
+    /// Espejo exacto de los predicados de codegen (`elem_paired`,
+    /// `field_paired`, `presence_union`): ambos lados deben fijar
+    /// el mismo layout.
+    fn paired_flags(
+        t: &Ty,
+        aliases: &Aliases,
+        num_ok: &mut bool,
+        pres_ok: &mut bool,
+        has_real: &mut bool,
+        has_none: &mut bool,
+        has_bool: &mut bool,
+    ) {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                Self::paired_flags(&a, aliases, num_ok, pres_ok, has_real, has_none, has_bool);
+                Self::paired_flags(&b, aliases, num_ok, pres_ok, has_real, has_none, has_bool);
+            }
+            Ty::Where { base, .. } => {
+                Self::paired_flags(&base, aliases, num_ok, pres_ok, has_real, has_none, has_bool)
+            }
+            Ty::Base(b) if b == "Int" => {}
+            Ty::Base(b) if b == "Bool" => {
+                *num_ok = false;
+                *has_bool = true;
+            }
+            Ty::Base(b) if b == "Real" => {
+                *has_real = true;
+            }
+            Ty::Range { .. } => {}
+            Ty::None_ => {
+                *has_none = true;
+            }
+            _ => {
+                *num_ok = false;
+                *pres_ok = false;
+            }
+        }
+    }
+
+    fn paired_collect(
+        t: &Ty,
+        aliases: &Aliases,
+    ) -> (bool, bool, bool, bool, bool) {
+        let (mut num_ok, mut pres_ok) = (true, true);
+        let (mut hr, mut hn, mut hb) = (false, false, false);
+        Self::paired_flags(t, aliases, &mut num_ok, &mut pres_ok, &mut hr, &mut hn, &mut hb);
+        (num_ok, pres_ok, hr, hn, hb)
+    }
+
     /// Elemento/campo que viaja pareado (payload, tag): `Real`
-    /// exacto o union numerica con Real sin `none` (`Int | Real`
-    /// en listas, mapas y campos de struct).
+    /// exacto, union numerica con Real (`Int | Real`, tambien con
+    /// rama `none`) o union de presencia escalar (`Int | none`,
+    /// `Bool | none`) (T-0027 fase 2).
     fn is_paired_elem_ty(t: &Ty, aliases: &Aliases) -> bool {
         if Self::is_exact_real_ty(t, aliases) {
             return true;
         }
-        fn members(t: &Ty, aliases: &Aliases, has_real: &mut bool) -> bool {
-            match resolve(t, aliases) {
-                Ty::Union(a, b) | Ty::Inter(a, b) => {
-                    members(&a, aliases, has_real)
-                        && members(&b, aliases, has_real)
-                }
-                Ty::Where { base, .. } => members(&base, aliases, has_real),
-                Ty::Base(b) if b == "Int" => true,
-                Ty::Base(b) if b == "Real" => {
-                    *has_real = true;
-                    true
-                }
-                Ty::Range { .. } | Ty::None_ => true,
-                _ => false,
-            }
-        }
-        let mut has_real = false;
-        members(t, aliases, &mut has_real) && has_real
+        let (num_ok, pres_ok, has_real, has_none, has_bool) =
+            Self::paired_collect(t, aliases);
+        (num_ok && has_real)
+            || (pres_ok && has_none && !(has_bool && has_real))
     }
 
-    /// Campo de struct pareado: `Real` exacto o union numerica
-    /// con Real sin `none` (el campo `Real or none` sigue plano
-    /// por centinela).
+    /// Campo de struct pareado: `Real` exacto, union numerica
+    /// con Real sin `none`, o union de presencia escalar.
     fn is_paired_field_ty(t: &Ty, aliases: &Aliases) -> bool {
         if Self::is_exact_real_ty(t, aliases) {
             return true;
         }
-        fn has_none(t: &Ty, aliases: &Aliases) -> bool {
-            match resolve(t, aliases) {
-                Ty::None_ => true,
-                Ty::Union(a, b) | Ty::Inter(a, b) => {
-                    has_none(&a, aliases) || has_none(&b, aliases)
-                }
-                Ty::Where { base, .. } => has_none(&base, aliases),
-                _ => false,
-            }
-        }
-        fn members(t: &Ty, aliases: &Aliases, has_real: &mut bool) -> bool {
-            match resolve(t, aliases) {
-                Ty::Union(a, b) | Ty::Inter(a, b) => {
-                    members(&a, aliases, has_real)
-                        && members(&b, aliases, has_real)
-                }
-                Ty::Where { base, .. } => members(&base, aliases, has_real),
-                Ty::Base(b) if b == "Int" => true,
-                Ty::Base(b) if b == "Real" => {
-                    *has_real = true;
-                    true
-                }
-                Ty::Range { .. } | Ty::None_ => true,
-                _ => false,
-            }
-        }
-        let mut has_real = false;
-        members(t, aliases, &mut has_real)
-            && has_real
-            && !has_none(t, aliases)
+        let (num_ok, pres_ok, has_real, has_none, has_bool) =
+            Self::paired_collect(t, aliases);
+        (num_ok && has_real && !has_none)
+            || (pres_ok && has_none && !(has_bool && has_real))
     }
 
     /// ¿La lista tiene elemento Real exacto?
@@ -4436,10 +4481,46 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Tipo declarado efectivo de una cadena de lecturas (raiz
+    /// variable con tipo declarado, indexaciones y campos): para
+    /// la imprimibilidad, espejo del `eff_ty` de codegen.
+    fn eff_decl_ty(&self, n: &Node, env: &Scope) -> Ty {
+        match &n.kind {
+            Kind::Var(nm) => env
+                .decl
+                .get(nm)
+                .cloned()
+                .unwrap_or_else(|| n.ty()),
+            Kind::Index { a, .. } => {
+                let ct = self.eff_decl_ty(a, env);
+                match resolve(&ct, self.aliases) {
+                    Ty::List(e, ..) => (*e).clone(),
+                    Ty::Map(_, v, ..) => {
+                        Ty::union((*v).clone(), Ty::None_)
+                    }
+                    _ => n.ty(),
+                }
+            }
+            Kind::Field { a, name } => {
+                let ct = self.eff_decl_ty(a, env);
+                match resolve(&ct, self.aliases) {
+                    Ty::Struct(fs) => fs
+                        .iter()
+                        .find(|(f, _)| f == name)
+                        .map(|(_, ft)| ft.clone())
+                        .unwrap_or_else(|| n.ty()),
+                    _ => n.ty(),
+                }
+            }
+            _ => n.ty(),
+        }
+    }
+
     fn path_target_type(
         &self,
         path: &[tino_syntax::parser::TargetStep],
         root: &Ty,
+        root_decl: Option<Ty>,
         line: usize,
         col: usize,
         env: &mut Scope,
@@ -4447,6 +4528,10 @@ impl<'a> Checker<'a> {
     ) -> Result<Ty, StaticError> {
         use tino_syntax::parser::TargetStep;
         let mut ty = root.clone();
+        // Tipo declarado en paralelo: fija los flags de pareado
+        // (layout real del heap); `ty` (ensanchado) fija la
+        // validacion y el subconjunto de la hoja.
+        let mut tyd = root_decl.unwrap_or_else(|| root.clone());
         let mut prev_col = col;
         for step in path {
             let base = ty.clone();
@@ -4485,9 +4570,30 @@ impl<'a> Checker<'a> {
                                     };
                                 }
                                 off.set(o);
-                                paired.set(Self::is_paired_field_ty(
-                                    ft, self.aliases,
-                                ));
+                                let (p_d, ft_d) = match resolve(
+                                    &tyd, self.aliases,
+                                ) {
+                                    Ty::Struct(dfields) => dfields
+                                        .iter()
+                                        .find(|(f, _)| f == name)
+                                        .map(|(_, dft)| {
+                                            (
+                                                Self::is_paired_field_ty(
+                                                    dft, self.aliases,
+                                                ),
+                                                dft.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((false, ft.clone())),
+                                    _ => (
+                                        Self::is_paired_field_ty(
+                                            ft, self.aliases,
+                                        ),
+                                        ft.clone(),
+                                    ),
+                                };
+                                paired.set(p_d);
+                                tyd = ft_d;
                                 ty = ft.clone();
                                 prev_col = *fc;
                                 break;
@@ -4531,10 +4637,14 @@ impl<'a> Checker<'a> {
                                 Trit::Yes => {}
                             }
                             ty = (**elem).clone();
-                            // elemento Real exacto: lista pareada
-                            // (payload, tag) en el heap (T-0026 f.1);
-                            // `Where` sobre Real (p. ej. Pos) tambien
-                            if Self::is_paired_elem_ty(elem, self.aliases) {
+                            let elem_d = match resolve(&tyd, self.aliases) {
+                                Ty::List(de, ..) => (*de).clone(),
+                                _ => (**elem).clone(),
+                            };
+                            tyd = elem_d.clone();
+                            // elemento pareado (payload, tag) en el
+                            // heap (T-0026 f.1 / presencia T-0027 f.2)
+                            if Self::is_paired_elem_ty(&elem_d, self.aliases) {
                                 paired.set(true);
                             }
                         }
@@ -4558,9 +4668,14 @@ impl<'a> Checker<'a> {
                                 Trit::Yes => {}
                             }
                             ty = (**v).clone();
-                            // valor Real exacto: el mapa va pareado
-                            // (clave, payload, tag) con paso 24
-                            if Self::is_paired_elem_ty(v, self.aliases) {
+                            let val_d = match resolve(&tyd, self.aliases) {
+                                Ty::Map(_, dv, ..) => (*dv).clone(),
+                                _ => (**v).clone(),
+                            };
+                            tyd = val_d.clone();
+                            // valor pareado (clave, payload, tag) con
+                            // paso 24 (T-0026 f.1 / presencia T-0027 f.2)
+                            if Self::is_paired_elem_ty(&val_d, self.aliases) {
                                 paired.set(true);
                             }
                         }
@@ -4577,7 +4692,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        Ok(ty)
+        // La hoja se ensancha como en el espec (la raiz guardada ya
+        // va ensanchada en profundidad, salvo el alias de struct que
+        // conserva su nombre con los campos crudos: `p.x = none` con
+        // campo `Int | none` choca contra `Int`, no contra la union).
+        Ok(widen(&ty, self.aliases))
     }
 
     /// type_mismatch con posicion dada (el camino no es un nodo expr).
