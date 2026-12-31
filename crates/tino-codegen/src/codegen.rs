@@ -969,6 +969,18 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
                 } else {
                     format!("p_list_{}", list_tag(&elem, aliases))
                 }
+            } else if let Some((k, v, _)) =
+                identical_map_sig(&Ty::Union(a.clone(), b.clone()), aliases)
+            {
+                format!(
+                    "p_map_{}_{}",
+                    list_tag(&k, aliases),
+                    list_tag(&v, aliases)
+                )
+            } else if let Some(e) =
+                identical_list_sig(&Ty::Union(a.clone(), b.clone()), aliases)
+            {
+                format!("p_list_{}", list_tag(&e, aliases))
             } else {
                 "p_int".into()
             }
@@ -990,6 +1002,9 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Where { base, .. } => printable(base, aliases),
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
         Ty::List(e, ..) => printable(e, aliases),
+        Ty::Map(k, v, ..) => {
+            printable(k, aliases) && printable(v, aliases)
+        }
         Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::None_ => true,
         Ty::Union(a, b) => {
@@ -998,6 +1013,15 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
             } else {
                 numeric_union_real(t, aliases)
                     || union_list_elem(t, aliases).is_some()
+                    || identical_map_sig(t, aliases)
+                        .map(|(k, v, _)| {
+                            printable(&k, aliases)
+                                && printable(&v, aliases)
+                        })
+                        .unwrap_or(false)
+                    || identical_list_sig(t, aliases)
+                        .map(|e| printable(&e, aliases))
+                        .unwrap_or(false)
                     || matches!(resolve(t, aliases), Ty::Union(..))
                         && {
                             // Int/Range puros: los imprime p_int
@@ -1107,7 +1131,21 @@ fn list_tag(t: &Ty, aliases: &Aliases) -> String {
             // el elemento comun tras "lu".
             match union_list_elem(t, aliases) {
                 Some(elem) => format!("lu{}", list_tag(&elem, aliases)),
-                None => "u".into(),
+                None => {
+                    if let Some((k, v, _)) = identical_map_sig(t, aliases) {
+                        format!(
+                            "um{}_{}",
+                            list_tag(&k, aliases),
+                            list_tag(&v, aliases)
+                        )
+                    } else if let Some(e) =
+                        identical_list_sig(t, aliases)
+                    {
+                        format!("ul{}", list_tag(&e, aliases))
+                    } else {
+                        "u".into()
+                    }
+                }
             }
         }
     }
@@ -1187,6 +1225,159 @@ fn union_list_elem(t: &Ty, aliases: &Aliases) -> Option<Ty> {
     }
 }
 
+/// Miembros de una union aplanados (resolviendo alias y `Where`),
+/// sin los `none` si `strip_none`.
+fn union_members(
+    t: &Ty,
+    aliases: &Aliases,
+    strip_none: bool,
+) -> Vec<Ty> {
+    fn flat(
+        t: &Ty,
+        aliases: &Aliases,
+        strip_none: bool,
+        out: &mut Vec<Ty>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                flat(&a, aliases, strip_none, out, depth + 1);
+                flat(&b, aliases, strip_none, out, depth + 1);
+            }
+            Ty::Where { base, .. } => {
+                flat(&base, aliases, strip_none, out, depth + 1)
+            }
+            Ty::None_ if strip_none => {}
+            other => out.push(other),
+        }
+    }
+    let mut out = Vec::new();
+    flat(t, aliases, strip_none, &mut out, 0);
+    out
+}
+
+/// Clave de firma para despacho de impresores de uniones: igual que
+/// `ty_key` pero Int y Range comparten clase (mismo impresor y
+/// layout plano), sin importar los bounds.
+fn print_sig_key(
+    t: &Ty,
+    aliases: &Aliases,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    match resolve(t, aliases) {
+        Ty::Base(b) if b == "Int" => "int".into(),
+        Ty::Range { .. } => "int".into(),
+        Ty::Base(b) => format!("base:{b}"),
+        Ty::Never => "never".into(),
+        Ty::Any => "any".into(),
+        Ty::None_ => "none".into(),
+        Ty::Union(a, b) => format!(
+            "union({},{})",
+            print_sig_key(&a, aliases, seen),
+            print_sig_key(&b, aliases, seen)
+        ),
+        Ty::Inter(a, b) => format!(
+            "inter({},{})",
+            print_sig_key(&a, aliases, seen),
+            print_sig_key(&b, aliases, seen)
+        ),
+        Ty::Where { base, .. } => {
+            format!("where({})", print_sig_key(&base, aliases, seen))
+        }
+        Ty::List(e, ..) => {
+            format!("list({})", print_sig_key(&e, aliases, seen))
+        }
+        Ty::Map(k, v, ..) => format!(
+            "map({},{})",
+            print_sig_key(&k, aliases, seen),
+            print_sig_key(&v, aliases, seen)
+        ),
+        Ty::Struct(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(f, ft)| {
+                    format!("{f}:{}", print_sig_key(ft, aliases, seen))
+                })
+                .collect();
+            format!("struct({})", inner.join(","))
+        }
+        Ty::Func(args, ret) => {
+            let inner: Vec<String> = args
+                .iter()
+                .map(|a| print_sig_key(a, aliases, seen))
+                .collect();
+            format!(
+                "func({})->{}",
+                inner.join(","),
+                print_sig_key(&ret, aliases, seen)
+            )
+        }
+        Ty::Chan(e, ..) => {
+            format!("chan({})", print_sig_key(&e, aliases, seen))
+        }
+        Ty::Shared(e, ..) => {
+            format!("shared({})", print_sig_key(&e, aliases, seen))
+        }
+        Ty::Permit(e, ..) => {
+            format!("permit({})", print_sig_key(&e, aliases, seen))
+        }
+        Ty::Name(n, ..) => format!("name:{n}"),
+    }
+}
+
+fn print_sig_key_of(t: &Ty, aliases: &Aliases) -> String {
+    let mut seen = std::collections::HashSet::new();
+    print_sig_key(t, aliases, &mut seen)
+}
+
+/// Todos los miembros (sin `none`) son mapas con la misma firma
+/// (clave, valor): un solo impresor de mapa los despacha.
+fn identical_map_sig(t: &Ty, aliases: &Aliases) -> Option<(Ty, Ty, Ty)> {
+    let ms = union_members(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let first = ms[0].clone();
+    let (k0, v0) = match resolve(&first, aliases) {
+        Ty::Map(k, v, ..) => ((*k).clone(), (*v).clone()),
+        _ => return None,
+    };
+    let (kk, kv) = (print_sig_key_of(&k0, aliases), print_sig_key_of(&v0, aliases));
+    if ms.iter().all(|m| {
+        matches!(resolve(m, aliases), Ty::Map(k, v, ..)
+            if print_sig_key_of(&k, aliases) == kk && print_sig_key_of(&v, aliases) == kv)
+    }) {
+        Some((k0, v0, first))
+    } else {
+        None
+    }
+}
+
+/// Todos los miembros (sin `none`) son listas con el mismo
+/// elemento: un solo impresor de lista los despacha.
+fn identical_list_sig(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    let ms = union_members(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let e0 = match resolve(&ms[0], aliases) {
+        Ty::List(e, ..) => (*e).clone(),
+        _ => return None,
+    };
+    let ek = print_sig_key_of(&e0, aliases);
+    if ms.iter().all(|m| {
+        matches!(resolve(m, aliases), Ty::List(e, ..)
+            if print_sig_key_of(&e, aliases) == ek)
+    }) {
+        Some(e0)
+    } else {
+        None
+    }
+}
+
 /// ¿Todos los miembros lista de la union tienen elemento Real
 /// exacto? (sus listas van pareadas; si no, el elemento comun Real
 /// se imprime con la impresora plana p_list_rp.)
@@ -1248,6 +1439,25 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
                     a.opt_printers.push((name, o.clone()));
                 }
                 register_print_ty(a, o, aliases);
+            } else if let Some((k, v, first)) = identical_map_sig(
+                &Ty::Union(ua.clone(), ub.clone()),
+                aliases,
+            ) {
+                let name = q_printer_for(&first, aliases);
+                if !a.map_printers.iter().any(|(n, _, _)| *n == name) {
+                    a.map_printers.push((name, k.clone(), v.clone()));
+                    register_print_ty(a, &k, aliases);
+                    register_print_ty(a, &v, aliases);
+                }
+            } else if let Some(elem) = identical_list_sig(
+                &Ty::Union(ua.clone(), ub.clone()),
+                aliases,
+            ) {
+                let name = format!("p_list_{}", list_tag(&elem, aliases));
+                if a.list_seen.insert(name.clone()) {
+                    a.list_printers.push((name, elem.clone()));
+                }
+                register_print_ty(a, &elem, aliases);
             } else if let Some(elem) =
                 union_list_elem(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
@@ -4317,6 +4527,26 @@ impl Asm {
                     {
                         Some(pl) => pl,
                         None => {
+                            let sty = e.src_ty_or_ty();
+                            if !printable(&sty, aliases)
+                                && union_members(&sty, aliases, false)
+                                    .iter()
+                                    .any(|m| {
+                                        matches!(
+                                            m,
+                                            Ty::List(..)
+                                                | Ty::Map(..)
+                                                | Ty::Struct(_)
+                                        )
+                                    })
+                            {
+                                // garantizado Err: printable() es el
+                                // mismo predicado que usa check_printable
+                                return Err(check_printable(
+                                    &sty, aliases, e,
+                                )
+                                .unwrap_err());
+                            }
                             return Err(unsupported(
                                 e,
                                 "guard message needs a constant value",
@@ -7072,6 +7302,15 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::List(elem, ..) => {
+                // valor nulo (none vivo de una union `T | none`):
+                // no es una lista; la rama `none` lo cubre
+                let nz_l = self.label();
+                self.mov_rax_r9();
+                self.test_rax();
+                self.jcc(5, &nz_l); // jne: hay puntero
+                self.mov_rax_imm32(0);
+                self.jmp(&end_l);
+                self.mark(&nz_l);
                 // T-0023: recorrer [len][e0..] probando cada elemento
                 // contra elem. [rsp]=i, [rsp+8]=ptr (r9 se restaura al
                 // salir: el contrato de emit_fits preserva R9).
@@ -7126,6 +7365,14 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Map(k, v, ..) => {
+                // valor nulo (none vivo): no es un mapa (ver List)
+                let nz_l = self.label();
+                self.mov_rax_r9();
+                self.test_rax();
+                self.jcc(5, &nz_l); // jne: hay puntero
+                self.mov_rax_imm32(0);
+                self.jmp(&end_l);
+                self.mark(&nz_l);
                 // pertenencia par a par: clave contra k, valor
                 // contra v (como List, con paso de 16 por par, o 24
                 // si el valor va pareado segun el layout real).
@@ -7860,7 +8107,18 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
         register_print_ty(a, &pt, aliases);
         return Some(GuardPrint::Mixed { scalar, ptr_ty: pt });
     }
-    if printable(dst, aliases) {
+    // Fallback al impresor del destino solo si el origen es una
+    // union de escalares (p. ej. Bool ensanchado a Bool | Int): el
+    // valor presente es escalar de la clase del destino. Con
+    // contenedores en el origen imprimiria el crudo del puntero.
+    if printable(dst, aliases)
+        && union_members(src, aliases, false).iter().all(|m| {
+            matches!(
+                m,
+                Ty::Base(_) | Ty::Range { .. } | Ty::None_ | Ty::Name(..)
+            )
+        })
+    {
         register_print_ty(a, dst, aliases);
         return Some(GuardPrint::Label(q_printer_for(dst, aliases)));
     }
@@ -8772,6 +9030,9 @@ fn register_pushfail_printer(
     aliases: &Aliases,
 ) -> Option<String> {
     let (elem0, tv) = push_fail_parts(e, g, aliases)?;
+    if !printable(&elem0, aliases) || !printable(&tv, aliases) {
+        return None;
+    }
     let rest = q_printer_nested(&elem0, aliases);
     let last = q_printer_nested(&tv, aliases);
     register_print_ty(a, &elem0, aliases);
@@ -8800,6 +9061,14 @@ fn register_pushfail_printer(
 
 fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError> {
     let v = match const_eval(e) {
+        // Var con tipo Name que es alias (struct): const_eval lo
+        // confunde con un atomo; el valor va por la via dinamica
+        Some(Value::Atom(n)) if aliases.contains_key(&n) => {
+            return Err(unsupported(
+                e,
+                "guard message needs a constant value",
+            ))
+        }
         Some(v) => v.fmt(),
         None => {
             // El fmt del espec para estos handles es fijo.

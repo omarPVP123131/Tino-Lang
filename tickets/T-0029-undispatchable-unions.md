@@ -1,6 +1,6 @@
 # T-0029 — Impresión de uniones no despachables por clase (`[Int | Bool]`, `[Real | Text]`, dos ramas puntero)
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: cobertura
 - RFC relacionado: RFC 0002
@@ -34,6 +34,36 @@ Las tres anteriores.
 Pendiente (parcialmente imposible sin tags; el caso dos-puntero admite
 despacho por segmento si se decide invertir en él).
 Pruebas del rechazo actual: `TestAuditTail::test_rejections_remaining`.
+
+**Cerrado eliminando la salida falsa:** el chequeo de
+imprimibilidad (checker y codegen, espejados) aceptaba casi toda
+union por un fallback numerico (`other => printable_arg`), pero
+los impresores solo existen para pocos mecanismos: lo demas
+imprimia el puntero crudo como entero en silencio (rc 0), tambien
+en el valor de los mensajes de guarda. Ahora:
+
+- Despachan de verdad: uniones de mapas/listas de firma identica
+  (Int y Range comparten clase de impresor), `Mapa | none` y
+  escalar+mapa (la rama de puntero mixta ahora admite mapas).
+- El resto (`[Int | Bool]`, `[Real | Text]`, `[P | Text]`,
+  `[P | Q]`, mapas de firmas distintas, `[Int] | [Text]`) es
+  rc 2 honesto en `print` y en guardas (sin despacho por clase ni
+  tags de forma escalar es imposible en general).
+- Fix de segfault: `emit_fits_h` recorria un `none` vivo como si
+  fuera lista/mapa (`[[Int] | none] = [none]` caia); las ramas de
+  contenedor devuelven «no pertenece» ante el puntero nulo y la
+  rama `none` decide.
+- Guardas: el fallback al impresor del destino queda solo para
+  uniones de escalares; `pushfail` exige tipos imprimibles; un
+  `Var` con tipo alias struct ya no se formatea como atomo en el
+  mensaje constante.
+
+Residuales menores (honestos o cosmeticos): el nombre del tipo
+struct en mensajes de guarda (`(x: Int)` del espec vs `P`), y las
+guardas runtime con destino struct (rc 2, sin rama Struct en
+`emit_fits_h`). Regresiones: `TestUndispatchableUnionsT0029` y
+`TestAuditTail::test_rejections_remaining`. Suite y corpus oracle
+en verde a la fecha del commit.
 
 ## Nota 2026-12-21 (frente uniones numericas de T-0026)
 

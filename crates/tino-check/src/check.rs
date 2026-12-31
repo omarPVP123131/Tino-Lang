@@ -166,37 +166,6 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
 /// ¿Puede el builtin print mostrar este tipo sin mentir? Espejo de
 /// printable() en codegen.rs (que gobierna el eco de expresiones
 /// superiores): mantener ambos en sintonia.
-/// ¿Union numerica imprimible? Miembros (tras desplegar) todos
-/// Int/Range/Real/none; `T or none` vale si T es imprimible.
-fn numeric_union_printable(t: &Ty, aliases: &Aliases) -> bool {
-    fn members(t: &Ty, aliases: &Aliases) -> bool {
-        match resolve(t, aliases) {
-            Ty::Union(a, b) | Ty::Inter(a, b) => {
-                members(&a, aliases) && members(&b, aliases)
-            }
-            Ty::Where { base, .. } => members(&base, aliases),
-            Ty::Base(b) => matches!(b.as_str(), "Int" | "Real"),
-            Ty::Range { .. } | Ty::None_ => true,
-            other => printable_arg(&other, aliases),
-        }
-    }
-    match resolve(t, aliases) {
-        Ty::Union(a, b) => {
-            let a_none = matches!(a.as_ref(), Ty::None_);
-            let b_none = matches!(b.as_ref(), Ty::None_);
-            if a_none && !b_none {
-                printable_arg(&b, aliases) || members(&b, aliases)
-            } else if b_none && !a_none {
-                printable_arg(&a, aliases) || members(&a, aliases)
-            } else {
-                members(&a, aliases) && members(&b, aliases)
-            }
-        }
-        _ => false,
-    }
-}
-
-
 /// ¿Union escalar+puntero imprimible por despacho de clase (espejo
 /// de mixed_dispatch en codegen)? Sin ramas Real (sus bits fingen
 /// puntero ante el despacho). Exige al menos una rama escalar y
@@ -249,6 +218,196 @@ fn mixed_printable_ty(t: &Ty, aliases: &Aliases) -> bool {
             .unwrap_or(false)
 }
 
+/// Miembros de una union aplanados (espejo de `union_members` en
+/// codegen), sin los `none` si `strip_none`.
+fn union_members_c(t: &Ty, aliases: &Aliases, strip_none: bool) -> Vec<Ty> {
+    fn flat(
+        t: &Ty,
+        aliases: &Aliases,
+        strip_none: bool,
+        out: &mut Vec<Ty>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                flat(&a, aliases, strip_none, out, depth + 1);
+                flat(&b, aliases, strip_none, out, depth + 1);
+            }
+            Ty::Where { base, .. } => {
+                flat(&base, aliases, strip_none, out, depth + 1)
+            }
+            Ty::None_ if strip_none => {}
+            other => out.push(other),
+        }
+    }
+    let mut out = Vec::new();
+    flat(t, aliases, strip_none, &mut out, 0);
+    out
+}
+
+/// Clave estructural de firma (espejo simplificado de `ty_key`).
+fn sig_key(
+    t: &Ty,
+    aliases: &Aliases,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    match t {
+        Ty::Name(n, _, _) => {
+            if !aliases.contains_key(n) {
+                return format!("atom:{n}");
+            }
+            if !seen.insert(n.clone()) {
+                return format!("rec:{n}");
+            }
+            let def = aliases[n].clone();
+            let k = sig_key(&def, aliases, seen);
+            seen.remove(n);
+            k
+        }
+        Ty::Base(b) if b == "Int" => "int".into(),
+        Ty::Range { .. } => "int".into(),
+        Ty::Base(b) => format!("base:{b}"),
+        Ty::Never => "never".into(),
+        Ty::Any => "any".into(),
+        Ty::None_ => "none".into(),
+        Ty::Union(a, b) => format!(
+            "union({},{})",
+            sig_key(a, aliases, seen),
+            sig_key(b, aliases, seen)
+        ),
+        Ty::Inter(a, b) => format!(
+            "inter({},{})",
+            sig_key(a, aliases, seen),
+            sig_key(b, aliases, seen)
+        ),
+        Ty::Where { base, .. } => {
+            format!("where({})", sig_key(base, aliases, seen))
+        }
+        Ty::List(e, ..) => format!("list({})", sig_key(e, aliases, seen)),
+        Ty::Map(k, v, ..) => format!(
+            "map({},{})",
+            sig_key(k, aliases, seen),
+            sig_key(v, aliases, seen)
+        ),
+        Ty::Struct(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(f, ft)| format!("{f}:{}", sig_key(ft, aliases, seen)))
+                .collect();
+            format!("struct({})", inner.join(","))
+        }
+        Ty::Func(args, ret) => {
+            let inner: Vec<String> = args
+                .iter()
+                .map(|a| sig_key(a, aliases, seen))
+                .collect();
+            format!("func({})->{}", inner.join(","), sig_key(ret, aliases, seen))
+        }
+        Ty::Chan(e, ..) => format!("chan({})", sig_key(e, aliases, seen)),
+        Ty::Shared(e, ..) => format!("shared({})", sig_key(e, aliases, seen)),
+        Ty::Permit(e, ..) => format!("permit({})", sig_key(e, aliases, seen)),
+    }
+}
+
+fn sig_key_of(t: &Ty, aliases: &Aliases) -> String {
+    let mut seen = std::collections::HashSet::new();
+    sig_key(t, aliases, &mut seen)
+}
+
+/// Todos los miembros (sin `none`) son mapas con la misma firma.
+fn identical_map_sig_c(t: &Ty, aliases: &Aliases) -> Option<(Ty, Ty)> {
+    let ms = union_members_c(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let (k0, v0) = match resolve(&ms[0], aliases) {
+        Ty::Map(k, v, ..) => ((*k).clone(), (*v).clone()),
+        _ => return None,
+    };
+    let (kk, kv) = (sig_key_of(&k0, aliases), sig_key_of(&v0, aliases));
+    if ms.iter().all(|m| {
+        matches!(resolve(m, aliases), Ty::Map(k, v, ..)
+            if sig_key_of(&k, aliases) == kk && sig_key_of(&v, aliases) == kv)
+    }) {
+        Some((k0, v0))
+    } else {
+        None
+    }
+}
+
+/// Todos los miembros (sin `none`) son listas con el mismo elemento.
+fn identical_list_sig_c(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    let ms = union_members_c(t, aliases, true);
+    if ms.len() < 2 {
+        return None;
+    }
+    let e0 = match resolve(&ms[0], aliases) {
+        Ty::List(e, ..) => (*e).clone(),
+        _ => return None,
+    };
+    let ek = sig_key_of(&e0, aliases);
+    if ms.iter().all(|m| {
+        matches!(resolve(m, aliases), Ty::List(e, ..)
+            if sig_key_of(&e, aliases) == ek)
+    }) {
+        Some(e0)
+    } else {
+        None
+    }
+}
+
+/// Miembros todos numericos (Int/Real/Range/none): q_real o entero.
+fn numeric_members_ok(t: &Ty, aliases: &Aliases) -> bool {
+    union_members_c(t, aliases, false).iter().all(|m| {
+        matches!(m, Ty::Base(b) if b == "Int" || b == "Real")
+            || matches!(m, Ty::Range { .. } | Ty::None_)
+    })
+}
+
+/// Union de listas con elemento comun numerico (espejo de
+/// `union_list_elem` en codegen): solo interesa si existe.
+fn union_list_elem_ok(t: &Ty, aliases: &Aliases) -> bool {
+    fn elem_ok(e: &Ty, aliases: &Aliases) -> bool {
+        match resolve(e, aliases) {
+            Ty::Base(b) => b == "Int" || b == "Real",
+            Ty::Range { .. } => true,
+            Ty::Union(..) => numeric_members_ok(e, aliases),
+            _ => false,
+        }
+    }
+    let ms = union_members_c(t, aliases, false);
+    if ms.len() < 2 {
+        return false;
+    }
+    let mut any = false;
+    for m in &ms {
+        match resolve(m, aliases) {
+            Ty::List(e, ..) => {
+                if !elem_ok(&e, aliases) {
+                    return false;
+                }
+                any = true;
+            }
+            _ => return false,
+        }
+    }
+    any
+}
+
+/// `T or none` en la raiz de la union (espejo de codegen).
+fn union_none_other_c<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
+    if matches!(a, Ty::None_) {
+        Some(b)
+    } else if matches!(b, Ty::None_) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -264,11 +423,28 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
             printable_arg(&k, aliases) && printable_arg(&v, aliases)
         }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
-        // `T or none` se imprime despachando por el centinela;
-        // las uniones numericas (Int/Real/Range) con q_real, que
-        // discrimina la forma entera cruda de los bits f64
-        Ty::Union(..) => {
-            numeric_union_printable(t, aliases) || mixed_printable_ty(t, aliases)
+        // Espejo del brazo Union de `printable` en codegen (T-0029):
+        // `T or none` por centinela; numericas por q_real/entero;
+        // union de listas numericas por el elemento comun; firmas
+        // identicas de mapas/listas por su impresor; escalar+puntero
+        // por despacho de clase. El resto no tiene impresor.
+        Ty::Union(a, b) => {
+            if let Some(o) = union_none_other_c(&a, &b) {
+                printable_arg(o, aliases)
+            } else {
+                numeric_members_ok(t, aliases)
+                    || union_list_elem_ok(t, aliases)
+                    || identical_map_sig_c(t, aliases)
+                        .map(|(k, v)| {
+                            printable_arg(&k, aliases)
+                                && printable_arg(&v, aliases)
+                        })
+                        .unwrap_or(false)
+                    || identical_list_sig_c(t, aliases)
+                        .map(|e| printable_arg(&e, aliases))
+                        .unwrap_or(false)
+                    || mixed_printable_ty(t, aliases)
+            }
         }
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
         _ => false,

@@ -1574,6 +1574,93 @@ class TestAuditTail(RustBase):
                 self.assertEqual(rc_s, 0)
 
 
+class TestUndispatchableUnionsT0029(RustBase):
+    """T-0029: las uniones sin despacho por clase ya no imprimen
+    basura en silencio: las de firma identica (mapas/listas) y las
+    escalar+puntero despachan; el resto es rc 2 honesto, tambien en
+    el valor de los mensajes de guarda. Incluye el segfault de
+    `emit_fits_h` ante un `none` vivo en ramas contenedor."""
+
+    PARITY = {
+        "mapas_identicos_inferidos": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1], [\"b\": 2]]\n"
+            "    print(xs)\n"
+        ),
+        "mapas_identicos_declarados": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | [Text: Int]] = "
+            "[[\"a\": 1], [\"b\": 2]]\n"
+            "    print(xs)\n"
+        ),
+        "escalar_o_mapa": (
+            "main(): none\n"
+            "    xs: [Int | [Text: Int]] = [1, [\"a\": 2]]\n"
+            "    print(xs)\n"
+        ),
+        "mapa_o_none_en_lista": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | none] = [[\"a\": 1], none]\n"
+            "    print(xs)\n"
+        ),
+        "lista_o_none_en_lista_no_segfault": (
+            "main(): none\n"
+            "    xs: [[Int] | none] = [[1], none]\n"
+            "    print(xs)\n"
+        ),
+        "lista_o_none_como_valor_de_mapa": (
+            "main(): none\n"
+            "    m: [Text: [Int] | none] = [\"a\": [1], \"b\": none]\n"
+            "    print(m)\n"
+        ),
+    }
+
+    REJECTED = {
+        "mapas_distintas_firmas": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1, \"b\": 2.5], [\"a\": 1]]\n"
+            "    print(xs)\n"
+        ),
+        "dos_structs": (
+            "P = (x: Int)\nQ = (y: Text)\nmain(): none\n"
+            "    xs: [P | Q] = [P(x: 1), Q(y: \"a\")]\n"
+            "    print(xs)\n"
+        ),
+        "listas_distinto_elemento": (
+            "main(): none\n"
+            "    xs = [[1], [\"a\"]]\n"
+            "    print(xs)\n"
+        ),
+        "guarda_con_origen_no_despachable": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | [Text: Real]] = [[\"a\": 1]]\n"
+            "    y: Int = xs[0]\n"
+            "    print(y)\n"
+        ),
+    }
+
+    def test_dispatchable_unions_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_undispatchable_unions_honest_rc2(self):
+        for name, text in self.REJECTED.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text})
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                self.assertTrue(
+                    err.splitlines()[0].startswith(
+                        "error: the compiler cannot print a value of type"),
+                    err[:300])
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 class TestNumericUnionsT0026(RustBase):
     """T-0026 (uniones numericas): los elementos/campos/valores
     `Int | Real` (y las uniones con `Real` en general) viajan
