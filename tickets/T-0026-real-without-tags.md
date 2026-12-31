@@ -296,7 +296,8 @@ Residuos nuevos que mantienen el ticket abierto:
    `[Int | Text]`). El checker deja pasar `Int <- Real`
    (subconjunto numerico) delegando en el tag: hay que usarlo
    en los fits (`cand_tag` ya viaja a la entrada).
-8. **Impresion de uniones mixtas con `Real` (salida falsa)**:
+8. ~~**Impresion de uniones mixtas con `Real` (salida falsa)**~~ CERRADO
+   (ver avance al final):
    `Real | Text` viaja plano (sin tag); el printer mixto usa
    `q_real_f` por clase y un entero >= 2^53 se imprime como
    double subnormal (`y: Real | Text = 9007199254740993` imprime
@@ -352,3 +353,30 @@ Residuo nuevo que mantiene el ticket abierto:
    acepta el valor e imprime `none`). Cerrar exige parear por
    el tipo origen o un tag de presencia en el contenedor
    (cambio de representacion, RFC); hasta entonces, rc 2.
+
+### Avance: uniones mixtas con `Real` etiquetadas (2026-12-31)
+
+Cerrado el residual 8. `mixed_real_ptr` reconoce la union con
+`Real` como unico miembro escalar y exactamente una rama
+puntero; esas uniones llevan slot de tag en escalares
+(`needs_form_tag`): locales, parametros (incluido `spawn`) y
+retornos viajan con tag, y la impresion despacha primero por
+clase (la rama puntero no necesita tag) y el escalar por el
+tag (`emit_print_mixed_real`, tambien en los literales
+directos de `print([...])`). El mensaje de la guarda usa
+`TaggedMixed` con la misma doble discriminacion y el tag del
+candidato recomputado en el sitio (forma estatica, slot o
+`cand_tag`). Los fits `Int`/`Text`/`Bytes` con pista mixta
+clasifican por rangos de puntero validos
+(`emit_ptr_class_jump`) en vez del corte unico en `BASE`: un
+entero etiquetado >= 2^53 cabe en `Int` y no cuela como
+`Text`, y el brazo `Real` acepta por tag flotante. En
+contenedores sin parear no hay hueco para el tag: lo flotante
+y lo puntero quedan en paridad y el entero es rc 2 honesto
+en la construccion (elemento de lista/mapa, campo de struct,
+clave de mapa), en la asignacion por camino y en la copia con
+conversion (`[Real] -> [Real | Text]` pierde los tags);
+`Chan(Real | Text)` cae en la compuerta de canales
+etiquetados (rc 2). Regresiones: `TestMixedRealUnionT0026`
+(3 rc 1 exactos, 10 paridad rc 0, 9 rc 2 honestos); el
+barrido runner42 queda 21/21.

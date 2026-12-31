@@ -391,6 +391,67 @@ impl Asm {
         }
     }
 
+    /// Imprime un escalar de union mixta con `Real` (`Real | Text`):
+    /// primero por clase (la rama puntero no necesita tag) y el
+    /// escalar por el tag de forma (slot de la variable, rcx del
+    /// retorno etiquetado, o forma estatica). rax = payload.
+    fn emit_print_mixed_real(
+        &mut self,
+        arg: &Node,
+        frame: &Frame,
+        ptr_ty: &Ty,
+        aliases: &Aliases,
+    ) {
+        register_print_ty(self, ptr_ty, aliases);
+        let pl = q_printer_nested(ptr_ty, aliases);
+        let ptr_l = self.label();
+        let sc_l = self.label();
+        let int_l = self.label();
+        let none_l = self.label();
+        let done_l = self.label();
+        let tag_in_rcx = rcx_tagged(arg, frame, aliases)
+            && tagged_real(arg, frame, aliases).is_none();
+        if tag_in_rcx {
+            self.b.push(0x51); // push rcx (el salto por clase lo pisa)
+        }
+        emit_ptr_class_jump(
+            self,
+            &ptr_l,
+            &sc_l,
+            matches!(resolve(ptr_ty, aliases), Ty::Struct(_)),
+        );
+        self.mark(&sc_l);
+        self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        if tag_in_rcx {
+            self.b.push(0x59); // pop rcx (tag)
+        } else if let Some(toff) = tagged_real(arg, frame, aliases) {
+            self.load_rbp(toff, Reg::Rcx);
+        } else if matches!(form_of(arg, frame), NumForm::Int) {
+            self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+        } else {
+            self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+        }
+        self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+        self.jcc(4, &none_l); // je: ausente
+        self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        self.jcc(4, &int_l); // je: forma entera
+        self.call("q_real_f");
+        self.jmp(&done_l);
+        self.mark(&int_l);
+        self.call("q_int");
+        self.jmp(&done_l);
+        self.mark(&none_l);
+        self.call("q_none");
+        self.jmp(&done_l);
+        self.mark(&ptr_l);
+        if tag_in_rcx {
+            self.b.push(0x59); // pop rcx (descartar)
+        }
+        self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.call(&pl);
+        self.mark(&done_l);
+    }
+
     /// Tag de forma por rango en rcx (payload en rax): para
     /// candidatos sin nodo ni tags en memoria (elementos de
     /// listas/mapas planos, valores encolados).
@@ -790,6 +851,7 @@ fn tag_class(t: &Ty, aliases: &Aliases) -> i32 {
     } else if is_real_ty(t, aliases)
         || numeric_union_real(t, aliases)
         || presence_union(t, aliases)
+        || mixed_real_ptr(t, aliases).is_some()
     {
         2
     } else {
@@ -2555,7 +2617,23 @@ fn emit_print_literal(
             a.pop_rax();
             a.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
             register_print_ty(a, &eff_ty(el, frame, aliases), aliases);
-            if let Some(toff) = tagged_real(el, frame, aliases) {
+            if let Some(ptr_ty) =
+                mixed_real_ptr(&eff_ty(el, frame, aliases), aliases)
+            {
+                if tagged_real(el, frame, aliases).is_some()
+                    || rcx_tagged(el, frame, aliases)
+                    || matches!(
+                        form_of(el, frame),
+                        NumForm::Int | NumForm::Float
+                    )
+                {
+                    a.emit_print_mixed_real(el, frame, &ptr_ty, aliases);
+                } else {
+                    let pr =
+                        q_printer_nested(&eff_ty(el, frame, aliases), aliases);
+                    a.call(&pr);
+                }
+            } else if let Some(toff) = tagged_real(el, frame, aliases) {
                 let int_l = a.label();
                 let done_l = a.label();
                 let none_l = a.label();
@@ -4352,6 +4430,19 @@ impl Asm {
                                 "none values in a struct field whose type has no presence tag are not compiled yet",
                             ));
                         }
+                        let ft = match resolve(&e.ty(), aliases) {
+                            Ty::Struct(fields) => fields
+                                .get(i)
+                                .map(|(_, ft)| ft.clone())
+                                .unwrap_or_else(|| v.ty()),
+                            _ => v.ty(),
+                        };
+                        if mixed_intform_risk(v, &ft, frame, aliases) {
+                            return Err(unsupported(
+                                e,
+                                "integer-form values in a struct field whose type mixes Real with a pointer type are not compiled yet",
+                            ));
+                        }
                     }
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
@@ -4418,6 +4509,16 @@ impl Asm {
                             return Err(unsupported(
                                 e,
                                 "none values inside a list whose element type has no presence tag are not compiled yet",
+                            ));
+                        }
+                        let elem_ty = match resolve(&e.ty(), aliases) {
+                            Ty::List(et, ..) => (*et).clone(),
+                            _ => x.ty(),
+                        };
+                        if mixed_intform_risk(x, &elem_ty, frame, aliases) {
+                            return Err(unsupported(
+                                e,
+                                "integer-form values inside a list whose element type mixes Real with a pointer type are not compiled yet",
                             ));
                         }
                     }
@@ -4492,6 +4593,26 @@ impl Asm {
                             return Err(unsupported(
                                 e,
                                 "none values in a map whose value type has no presence tag are not compiled yet",
+                            ));
+                        }
+                        let vt = match resolve(&e.ty(), aliases) {
+                            Ty::Map(_, v, ..) => (*v).clone(),
+                            _ => v.ty(),
+                        };
+                        if mixed_intform_risk(v, &vt, frame, aliases) {
+                            return Err(unsupported(
+                                e,
+                                "integer-form values in a map whose value type mixes Real with a pointer type are not compiled yet",
+                            ));
+                        }
+                    }
+                }
+                if mixed_real_ptr(&kt, aliases).is_some() {
+                    for (k, _) in pairs.iter() {
+                        if mixed_intform_risk(k, &kt, frame, aliases) {
+                            return Err(unsupported(
+                                e,
+                                "integer-form values as keys of a map whose key type mixes Real with a pointer type are not compiled yet",
                             ));
                         }
                     }
@@ -4638,7 +4759,24 @@ impl Asm {
                             let arg_eff = eff_ty(arg, frame, aliases);
                             register_print_ty(self, &arg_eff, aliases);
                             let call_ret_tag = rcx_tagged(arg, frame, aliases);
-                            if call_ret_tag {
+                            if let Some(ptr_ty) =
+                                mixed_real_ptr(&arg_eff, aliases)
+                            {
+                                if tagged_real(arg, frame, aliases).is_some()
+                                    || call_ret_tag
+                                    || matches!(
+                                        form_of(arg, frame),
+                                        NumForm::Int | NumForm::Float
+                                    )
+                                {
+                                    self.emit_print_mixed_real(
+                                        arg, frame, &ptr_ty, aliases,
+                                    );
+                                } else {
+                                    let pr = q_printer_for(&arg_eff, aliases);
+                                    self.call(&pr);
+                                }
+                            } else if call_ret_tag {
                                 let int_l = self.label();
                                 let done_l = self.label();
                                 let none_l = self.label();
@@ -5100,6 +5238,72 @@ impl Asm {
                             self.mov_rr(Reg::Rdi, Reg::R9);
                             self.call("q_real_t");
                         }
+                        GuardPrint::TaggedMixed { ptr_ty } => {
+                            let pl = q_printer_nested(ptr_ty, aliases);
+                            let ptr_l = self.label();
+                            let sc_l = self.label();
+                            let int_l = self.label();
+                            let none_l = self.label();
+                            let fin_l = self.label();
+                            self.mov_rax_r9();
+                            emit_ptr_class_jump(
+                                self,
+                                &ptr_l,
+                                &sc_l,
+                                matches!(
+                                    resolve(ptr_ty, aliases),
+                                    Ty::Struct(_)
+                                ),
+                            );
+                            self.mark(&sc_l);
+                            // tag del candidato: forma estatica, slot
+                            // de la variable, cand_tag, o rango
+                            match form_of(e, frame) {
+                                NumForm::Float => {
+                                    self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+                                }
+                                NumForm::Int => {
+                                    self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                }
+                                NumForm::Unknown => {
+                                    if let Some(toff) =
+                                        var_tag_slot(e, frame)
+                                    {
+                                        self.load_rbp(toff, Reg::Rcx);
+                                    } else if rcx_tagged(e, frame, aliases) {
+                                        self.load_rbp(frame.cand_tag, Reg::Rcx);
+                                    } else {
+                                        let il = self.label();
+                                        let dl = self.label();
+                                        self.jcc_intform(0, &il);
+                                        self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+                                        self.jmp(&dl);
+                                        self.mark(&il);
+                                        self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                        self.mark(&dl);
+                                    }
+                                }
+                            }
+                            self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                            self.jcc(4, &none_l); // je: ausente
+                            self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                            self.jcc(4, &int_l); // je: forma entera
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_real_f");
+                            self.jmp(&fin_l);
+                            self.mark(&int_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_int");
+                            self.jmp(&fin_l);
+                            self.mark(&none_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_none");
+                            self.jmp(&fin_l);
+                            self.mark(&ptr_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call(&pl);
+                            self.mark(&fin_l);
+                        }
                         GuardPrint::Mixed { scalar, ptr_ty } => {
                             let pl = q_printer_nested(ptr_ty, aliases);
                             let ptr_l = self.label();
@@ -5383,6 +5587,11 @@ impl Asm {
                         ));
                     }
                 }
+                if !dst_paired && copy_intform_risk(&elem, &dst_elem, aliases) {
+                    return Err(unsupported_plain(
+                        "copying integer-form values into a list whose element type mixes Real with a pointer type is not compiled yet",
+                    ));
+                }
                 self.b.extend(&[0x48, 0xC1, 0xE2, if dst_paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
                 // alloc dinamico: rax = bytes -> rax = dst
@@ -5464,7 +5673,18 @@ impl Asm {
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
                 self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
                 self.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
+                let dst_fields = match resolve(dst_ty, aliases) {
+                    Ty::Struct(f) => f,
+                    _ => Vec::new(),
+                };
                 for (i, (_, ft)) in fields.iter().enumerate() {
+                    if let Some((_, dft)) = dst_fields.get(i) {
+                        if copy_intform_risk(ft, dft, aliases) {
+                            return Err(unsupported_plain(
+                                "copying integer-form values into a struct field whose type mixes Real with a pointer type is not compiled yet",
+                            ));
+                        }
+                    }
                     let (off, paired) = layout[i];
                     // valor = [origen + off]
                     self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax,[rsp+8]
@@ -5516,6 +5736,18 @@ impl Asm {
                     // `none` se imprimiria `0`): rc 2 honesto.
                     return Err(unsupported_plain(
                         "dropping value presence tags in a map copy is not compiled yet",
+                    ));
+                }
+                if !dst_paired_v
+                    && copy_intform_risk(vty.as_ref(), &dst_vty, aliases)
+                {
+                    return Err(unsupported_plain(
+                        "copying integer-form values into a map whose value type mixes Real with a pointer type is not compiled yet",
+                    ));
+                }
+                if copy_intform_risk(kty.as_ref(), &dst_kty, aliases) {
+                    return Err(unsupported_plain(
+                        "copying integer-form values into a map whose key type mixes Real with a pointer type is not compiled yet",
                     ));
                 }
                 self.emit_resolve_map(Reg::Rax); // origen vigente
@@ -5777,6 +6009,34 @@ impl Asm {
                             ..
                         } if paired.get()
                     );
+                    if !paired_step {
+                        let dst_ty0 = path_leaf_ty(
+                            &assign_dst_ty(st, frame),
+                            path,
+                            aliases,
+                        );
+                        if mixed_intform_risk(init, &dst_ty0, frame, aliases) {
+                            return Err(unsupported(
+                                st,
+                                "integer-form values in a map whose value type mixes Real with a pointer type are not compiled yet",
+                            ));
+                        }
+                        if let Some(
+                            tino_syntax::parser::TargetStep::Index {
+                                idx,
+                                ..
+                            },
+                        ) = path.last()
+                        {
+                            let kt0 = idx.ty();
+                            if mixed_intform_risk(idx, &kt0, frame, aliases) {
+                                return Err(unsupported(
+                                    st,
+                                    "integer-form values as keys of a map whose key type mixes Real with a pointer type are not compiled yet",
+                                ));
+                            }
+                        }
+                    }
                     if paired_step {
                         self.emit(init, frame, ctx, aliases)?;
                         self.pop_rax();
@@ -5868,6 +6128,17 @@ impl Asm {
                     }
                 } else {
                     // RFC 0004, 5: valor, luego camino, luego escritura
+                    let dst_ty0 = path_leaf_ty(
+                        &assign_dst_ty(st, frame),
+                        path,
+                        aliases,
+                    );
+                    if mixed_intform_risk(init, &dst_ty0, frame, aliases) {
+                        return Err(unsupported(
+                            st,
+                            "integer-form values in an unpaired list element or struct field whose type mixes Real with a pointer type are not compiled yet",
+                        ));
+                    }
                     self.emit(init, frame, ctx, aliases)?; // valor en pila
                     self.emit_place_rooted(st, path, frame, ctx, aliases)?; // dir
                     self.pop_rcx(); // valor
@@ -8046,8 +8317,12 @@ impl Asm {
                 // pertenece todo numeral (entero o float); un puntero
                 // a la imagen [<BASE..heap) no. Los bits de un float
                 // normal quedan sobre el heap; los de un subnormal
-                // bajo BASE (residual sin tags, T-0002)
+                // bajo BASE (residual sin tags, T-0002). Un tag
+                // flotante manda sobre la clase: un puntero
+                // legitimo nunca lleva tag 1.
                 let ok_l = self.label();
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
+                self.jcc(4, &ok_l); // je: forma flotante etiquetada
                 self.mov_rax_r9();
                 self.cmp_rax_imm(BASE as i64);
                 self.jcc(2, &ok_l); // jb: escalar chico
@@ -8096,17 +8371,31 @@ impl Asm {
                     erased_mix(h, aliases, want_ptr)
                 }).unwrap_or(false);
                 if mixed && matches!(b.as_str(), "Int" | "Text" | "Bytes") {
+                    // clase por rangos de puntero (no solo >= BASE):
+                    // un entero etiquetado >= 2^53 no es un puntero
+                    // valido y debe caber en Int; uno chico en la
+                    // imagen no debe colar como Text
+                    let admit_stack = hint
+                        .map(|h| {
+                            union_members(h, aliases, false)
+                                .iter()
+                                .any(|m| {
+                                    matches!(
+                                        resolve(m, aliases),
+                                        Ty::Struct(_)
+                                    )
+                                })
+                        })
+                        .unwrap_or(false);
+                    let ptr_l = self.label();
+                    let sc_l = self.label();
                     self.mov_rax_r9();
-                    self.cmp_rax_imm(BASE as i64);
-                    if want_ptr {
-                        self.jcc(12, &false_l); // jl: parece escalar
-                    } else {
-                        self.jcc(13, &false_l); // jge: parece puntero
-                    }
-                    self.mov_rax_imm32(1);
+                    emit_ptr_class_jump(self, &ptr_l, &sc_l, admit_stack);
+                    self.mark(&sc_l);
+                    self.mov_rax_imm32(if want_ptr { 0 } else { 1 });
                     self.jmp(&end_l);
-                    self.mark(&false_l);
-                    self.mov_rax_imm32(0);
+                    self.mark(&ptr_l);
+                    self.mov_rax_imm32(if want_ptr { 1 } else { 0 });
                     self.mark(&end_l);
                 } else {
                     self.mov_rax_imm32(1)
@@ -8837,8 +9126,9 @@ fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
                 scalar_labels.insert("q_bool".into());
             }
             Ty::Base(n) if n == "Real" => {
-                // en los mixtos el valor viaja plano en bits f64
-                // (sin carrier (payload, tag) que lea q_real)
+                // en los mixtos contenedores el valor viaja plano
+                // en bits f64; los escalares con slot de tag
+                // despachan por forma en los sitios de impresion
                 scalar_labels.insert("q_real_f".into());
             }
             Ty::Base(_) => return None,
@@ -9128,6 +9418,7 @@ enum GuardPrint {
     Label(String),
     Mixed { scalar: String, ptr_ty: Ty },
     TaggedReal,
+    TaggedMixed { ptr_ty: Ty },
 }
 
 /// Si `t` es una union de listas (o una lista), [union de elementos].
@@ -9244,6 +9535,14 @@ fn plan_guard_printer(a: &mut Asm, e: &Node, frame: &Frame, src: &Ty, dst: &Ty, 
         // rango (un 0.0 es flotante aunque sus bits sean el
         // entero 0; un entero >= 2^53 no es float)
         return Some(GuardPrint::TaggedReal);
+    }
+    if let Some(pt) = mixed_real_ptr(src, aliases) {
+        // `Real | Text` con tag disponible en el candidato: el
+        // mensaje despacha la rama puntero por clase y la
+        // escalar por el tag de forma (un entero no es un
+        // double subnormal)
+        register_print_ty(a, &pt, aliases);
+        return Some(GuardPrint::TaggedMixed { ptr_ty: pt });
     }
     if printable(src, aliases) {
         register_print_ty(a, src, aliases);
@@ -9709,13 +10008,118 @@ fn field_paired(t: &Ty, aliases: &Aliases) -> bool {
         || presence_union(t, aliases)
 }
 
+
+/// Rama puntero de una union mixta con `Real` (`Real | Text`,
+/// `Real | [Int]`, ...): exactamente una rama puntero y `Real`
+/// como unico miembro escalar. Sin `printable` a proposito:
+/// `needs_form_tag` cuelga de rutas (binder, comparaciones)
+/// donde imprimir no corresponde y la recursion de alias
+/// seria un problema.
+fn mixed_real_ptr(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    let mut ptr_ty: Option<Ty> = None;
+    let mut has_real = false;
+    let mut other_scalar = false;
+    for m in union_members(t, aliases, false) {
+        match &m {
+            Ty::Base(b) if b == "Real" => has_real = true,
+            Ty::Base(b) if b == "Text" || b == "Bytes" => {
+                if ptr_ty.is_some() {
+                    return None;
+                }
+                ptr_ty = Some(m.clone());
+            }
+            Ty::Base(b) if b == "Int" || b == "Bool" => other_scalar = true,
+            Ty::Base(_) => return None,
+            Ty::Range { .. } | Ty::None_ | Ty::Name(..) => other_scalar = true,
+            Ty::Never => {}
+            Ty::Any => return None,
+            _ => {
+                if ptr_ty.is_some() {
+                    return None;
+                }
+                ptr_ty = Some(m.clone());
+            }
+        }
+    }
+    if has_real && !other_scalar {
+        ptr_ty
+    } else {
+        None
+    }
+}
+
+/// Tipo que viaja siempre como puntero (nunca como escalar):
+/// el despacho por clase lo distingue sin tag.
+fn ty_definitely_pointer(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Base(b) => matches!(b.as_str(), "Text" | "Bytes"),
+        Ty::List(..)
+        | Ty::Map(..)
+        | Ty::Struct(_)
+        | Ty::Chan(..)
+        | Ty::Shared(..)
+        | Ty::Permit(..)
+        | Ty::Func(..) => true,
+        _ => false,
+    }
+}
+
+/// Guardar `v` en un hueco plano (elemento de lista/mapa sin
+/// parear, campo sin parear) de tipo mixto con `Real` pierde la
+/// forma: un entero disfrazado de `Real` se imprimiria con
+/// `q_real_f` (basura subnormal). Solo es seguro si la forma
+/// estatica es flotante o el valor es siempre puntero. Las
+/// guardas que siempre fallan eximen (el rc 1 manda).
+fn mixed_intform_risk(
+    v: &Node,
+    dst_ty: &Ty,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> bool {
+    if mixed_real_ptr(dst_ty, aliases).is_none()
+        || guard_always_fails(v, frame, aliases)
+    {
+        return false;
+    }
+    match form_of(v, frame) {
+        NumForm::Int => true,
+        NumForm::Float => false,
+        NumForm::Unknown => {
+            if matches!(v.kind, Kind::Lit(Lit::None_)) {
+                return false;
+            }
+            !ty_definitely_pointer(&eff_ty(v, frame, aliases), aliases)
+        }
+    }
+}
+
+/// ¿La copia de un valor `src` a un hueco mixto plano con
+/// `Real` pierde la forma entera? Mismo tipo: no (ya viajaba
+/// plano y seguro). Fuente escalar numerica o union con rama
+/// escalar: si (el tag, si lo llevaba, se descarta).
+fn copy_intform_risk(src: &Ty, dst: &Ty, aliases: &Aliases) -> bool {
+    if mixed_real_ptr(dst, aliases).is_none() {
+        return false;
+    }
+    if print_sig_key_of(src, aliases) == print_sig_key_of(dst, aliases) {
+        return false;
+    }
+    union_members(src, aliases, false).iter().any(|m| {
+        matches!(m, Ty::Base(b) if matches!(b.as_str(), "Int" | "Real" | "Bool"))
+            || matches!(m, Ty::Range { .. } | Ty::None_ | Ty::Name(..))
+    })
+}
+
 /// Escalar local/parametro/retorno que lleva slot de tag:
-/// `Real` (incluido `Real or none`), union numerica con Real o
-/// union de presencia escalar.
+/// `Real` (incluido `Real or none`), union numerica con Real,
+/// union de presencia escalar o union mixta con `Real`
+/// (`Real | Text`: el tag separa la forma entera del flotante;
+/// la rama puntero se despacha por clase al imprimir).
 fn needs_form_tag(t: &Ty, aliases: &Aliases) -> bool {
     is_real_ty(t, aliases)
         || numeric_union_real(t, aliases)
         || presence_union(t, aliases)
+        || mixed_real_ptr(t, aliases).is_some()
 }
 
 /// Candidato a slot de tag en locales/parametros: lo de

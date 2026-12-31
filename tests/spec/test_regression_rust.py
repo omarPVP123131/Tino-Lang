@@ -2015,6 +2015,188 @@ class TestFitsFormsT0026(RustBase):
                 self.assertNotEqual(rc_s, 2)
 
 
+class TestMixedRealUnionT0026(RustBase):
+    """T-0026 (residuo 8, uniones mixtas con `Real`): `Real | Text`
+    lleva tag de forma en escalares (locales, parametros y
+    retornos), asi que un entero disfrazado de `Real` se imprime
+    entero (3, 9007199254740993) y no como double subnormal, y
+    las guardas deciden por forma con el mensaje exacto. En
+    contenedores sin parear (elementos de lista/mapa, campo de
+    struct, clave de mapa) el tag no viaja: lo flotante y lo
+    puntero siguen en paridad y lo entero es rc 2 honesto."""
+
+    RC1 = {
+        "flotante_de_mixta_a_int": (
+            "main(): none\n"
+            "    y: Real | Text = 1.5\n"
+            "    z: Int = y\n"
+            "    print(z)\n"
+        ),
+        "texto_de_mixta_a_int": (
+            "main(): none\n"
+            "    y: Real | Text = \"a\"\n"
+            "    z: Int = y\n"
+            "    print(z)\n"
+        ),
+        "grande_de_mixta_a_text": (
+            "main(): none\n"
+            "    y: Real | Text = 9007199254740993\n"
+            "    z: Text = y\n"
+            "    print(z)\n"
+        ),
+    }
+
+    PARITY = {
+        "escalar_entero": (
+            "main(): none\n"
+            "    y: Real | Text = 3\n"
+            "    print(y)\n"
+        ),
+        "escalar_entero_grande": (
+            "main(): none\n"
+            "    y: Real | Text = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "escalar_flotante": (
+            "main(): none\n"
+            "    y: Real | Text = 3.5\n"
+            "    print(y)\n"
+            "    y = 0.0\n"
+            "    print(y)\n"
+        ),
+        "reasignaciones": (
+            "main(): none\n"
+            "    y: Real | Text = 3\n"
+            "    y = \"a\"\n"
+            "    print(y)\n"
+            "    y = 2.5\n"
+            "    print(y)\n"
+            "    y = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "parametro_mixto": (
+            "f(v: Real | Text): none\n"
+            "    print(v)\n"
+            "main(): none\n"
+            "    f(3)\n"
+            "    f(3.5)\n"
+            "    f(\"a\")\n"
+            "    f(9007199254740993)\n"
+        ),
+        "retorno_entero": (
+            "g(): Real | Text\n"
+            "    return 3\n"
+            "main(): none\n"
+            "    print(g())\n"
+        ),
+        "retorno_texto": (
+            "g(): Real | Text\n"
+            "    return \"a\"\n"
+            "main(): none\n"
+            "    print(g())\n"
+        ),
+        "grande_de_mixta_a_int": (
+            "main(): none\n"
+            "    y: Real | Text = 9007199254740993\n"
+            "    z: Int = y\n"
+            "    print(z)\n"
+        ),
+        "lista_flotante_y_texto": (
+            "main(): none\n"
+            "    xs: [Real | Text] = [1.5, \"a\"]\n"
+            "    print(xs)\n"
+            "    print(xs[0])\n"
+            "    print(xs[1])\n"
+        ),
+        "literal_directa_con_variable": (
+            "main(): none\n"
+            "    y: Real | Text = 9007199254740993\n"
+            "    print([y, \"b\", 1.5])\n"
+        ),
+    }
+
+    HONEST = {
+        "entero_en_lista": (
+            "main(): none\n"
+            "    xs: [Real | Text] = [3]\n"
+            "    print(xs)\n"
+        ),
+        "entero_grande_en_lista": (
+            "main(): none\n"
+            "    xs: [Real | Text] = [9007199254740993]\n"
+            "    print(xs)\n"
+        ),
+        "entero_en_mapa": (
+            "main(): none\n"
+            "    m: [Text: Real | Text] = [\"a\": 3]\n"
+            "    print(m)\n"
+        ),
+        "entero_en_campo": (
+            "P = (v: Real | Text)\n"
+            "main(): none\n"
+            "    p: P = P(v: 3)\n"
+            "    print(p)\n"
+        ),
+        "entero_asignado_en_lista": (
+            "main(): none\n"
+            "    xs: [Real | Text] = [1.5]\n"
+            "    xs[0] = 3\n"
+            "    print(xs)\n"
+        ),
+        "entero_asignado_en_mapa": (
+            "main(): none\n"
+            "    m: [Text: Real | Text] = [\"a\": 1.5]\n"
+            "    m[\"a\"] = 3\n"
+            "    print(m)\n"
+        ),
+        "entero_asignado_en_campo": (
+            "P = (v: Real | Text)\n"
+            "main(): none\n"
+            "    p: P = P(v: 1.5)\n"
+            "    p.v = 3\n"
+            "    print(p)\n"
+        ),
+        "entero_como_clave": (
+            "main(): none\n"
+            "    m: [Real | Text: Int] = [3: 1]\n"
+            "    print(m)\n"
+        ),
+        "copia_desde_lista_real": (
+            "h(x: [Real]): none\n"
+            "    ys: [Real | Text] = x\n"
+            "    print(ys)\n"
+            "main(): none\n"
+            "    h([1.5])\n"
+        ),
+    }
+
+    def test_mixta_rc1_exact(self):
+        for name, text in self.RC1.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(
+                    run([exe]), run([sys.executable, SPEC, src]))
+
+    def test_mixta_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = self.run_both(
+                    {"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_mixta_entero_en_contenedor_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 class TestMergedContainerSigs(RustBase):
     """Uniones de contenedores con la misma clase de layout
     (todas listas con igual pareado de elemento, o todos mapas

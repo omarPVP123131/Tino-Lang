@@ -48,15 +48,17 @@ limitación declarada y el cambio de semántica numérica.
   (`TestExactCompareT0026`), y también las comparaciones dentro
   de predicados `where` (tag del candidato por las guardias,
   frontera >= 2^53 exacta) y los fits por forma (veredictos y
-  mensajes exactos, `TestFitsFormsT0026`); quedan residuos
+  mensajes exactos, `TestFitsFormsT0026`) y las uniones
+  mixtas con `Real` etiquetadas en escalares (`TestMixedRealUnionT0026`);
+  quedan residuos
   honestos rc 2 en su ticket.
 - [x] *Fase 2 — presencia en `T or none` escalar*: el bit viaja con el
   valor (variables, parámetros, contenedores, `or` de respaldo).
   Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
 - [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
   falta payloads de canal, presencia en contenedores sin
-  parear (rc 2 honesto) e impresión de uniones mixtas con
-  `Real` (ver ticket).
+  parear y el entero en contenedores mixtos con `Real`
+  (rc 2 honesto en ambos; ver ticket).
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 
