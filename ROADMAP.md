@@ -56,10 +56,11 @@ limitación declarada y el cambio de semántica numérica.
   valor (variables, parámetros, contenedores, `or` de respaldo).
   Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
 - [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
-  falta la presencia en contenedores sin parear (rc 2 honesto;
-  ver ticket). Los payloads de canal etiquetados (residual 2)
-  y las claves de mapa con forma `Real` (residual 3) quedaron
-  cerrados.
+  la presencia en claves de mapa y en contenedores centinela
+  quedó cerrada (residual 9, salvo la conversión de copia
+  pareado -> plano, rc 2 honesto; ver ticket). Los payloads
+  de canal etiquetados (residual 2) y las claves de mapa con
+  forma `Real` (residual 3) quedaron cerrados.
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 

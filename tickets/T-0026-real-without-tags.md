@@ -348,15 +348,19 @@ rc 0, 5 rc 2 honestos). Suite 380 / 397 subtests y oracle
 
 Residuo nuevo que mantiene el ticket abierto:
 
-9. **Presencia perdida en contenedores sin parear (rc 2
-   honesto)**: un `none` como elemento de lista/mapa o campo
-   de struct cuyo tipo destino no lleva tag se imprimia `0`
-   (salida falsa). Ahora es rc 2 en la construccion del
-   literal y en la conversion de copia
-   (`Int | none -> Int` plano pierde la presencia; el espec
-   acepta el valor e imprime `none`). Cerrar exige parear por
-   el tipo origen o un tag de presencia en el contenedor
-   (cambio de representacion, RFC); hasta entonces, rc 2.
+9. **Presencia en contenedores (claves y centinelas)**:
+   CERRADO en lo que no exige cambio de representacion: las
+   claves `T | none` de mapa van pareadas (ktag 2 = ausente,
+   como la forma del residual 3), los elementos/valores/
+   campos centinela (`Text | none` y demas puntero|none sin
+   parear) ya no se imprimen `0` (el payload 0 es la
+   ausencia), y la igualdad de contenedores con presencia
+   compara por tag (`EqShape::Pres`). Queda abierto, rc 2
+   honesto: la conversion de copia pareado -> plano
+   (`[Int | none] -> [Int]`, `[Int | none: _] -> [Int: _]`),
+   que el espec acepta conservando el valor y que exige
+   parear por el tipo origen o convertir en la copia
+   (cambio de representacion, RFC).
 
 ### Avance: uniones mixtas con `Real` etiquetadas (2026-12-31)
 
@@ -538,3 +542,46 @@ de funcion) en paridad byte a byte. `mapa_clave_real` y
 `reemplazo`, `ambos_pareados`, `copia`, `each`, `anidado`,
 `igualdad`); `mapa_clave_real_none` queda honesto (residual
 9). Suite 385 / 442 subtests y oracle 89/89 en verde.
+
+### Avance: presencia en claves y contenedores centinela (2026-12-31)
+
+Cerrado el grueso del residual 9. `map_key_paired` cubre
+ahora las claves de presencia (`presence_key_base`: union
+con `none` y al menos otro miembro, escalar o puntero):
+`[Int | none: _]`, `[Text | none: _]`, `[Bool | none: _]`,
+`[Real | none: _]`, `[Int | Real | none: _]` llevan ktag
+(2 = ausente) en la entrada, con el mismo paso 16/24/32 del
+residual 3. Setter, `emit_map_get` (el tag de la clave
+buscada viaja en r8 y se aparta en la pila), impresora
+(despacho por ktag: 2 -> `none`, presente por la base),
+literal, asignacion por indice, `each` (la variable clave
+carga su ktag; antes `each` sobre `[Real: _]` imprimia la
+clave flotante como entera) y guarda de mapas comparten la
+maquinaria. La comparacion de claves usa la nueva forma
+`EqShape::Pres(base)` (solo a profundidad > 0; los escalares
+siguen por la ruta etiquetada), tambien en elementos de
+lista, valores de mapa y campos de struct, con los tags
+cargados por cada brazo contenedor; en contenedores
+centinela sin parear la ausencia es el payload 0.
+
+En la misma familia: el tipo declarado manda sobre el
+ensanchado del checker en las lecturas que fijan layout
+(`eff_ty` gana brazo `Field`; `emit(Field)`, el despacho de
+clave en `m[k]` y `presence_tagged_reg`/`rcx_tagged`
+derivan del tipo del binder, no de `a.ty()` ensanchado:
+`[Int | none: _]` no es `[Int: _]`), la inferencia de
+literales de lista/mapa usa el tipo declarado de
+variables/lecturas (`lit_elem_ty`: el `widen` del entorno
+convertia `none` en `Int` y borraba la presencia de la
+clave), `printable` aplana uniones anidadas `((T|none)|T)`
+de esa inferencia, los literales centinela quedan exentos
+de la compuerta de presencia (el payload distingue), la
+guarda de mapas pasa pistas clave/valor a `emit_fits_h`
+(como la de listas) y el impresor del mensaje de guarda
+usa el tipo del binder en lecturas. `mapa_clave_real_none`
+pasa de honesto a paridad; casos nuevos en
+`TestExactCompareT0026` (nueve de claves de presencia) y
+`TestScalarPresenceT0027` (igualdad e inferencia con
+variables de presencia, guardas centinela rc 1). Queda solo
+el rc 2 de conversion de copia pareado -> plano (arriba).
+Suite 385 / 448 subtests y oracle 89/89 en verde.

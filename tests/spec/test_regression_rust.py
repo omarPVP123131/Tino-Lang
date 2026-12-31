@@ -1167,6 +1167,49 @@ class TestScalarPresenceT0027(RustBase):
             "    print(f() == none)\n"
             "    print(f() == 0)\n"
         ),
+        "lista_presencia_igualdad": (
+            "main(): none\n"
+            "    a: [Int | none] = [none, 2]\n"
+            "    b: [Int | none] = [none, 2]\n"
+            "    c: [Int | none] = [0, 2]\n"
+            "    print(a == b)\n"
+            "    print(a == c)\n"
+        ),
+        "lista_texto_none_variable": (
+            "main(): none\n"
+            "    k: Text | none = none\n"
+            "    xs: [Text | none] = [k, \"a\"]\n"
+            "    print(xs)\n"
+        ),
+        "mapa_valor_texto_none_variable": (
+            "main(): none\n"
+            "    k: Text | none = none\n"
+            "    m: [Text: Text | none] = [\"a\": k, \"b\": \"x\"]\n"
+            "    print(m)\n"
+        ),
+        "struct_campo_none_ausente": (
+            "P = (x: Int | none)\n"
+            "main(): none\n"
+            "    p = P(x: none)\n"
+            "    print(p.x)\n"
+            "    print(p.x == none)\n"
+            "    q = P(x: 0)\n"
+            "    print(q.x)\n"
+            "    print(q.x == none)\n"
+            "    print(q.x == 0)\n"
+        ),
+        "lista_texto_none_guarda": (
+            "main(): none\n"
+            "    a: [Text | none] = [none, \"x\"]\n"
+            "    ys: [Text] = a\n"
+            "    print(ys)\n"
+        ),
+        "mapa_texto_none_guarda": (
+            "main(): none\n"
+            "    a: [Text: Text | none] = [\"k\": none]\n"
+            "    m: [Text: Text] = a\n"
+            "    print(m)\n"
+        ),
     }
 
     def test_scalar_presence_parity(self):
@@ -3026,13 +3069,97 @@ class TestExactCompareT0026(RustBase):
             "    print(a == c)\n"
             "    print(a == a)\n"
         ),
-    }
-
-    HONEST = {
         "mapa_clave_real_none": (
             "main(): none\n"
             "    m: [Real | none: Int] = [none: 1, 0.0: 2]\n"
             "    print(m)\n"
+        ),
+        "mapa_clave_presencia_int": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"ausente\", 0: \"cero\"]\n"
+            "    print(m)\n"
+            "    print(m[0])\n"
+            "    k: Int | none = none\n"
+            "    print(m[k])\n"
+        ),
+        "mapa_clave_presencia_texto": (
+            "main(): none\n"
+            "    k: Text | none = none\n"
+            "    m: [Text | none: Int] = [k: 1, \"a\": 2]\n"
+            "    print(m)\n"
+            "    print(m[k])\n"
+            "    print(m[\"a\"])\n"
+        ),
+        "mapa_clave_presencia_bool": (
+            "main(): none\n"
+            "    m: [Bool | none: Int] = [none: 1, true: 2, false: 3]\n"
+            "    print(m)\n"
+            "    print(m[false])\n"
+        ),
+        "mapa_clave_presencia_reemplazo": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"a\", 0: \"b\", none: \"c\"]\n"
+            "    print(m)\n"
+            "    print(m[0])\n"
+        ),
+        "mapa_clave_presencia_asignacion": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"ausente\", 0: \"cero\"]\n"
+            "    m[0] = \"w\"\n"
+            "    print(m)\n"
+            "    k: Int | none = 0\n"
+            "    m[k] = \"v\"\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_presencia_each": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"ausente\", 0: \"cero\"]\n"
+            "    each k in m\n"
+            "        print(k)\n"
+            "        print(m[k])\n"
+        ),
+        "mapa_clave_presencia_igualdad": (
+            "main(): none\n"
+            "    a: [Int | none: Text] = [none: \"x\", 0: \"y\"]\n"
+            "    b: [Int | none: Text] = [0: \"y\", none: \"x\"]\n"
+            "    c: [Int | none: Text] = [0: \"x\", none: \"y\"]\n"
+            "    print(a == b)\n"
+            "    print(a == c)\n"
+        ),
+        "mapa_clave_presencia_valor_real": (
+            "main(): none\n"
+            "    m: [Int | none: Real] = [none: 1.5, 0: 2]\n"
+            "    print(m)\n"
+            "    print(m[0])\n"
+        ),
+        "mapa_clave_union_none": (
+            "main(): none\n"
+            "    m: [Int | Real | none: Text] = [none: \"a\", 0.0: \"b\", 0: \"c\", 2: \"d\"]\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_presencia_struct": (
+            "P = (m: [Int | none: Text])\n"
+            "main(): none\n"
+            "    p = P(m: [none: \"a\", 0: \"b\"])\n"
+            "    k: Int | none = none\n"
+            "    p.m[k] = \"z\"\n"
+            "    print(p)\n"
+            "    print(p.m[0])\n"
+        ),
+    }
+
+    HONEST = {
+        "mapa_copia_presencia_a_plano": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"a\", 0: \"b\"]\n"
+            "    n: [Int: Text] = m\n"
+            "    print(n)\n"
+        ),
+        "lista_copia_presencia_a_plano": (
+            "main(): none\n"
+            "    xs: [Int | none] = [none, 2]\n"
+            "    ys: [Int] = xs\n"
+            "    print(ys)\n"
         ),
     }
 

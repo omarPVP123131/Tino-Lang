@@ -522,6 +522,40 @@ fn merged_map_sig_c(t: &Ty, aliases: &Aliases) -> Option<(Ty, Ty)> {
 }
 
 /// `T or none` en la raiz de la union (espejo de codegen).
+fn union_none_other_flat_c(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    fn members(
+        t: &Ty,
+        aliases: &Aliases,
+        hn: &mut bool,
+        out: &mut Vec<Ty>,
+        d: usize,
+    ) {
+        if d > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                members(&a, aliases, hn, out, d + 1);
+                members(&b, aliases, hn, out, d + 1);
+            }
+            Ty::Where { base, .. } => members(&base, aliases, hn, out, d + 1),
+            Ty::None_ => *hn = true,
+            other => {
+                if !out.iter().any(|x| x == &other) {
+                    out.push(other);
+                }
+            }
+        }
+    }
+    let (mut hn, mut out) = (false, Vec::new());
+    members(t, aliases, &mut hn, &mut out, 0);
+    if hn && out.len() == 1 {
+        Some(out[0].clone())
+    } else {
+        None
+    }
+}
+
 fn union_none_other_c<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
     if matches!(a, Ty::None_) {
         Some(b)
@@ -554,6 +588,34 @@ fn numeric_real_c(t: &Ty, aliases: &Aliases) -> bool {
     walk(t, aliases, &mut hr) && hr
 }
 
+/// ¿La clave admite `none` con otro miembro no-`none`? (clave de
+/// presencia: imprimible por su tag pareado, espejo de codegen)
+fn presence_key_ok_c(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(
+        t: &Ty,
+        aliases: &Aliases,
+        hn: &mut bool,
+        ho: &mut bool,
+        d: usize,
+    ) {
+        if d > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, hn, ho, d + 1);
+                walk(&b, aliases, hn, ho, d + 1);
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, hn, ho, d + 1),
+            Ty::None_ => *hn = true,
+            _ => *ho = true,
+        }
+    }
+    let (mut hn, mut ho) = (false, false);
+    walk(t, aliases, &mut hn, &mut ho, 0);
+    hn && ho
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -571,7 +633,9 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
             // rc 2 (residual 9); espejo de codegen
             printable_arg(&k, aliases)
                 && printable_arg(&v, aliases)
-                && !(numeric_real_c(&k, aliases) && has_none(&k, aliases))
+                && !(numeric_real_c(&k, aliases)
+                    && has_none(&k, aliases)
+                    && !presence_key_ok_c(&k, aliases))
         }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
         // Espejo del brazo Union de `printable` en codegen (T-0029):
@@ -582,6 +646,9 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Union(a, b) => {
             if let Some(o) = union_none_other_c(&a, &b) {
                 printable_arg(o, aliases)
+            } else if let Some(o) = union_none_other_flat_c(t, aliases) {
+                // ((T | none) | T): un solo miembro no-none
+                printable_arg(&o, aliases)
             } else {
                 numeric_members_ok(t, aliases)
                     || union_list_elem_ok(t, aliases)
@@ -1284,7 +1351,8 @@ impl<'a> Checker<'a> {
                 }
                 let mut types = Vec::new();
                 for x in elems {
-                    types.push(self.check_expr(x, env, statics)?);
+                    self.check_expr(x, env, statics)?;
+                    types.push(self.lit_elem_ty(x, env));
                 }
                 for (x, t) in elems.iter().zip(types.iter()) {
                     if is_linear_type(t, self.aliases) {
@@ -1328,8 +1396,10 @@ impl<'a> Checker<'a> {
                 let mut kt: Option<Ty> = None;
                 let mut vt: Option<Ty> = None;
                 for (kx, vx) in pairs {
-                    let tk = self.check_expr(kx, env, statics)?;
-                    let tv = self.check_expr(vx, env, statics)?;
+                    self.check_expr(kx, env, statics)?;
+                    self.check_expr(vx, env, statics)?;
+                    let tk = self.lit_elem_ty(kx, env);
+                    let tv = self.lit_elem_ty(vx, env);
                     if is_linear_type(&tk, self.aliases)
                         || is_linear_type(&tv, self.aliases)
                     {
@@ -4928,6 +4998,20 @@ impl<'a> Checker<'a> {
     /// Tipo declarado efectivo de una cadena de lecturas (raiz
     /// variable con tipo declarado, indexaciones y campos): para
     /// la imprimibilidad, espejo del `eff_ty` de codegen.
+    /// Tipo de un elemento/clave/valor de literal para la
+    /// inferencia: en lecturas (variable, indice, campo) manda el
+    /// tipo declarado crudo, no el ensanchado del entorno
+    /// (`widen` convierte el `none` de `T | none` en `Int` y
+    /// borraba la presencia de la clave de un mapa literal).
+    fn lit_elem_ty(&self, x: &Node, env: &Scope) -> Ty {
+        match &x.kind {
+            Kind::Var(_)
+            | Kind::Index { .. }
+            | Kind::Field { .. } => self.eff_decl_ty(x, env),
+            _ => x.ty(),
+        }
+    }
+
     fn eff_decl_ty(&self, n: &Node, env: &Scope) -> Ty {
         match &n.kind {
             Kind::Var(nm) => env
