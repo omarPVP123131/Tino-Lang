@@ -674,6 +674,11 @@ impl Asm {
 struct Ctx {
     upto: usize,
     in_pred: bool,
+    /// dentro de un literal con guarda (contexto Check): los
+    /// literales anidados heredan el chequeo por elemento
+    /// (residual f1); los literales inferidos planos de
+    /// `force_flat_literal` no lo activan
+    in_guard_lit: bool,
     /// bucles activos: (etiqueta de salida, etiqueta de continuacion)
     loops: Vec<(String, String)>,
     /// epilogo de la funcion actual (para 'return')
@@ -2991,6 +2996,7 @@ pub fn compile(
     let mut ctx = Ctx {
         upto: 0,
         in_pred: false,
+        in_guard_lit: false,
         loops: Vec::new(),
         epilogue: None,
         user_print: checked.user_print,
@@ -4644,6 +4650,46 @@ impl Asm {
                         }
                     }
                 }
+                // Forma `Real` que el layout destino borraria:
+                // si un elemento puede traer bits flotantes
+                // (tipo estatico Real o union con Real, tambien
+                // dentro de un contenedor) y el elemento destino
+                // no va pareado, la guarda del nodo caminaria el
+                // heap sin tags y un 0.0 colaria como entero por
+                // rango (salida falsa). En ese caso cada elemento
+                // se chequea con su tag verdadero antes de
+                // guardarlo (abajo); al fallar se arma una lista
+                // pareada temporal con la forma del origen para
+                // el mensaje, y la guarda del nodo ya no corre.
+                let dest_elem_ty: Option<Ty> =
+                    match resolve(&e.ty(), aliases) {
+                        Ty::List(et, ..) => Some((*et).clone()),
+                        _ => None,
+                    };
+                let src_is_list = matches!(
+                    resolve(&e.src_ty_or_ty(), aliases),
+                    Ty::List(..)
+                );
+                let parent_checked = ctx.in_guard_lit;
+                let check_elems = !paired
+                    && src_is_list
+                    && (parent_checked || e.guard.borrow().is_some())
+                    && dest_elem_ty
+                        .as_ref()
+                        .map_or(false, |et| !elem_paired(et, aliases))
+                    && elems.iter().any(|x| {
+                        Self::real_bearing(&x.src_ty_or_ty(), aliases, 0)
+                            || Self::real_bearing(&x.ty(), aliases, 0)
+                            || Self::real_bearing(
+                                &eff_ty(x, frame, aliases),
+                                aliases,
+                                0,
+                            )
+                    });
+                let saved_in_guard_lit = ctx.in_guard_lit;
+                if e.guard.borrow().is_some() {
+                    ctx.in_guard_lit = true;
+                }
                 let stride: i64 = if paired { 16 } else { 8 };
                 let n = elems.len() as i64;
                 heap_alloc(self, 8 + stride * n);
@@ -4651,7 +4697,92 @@ impl Asm {
                 self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
                 self.b.extend(&n.to_le_bytes());
                 self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
-                if n > 0 {
+                if n > 0 && check_elems {
+                    self.b.extend(&[0x51]); // push rcx = dst
+                    for x in elems.iter() {
+                        self.emit(x, frame, ctx, aliases)?;
+                        self.pop_rax(); // valor
+                        self.emit_tag_for(x, frame, aliases); // rcx = tag
+                        self.b.extend(&[0x50]); // push rax = valor
+                        self.b.extend(&[0x51]); // push rcx = tag
+                    }
+                    // pila: dst, v0,t0, ..., vn-1,tn-1 (tag arriba);
+                    // elemento i: tag@[rsp+16*(n-1-i)], valor@+8;
+                    // dst@[rsp+16n]
+                    let fail_l = self.label();
+                    let ok_l = self.label();
+                    let det = dest_elem_ty.clone().unwrap();
+                    for (i, x) in elems.iter().enumerate() {
+                        let d = (16 * (n - 1 - i as i64)) as i32;
+                        self.load_mem(Reg::Rax, Reg::Rsp, d + 8);
+                        self.load_mem(Reg::Rcx, Reg::Rsp, d);
+                        let hint = x.src_ty_or_ty();
+                        let lay = x.ty();
+                        self.emit_fits_h(
+                            Reg::Rax,
+                            &det,
+                            Some(&hint),
+                            Some(&lay),
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
+                        self.test_rax();
+                        self.jcc(4, &fail_l); // je: no pertenece
+                    }
+                    self.jmp(&ok_l);
+                    self.mark(&fail_l);
+                    // lista pareada temporal con la forma origen
+                    heap_alloc(self, 8 + 16 * n);
+                    self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
+                    self.b.extend(&n.to_le_bytes());
+                    self.b.extend(&[0x48, 0x89, 0x10]); // mov [rax], rdx
+                    for j in 0..n {
+                        let d = (16 * (n - 1 - j)) as i32;
+                        self.load_mem(Reg::Rcx, Reg::Rsp, d + 8);
+                        self.store_mem(
+                            Reg::Rax,
+                            Reg::Rcx,
+                            (8 + 16 * j) as i32,
+                        );
+                        self.load_mem(Reg::Rcx, Reg::Rsp, d);
+                        self.store_mem(
+                            Reg::Rax,
+                            Reg::Rcx,
+                            (16 + 16 * j) as i32,
+                        );
+                    }
+                    self.mov_r9_rax();
+                    let src_r = resolve(&e.src_ty_or_ty(), aliases);
+                    register_print_ty(self, &src_r, aliases);
+                    let printer = q_printer_for(&src_r, aliases);
+                    let dest_g = e
+                        .guard
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| e.ty());
+                    self.emit_dyn_fail(&printer, &dest_g, e.line, aliases);
+                    self.mark(&ok_l);
+                    for i in 0..n {
+                        let d = (16 * (n - 1 - i)) as i32;
+                        self.load_mem(Reg::Rax, Reg::Rsp, d + 8);
+                        self.load_mem(
+                            Reg::R10,
+                            Reg::Rsp,
+                            (16 * n) as i32,
+                        );
+                        self.store_mem(
+                            Reg::R10,
+                            Reg::Rax,
+                            (8 + 8 * i) as i32,
+                        );
+                    }
+                    self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, 16n
+                    self.b.extend(&((16 * n) as i32).to_le_bytes());
+                    self.b.extend(&[0x58]); // pop rax = dst
+                    // las guardas por elemento ya decidieron
+                    e.guard.replace(None);
+                } else if n > 0 {
                     self.b.extend(&[0x51]); // push rcx = dst
                     for (i, x) in elems.iter().enumerate() {
                         self.emit(x, frame, ctx, aliases)?;
@@ -4683,6 +4814,7 @@ impl Asm {
                 } else {
                     // dst ya esta en rax desde heap_alloc
                 }
+                ctx.in_guard_lit = saved_in_guard_lit;
                 // el valor queda en rax; el cierre de emit() lo empuja
             }
             Kind::Map { pairs } => {
@@ -4740,6 +4872,59 @@ impl Asm {
                         }
                     }
                 }
+                let parent_checked = ctx.in_guard_lit;
+                if !paired_k
+                    && (parent_checked || e.guard.borrow().is_some())
+                {
+                    // Clave con forma `Real` en un mapa de clave
+                    // simple: el espec la acepta (si es entera) y
+                    // la conserva al imprimir (`[0.0: 1]`); sin
+                    // ktag guardado la forma se pierde en
+                    // silencio: rc 2 honesto (residual f1).
+                    let key_risky = pairs.iter().any(|(k, _)| {
+                        Self::real_bearing(&k.src_ty_or_ty(), aliases, 0)
+                            || Self::real_bearing(&k.ty(), aliases, 0)
+                            || Self::real_bearing(
+                                &eff_ty(k, frame, aliases),
+                                aliases,
+                                0,
+                            )
+                    });
+                    if key_risky {
+                        return Err(unsupported(
+                            e,
+                            "Real-form keys in a map whose key type has no form tag are not compiled yet",
+                        ));
+                    }
+                }
+                // Valores con forma `Real` hacia un valor destino
+                // simple: como en las listas (ver el literal de
+                // lista), se chequean con su tag verdadero antes
+                // de insertar; al fallar, un mapa temporal en la
+                // forma origen alimenta el mensaje.
+                let dest_val_ty: Option<Ty> =
+                    match resolve(&e.ty(), aliases) {
+                        Ty::Map(_, vt, ..) => Some((*vt).clone()),
+                        _ => None,
+                    };
+                let src_is_map = matches!(
+                    resolve(&e.src_ty_or_ty(), aliases),
+                    Ty::Map(..)
+                );
+                let check_vals = !paired_v
+                    && src_is_map
+                    && dest_val_ty
+                        .as_ref()
+                        .map_or(false, |vt| !elem_paired(vt, aliases))
+                    && pairs.iter().any(|(_, v)| {
+                        Self::real_bearing(&v.src_ty_or_ty(), aliases, 0)
+                            || Self::real_bearing(&v.ty(), aliases, 0)
+                            || Self::real_bearing(
+                                &eff_ty(v, frame, aliases),
+                                aliases,
+                                0,
+                            )
+                    });
                 let setter = self.register_map_setter(
                     &kt, paired_v, paired_k, e, aliases,
                 )?;
@@ -4755,7 +4940,126 @@ impl Asm {
                 self.b.extend(&[0x48, 0xC7, 0x40, 0x08]); // mov qword [rax+8], imm32
                 self.b.extend(&(npair as i32).to_le_bytes());
                 self.b.extend(&[0x48, 0xC7, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00]);
-                if npair > 0 {
+                let saved_in_guard_lit = ctx.in_guard_lit;
+                if e.guard.borrow().is_some() {
+                    ctx.in_guard_lit = true;
+                }
+                if npair > 0 && check_vals {
+                    self.b.extend(&[0x50]); // push rax = dst
+                    for (k, v) in pairs.iter() {
+                        self.emit(k, frame, ctx, aliases)?;
+                        self.pop_rax(); // clave
+                        self.emit_tag_for(k, frame, aliases);
+                        self.b.extend(&[0x50]); // push rax = clave
+                        self.b.extend(&[0x51]); // push rcx = ktag
+                        self.emit(v, frame, ctx, aliases)?;
+                        self.pop_rax(); // valor
+                        self.emit_tag_for(v, frame, aliases);
+                        self.b.extend(&[0x50]); // push rax = valor
+                        self.b.extend(&[0x51]); // push rcx = vtag
+                    }
+                    // pila: dst, [k,kt,v,vt] por par (vt arriba);
+                    // par i: vt@[rsp+32*(m-1-i)], v@+8, kt@+16,
+                    // k@+24; dst@[rsp+32m]
+                    let fail_l = self.label();
+                    let ok_l = self.label();
+                    let dvt = dest_val_ty.clone().unwrap();
+                    for (i, (_, v)) in pairs.iter().enumerate() {
+                        let d = (32 * (npair - 1 - i as i64)) as i32;
+                        self.load_mem(Reg::Rax, Reg::Rsp, d + 8);
+                        self.load_mem(Reg::Rcx, Reg::Rsp, d);
+                        let hint = v.src_ty_or_ty();
+                        let lay = v.ty();
+                        self.emit_fits_h(
+                            Reg::Rax,
+                            &dvt,
+                            Some(&hint),
+                            Some(&lay),
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
+                        self.test_rax();
+                        self.jcc(4, &fail_l); // je: no pertenece
+                    }
+                    self.jmp(&ok_l);
+                    self.mark(&fail_l);
+                    // mapa temporal en la forma origen
+                    let src_r = resolve(&e.src_ty_or_ty(), aliases);
+                    let (skt, paired_v_s, paired_k_s) = match &src_r {
+                        Ty::Map(sk, _, ..) => (
+                            (**sk).clone(),
+                            map_paired(&src_r, aliases),
+                            map_key_paired(sk, aliases),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let setter_s = self.register_map_setter(
+                        &skt, paired_v_s, paired_k_s, e, aliases,
+                    )?;
+                    heap_alloc(
+                        self,
+                        24 + map_stride(paired_v_s, paired_k_s) * npair,
+                    );
+                    self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                    self.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+                    self.b.extend(&[0x48, 0xC7, 0x40, 0x08]);
+                    self.b.extend(&(npair as i32).to_le_bytes());
+                    self.b.extend(
+                        &[0x48, 0xC7, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00],
+                    );
+                    self.b.extend(&[0x50]); // push rax = temporal
+                    for i in 0..npair {
+                        // slots desplazados por el push temporal (+8)
+                        let d = (32 * (npair - 1 - i)) as i32 + 8;
+                        self.load_mem(Reg::Rdi, Reg::Rsp, 0);
+                        self.load_mem(Reg::Rsi, Reg::Rsp, d + 24);
+                        self.load_mem(Reg::Rdx, Reg::Rsp, d + 8);
+                        if paired_v_s {
+                            self.load_mem(Reg::Rcx, Reg::Rsp, d);
+                        }
+                        if paired_k_s {
+                            self.load_mem(Reg::R8, Reg::Rsp, d + 16);
+                        }
+                        self.call(&setter_s);
+                        self.b.extend(&[0x48, 0x89, 0x04, 0x24]); // [rsp]=rax
+                    }
+                    self.pop_rax();
+                    self.mov_r9_rax();
+                    register_print_ty(self, &src_r, aliases);
+                    let printer = q_printer_for(&src_r, aliases);
+                    let dest_g = e
+                        .guard
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| e.ty());
+                    self.emit_dyn_fail(&printer, &dest_g, e.line, aliases);
+                    self.mark(&ok_l);
+                    for i in 0..npair {
+                        let d = (32 * (npair - 1 - i)) as i32;
+                        self.load_mem(
+                            Reg::Rdi,
+                            Reg::Rsp,
+                            (32 * npair) as i32,
+                        );
+                        self.load_mem(Reg::Rsi, Reg::Rsp, d + 24);
+                        self.load_mem(Reg::Rdx, Reg::Rsp, d + 8);
+                        if paired_k {
+                            self.load_mem(Reg::R8, Reg::Rsp, d + 16);
+                        }
+                        self.call(&setter);
+                        self.store_mem(
+                            Reg::Rsp,
+                            Reg::Rax,
+                            (32 * npair) as i32,
+                        );
+                    }
+                    self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, 32m
+                    self.b.extend(&((32 * npair) as i32).to_le_bytes());
+                    self.b.extend(&[0x58]); // pop rax = dst
+                    // las guardas por valor ya decidieron
+                    e.guard.replace(None);
+                } else if npair > 0 {
                     self.b.extend(&[0x50]); // push rax = dst
                     for (k, v) in pairs.iter() {
                         self.emit(k, frame, ctx, aliases)?;
@@ -4818,6 +5122,7 @@ impl Asm {
                     }
                     self.b.extend(&[0x58]); // pop rax = dst
                 }
+                ctx.in_guard_lit = saved_in_guard_lit;
                 // el valor queda en rax; el cierre de emit() lo empuja
             }
             Kind::Call { f, args } => {
@@ -8492,6 +8797,78 @@ impl Asm {
                     && Self::ty_admits_none(&b, aliases)
             }
             Ty::Where { base, .. } => Self::ty_admits_none(&base, aliases),
+            _ => false,
+        }
+    }
+
+    /// Mensaje dinamico de guarda fallida: r9 = valor a
+    /// renderizar con `printer`; escribe
+    /// `error: value <v> does not fit <dest> (line N)` en
+    /// stderr y sale con 1. Espejo del epilogo de `emit`
+    /// (dup2 de stderr sobre stdout para las impresoras).
+    fn emit_dyn_fail(
+        &mut self,
+        printer: &str,
+        dest: &Ty,
+        line: usize,
+        aliases: &Aliases,
+    ) {
+        let pre = self.str_blob(b"error: value ".to_vec());
+        self.mov_rsi_label(&pre);
+        self.mov_edx(13);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+        self.b.extend(&[0x41, 0x55]); // push r13
+        self.mov_edi(1);
+        self.mov_eax(32); // dup(1)
+        self.syscall();
+        self.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax
+        self.mov_edi(2);
+        self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+        self.mov_eax(33); // dup2(2, 1)
+        self.syscall();
+        self.mov_rr(Reg::Rdi, Reg::R9);
+        self.call(printer);
+        self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+        self.b.extend(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+        self.mov_eax(33); // dup2(r13, 1)
+        self.syscall();
+        self.b.extend(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+        self.mov_eax(3); // close(r13)
+        self.syscall();
+        self.b.extend(&[0x41, 0x5D]); // pop r13
+        let suf = format!(
+            " does not fit {} (line {})\n",
+            tino_syntax::types::render(dest, aliases, true),
+            line
+        );
+        let sufl = self.str_blob(suf.clone().into_bytes());
+        self.mov_rsi_label(&sufl);
+        self.mov_edx(suf.len() as i32);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+        self.mov_edi(1);
+        self.mov_eax(60); // exit(1)
+        self.syscall();
+    }
+
+    /// ¿El tipo puede portar la forma flotante de un `Real`
+    /// (exacto o union numerica con `Real`), tambien anidada en
+    /// un contenedor? Acotado en profundidad.
+    fn real_bearing(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 3 {
+            return false;
+        }
+        if is_exact_real(t, aliases) || numeric_union_real(t, aliases) {
+            return true;
+        }
+        match resolve(t, aliases) {
+            Ty::List(et, ..) => Self::real_bearing(&et, aliases, depth + 1),
+            Ty::Map(_, vt, ..) => {
+                Self::real_bearing(&vt, aliases, depth + 1)
+            }
             _ => false,
         }
     }

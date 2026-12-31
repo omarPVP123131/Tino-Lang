@@ -58,7 +58,11 @@ limitación declarada y el cambio de semántica numérica.
 - [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
   la presencia en claves de mapa y en contenedores centinela
   quedó cerrada (residual 9, salvo la conversión de copia
-  pareado -> plano, rc 2 honesto; ver ticket). Los payloads
+  pareado -> plano, rc 2 honesto; ver ticket). La forma `Real`
+  de elementos/valores en literales hacia contenedores planos
+  quedó cerrada (residual f1, guardas por elemento en el
+  build); las claves `Real` hacia clave simple son rc 2
+  honesto. Los payloads
   de canal etiquetados (residual 2) y las claves de mapa con
   forma `Real` (residual 3) quedaron cerrados.
 

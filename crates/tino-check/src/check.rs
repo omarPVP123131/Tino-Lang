@@ -4620,12 +4620,30 @@ impl<'a> Checker<'a> {
             }
             Kind::Map { pairs } => {
                 let rt = resolve(dest, self.aliases);
-                if let Ty::Map(_, vt, ..) = &rt {
+                if let Ty::Map(kt, vt, ..) = &rt {
                     if node.src_ty.borrow().is_none() {
                         let orig = node.ty.borrow().clone();
                         node.src_ty.replace(orig);
                     }
                     node.ty.replace(Some(dest.clone()));
+                    // Clave con forma `Real` hacia una clave
+                    // destino simple: el espec la acepta (si es
+                    // entera) y la conserva al imprimir; sin ktag
+                    // la forma se perderia en silencio. La guarda
+                    // marca el contexto Check para que el codegen
+                    // la rechace honesto (rc 2) al construir.
+                    let kt = (**kt).clone();
+                    if !Self::is_paired_elem_ty(&kt, self.aliases)
+                        && node.guard.borrow().is_none()
+                        && pairs.iter().any(|(k, _)| {
+                            Self::key_may_carry_real_form(
+                                &k.ty(),
+                                self.aliases,
+                            )
+                        })
+                    {
+                        node.guard.replace(Some(dest.clone()));
+                    }
                     let vt = (**vt).clone();
                     for (_, v) in pairs {
                         self.retype_to(v, &vt);
@@ -4955,6 +4973,17 @@ impl<'a> Checker<'a> {
         let (mut hr, mut hn, mut hb) = (false, false, false);
         Self::paired_flags(t, aliases, &mut num_ok, &mut pres_ok, &mut hr, &mut hn, &mut hb);
         (num_ok, pres_ok, hr, hn, hb)
+    }
+
+    /// ¿El tipo estatico puede portar la forma flotante de un
+    /// `Real` (exacto o union numerica con Real, sin `none`)?
+    fn key_may_carry_real_form(t: &Ty, aliases: &Aliases) -> bool {
+        if Self::is_exact_real_ty(t, aliases) {
+            return true;
+        }
+        let (num_ok, _, has_real, has_none, _) =
+            Self::paired_collect(t, aliases);
+        num_ok && has_real && !has_none
     }
 
     /// Elemento/campo que viaja pareado (payload, tag): `Real`

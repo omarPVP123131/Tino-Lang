@@ -585,3 +585,46 @@ pasa de honesto a paridad; casos nuevos en
 variables de presencia, guardas centinela rc 1). Queda solo
 el rc 2 de conversion de copia pareado -> plano (arriba).
 Suite 385 / 448 subtests y oracle 89/89 en verde.
+
+### Avance: forma Real en literales hacia contenedores planos (residual f1, 2026-12-31)
+
+Cerrado el hueco de salida falsa en literales de lista/mapa
+construidos con el layout del destino: un elemento `Real` de
+variable/parametro hacia `[Int]` (o `[Bool]`/`[Text]`, o valor
+de mapa) colaba como entero cuando sus bits eran 0 (`[0.0]` ->
+`[0]` rc 0; el espec rechaza rc 1). El build re-etiquetado
+borraba el tag y la guarda caminaba el heap sin tags
+discriminando por rango. Ahora, si el destino no va pareado
+y algun elemento puede portar forma flotante (tipo estatico
+`Real` o union con `Real`, tambien anidado en un contenedor)
+en contexto Check (guarda propia o heredada de un literal
+ancestro; los literales inferidos planos de
+`force_flat_literal` no heredan), el build evalua los
+elementos a slots (valor, tag), chequea cada uno con
+`emit_fits_h` y su tag verdadero y recien entonces guarda en
+el layout destino; al fallar arma un temporal pareado en la
+forma origen para el mensaje exacto (`emit_dyn_fail`, espejo
+del epilogo de guardas). La guarda del nodo se retira (los
+chequeos por elemento ya decidieron; de paso un entero
+>= 2^53 de una union `Int | Real` ya no es rechazado por
+rango).
+
+Las claves con forma `Real` hacia clave simple siguen el
+rc 2 honesto de la familia de copiado: el espec acepta la
+clave flotante entera y la conserva al imprimir
+(`[0.0: 1]`), y sin ktag no hay representacion fiel en el
+layout plano. El checker marca el literal con la guarda del
+destino en `retype_to` (solo alli hay contexto Check; sin
+ella el literal constante no lleva guarda) y el codegen
+rechaza en el build.
+
+Quedan aceptados y documentados: la forma impresa de un
+flotante en lista `[0..10]` (el impresor de rango discrimina
+por rango de bits: `[0.0]` imprime `[0]`; familia de la
+limitacion T-0002), el mensaje de guardas anidadas atribuido
+al literal interno (`[0.0]`/`[Int]` frente a
+`[[0.0]]`/`[[Int]]` del espec; rc 1 en ambos) y el render
+`none` en la asignacion por indice con clave `Real`
+(rc 1 en ambos). Casos nuevos en `TestExactCompareT0026`
+(once de paridad, dos honestos de clave). Suite
+385 / 479 subtests y oracle 89/89 en verde.

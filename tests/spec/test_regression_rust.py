@@ -2575,7 +2575,7 @@ class TestExactCompareT0026(RustBase):
     con Real sin none) tambien viajan con tag en la entrada
     (paso 16/24/32 segun pareados de valor y clave): la igualdad
     es entre formas y el reemplazo conserva la forma de la
-    primera insercion. La presencia en claves sigue rc 2."""
+    primera insercion. La presencia en claves y las claves con forma `Real`\n    hacia clave simple siguen rc 2 (residual f1)."""
 
     PARITY = {
         "orden_var_entero": (
@@ -3146,9 +3146,100 @@ class TestExactCompareT0026(RustBase):
             "    print(p)\n"
             "    print(p.m[0])\n"
         ),
+        "lista_real_param_cero": (
+            "f(k: Real): none\n"
+            "    xs: [Int] = [k]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
+        "lista_real_param_dos": (
+            "f(k: Real): none\n"
+            "    xs: [Int] = [k]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(2.0)\n"
+        ),
+        "lista_union_real_cero": (
+            "f(k: Int | Real): none\n"
+            "    xs: [Int] = [k, 7]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
+        "lista_union_entera_pasa": (
+            "f(k: Int | Real): none\n"
+            "    xs: [Int] = [k, 7]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(3)\n"
+        ),
+        "lista_real_a_bool": (
+            "f(k: Real): none\n"
+            "    xs: [Bool] = [k]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
+        "lista_real_a_texto": (
+            "f(k: Real): none\n"
+            "    xs: [Text] = [k]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(2.0)\n"
+        ),
+        "mapa_valor_real_param": (
+            "f(k: Real): none\n"
+            "    m: [Text: Int] = [\"a\": k]\n"
+            "    print(m)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
+        "mapa_valor_real_param2": (
+            "f(k: Real): none\n"
+            "    m: [Text: Int] = [\"a\": k]\n"
+            "    print(m)\n"
+            "main(): none\n"
+            "    f(2.0)\n"
+        ),
+        "lista_real_local_funcion": (
+            "g(x: Real): Real\n"
+            "    return(x)\n"
+            "f(k: Real): none\n"
+            "    y: Real = g(k)\n"
+            "    xs: [Int] = [y]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
+        "lista_anidada_lista_real": (
+            "main(): none\n"
+            "    ys: [Real] = [0.0]\n"
+            "    xs: [[Int]] = [ys]\n"
+            "    print(xs)\n"
+        ),
+        "lista_entero_grande_union": (
+            "f(k: Int | Real): none\n"
+            "    xs: [Int] = [k]\n"
+            "    print(xs)\n"
+            "main(): none\n"
+            "    f(9007199254740993)\n"
+        ),
     }
 
     HONEST = {
+        "mapa_clave_real_literal": (
+            "main(): none\n"
+            "    m: [Int: Int] = [0.0: 1]\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_real_param": (
+            "f(k: Real): none\n"
+            "    m: [Int: Int] = [k: 1]\n"
+            "    print(m)\n"
+            "main(): none\n"
+            "    f(0.0)\n"
+        ),
         "mapa_copia_presencia_a_plano": (
             "main(): none\n"
             "    m: [Int | none: Text] = [none: \"a\", 0: \"b\"]\n"
