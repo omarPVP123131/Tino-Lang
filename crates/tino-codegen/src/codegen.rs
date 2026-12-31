@@ -197,6 +197,8 @@ struct Asm {
     atom_map: HashMap<String, i32>,
     atom_slots: Vec<Option<String>>,
     user_funcs: std::collections::HashSet<String>,
+    /// T-0026 fase 1: tipos de parametro por funcion definida
+    fn_param_tys: HashMap<String, Vec<Ty>>,
     str_n: usize,
     lbl_n: usize,
     list_printers: Vec<(String, Ty)>,
@@ -232,6 +234,7 @@ impl Asm {
             atom_map: HashMap::new(),
             atom_slots: Vec::new(),
             user_funcs: std::collections::HashSet::new(),
+            fn_param_tys: HashMap::new(),
             str_n: 0,
             lbl_n: 0,
             list_printers: Vec::new(),
@@ -345,7 +348,7 @@ impl Asm {
     /// que ya esta en rax: forma estatica si se demuestra; si no, el
     /// tag de la variable origen; si no, la discriminacion por rango
     /// heredada (transicion hasta etiquetar parametros y retornos).
-    fn emit_tag_for(&mut self, init: &Node, frame: &Frame, _aliases: &Aliases) {
+    fn emit_tag_for(&mut self, init: &Node, frame: &Frame, aliases: &Aliases) {
         match form_of(init, frame) {
             NumForm::Float => {
                 self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
@@ -356,6 +359,8 @@ impl Asm {
             NumForm::Unknown => {
                 if let Some(toff) = var_tag_slot(init, frame) {
                     self.load_rbp(toff, Reg::Rcx);
+                } else if rcx_tagged(init, aliases) {
+                    // el tag ya viene en rcx tras emitir (fase 1)
                 } else {
                     let int_l = self.label();
                     let done_l = self.label();
@@ -556,6 +561,9 @@ struct Ctx {
     /// coercion Int -> Real pendiente: (puntero al nodo destino,
     /// tipo destino); pila porque los sitios se anidan
     expect: Vec<(usize, Ty)>,
+    /// T-0026 fase 1: la funcion actual devuelve `Real` etiquetado
+    /// (el tag de retorno viaja en rcx)
+    ret_tagged: bool,
 }
 
 /// Marco de una funcion (o del fragmento): temporales + tamanio.
@@ -578,6 +586,8 @@ pub struct Frame {
     /// T-0026 fase 1: slot de tag de forma junto al payload, por
     /// variable local `Real` (payload -> tag).
     tag_slots: HashMap<i32, i32>,
+    /// T-0026 fase 1: (payload, tag) de cada parametro, en orden.
+    params: Vec<(i32, Option<i32>)>,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -595,6 +605,7 @@ struct Binder {
     ctor_names: HashMap<i32, String>,
     forms: HashMap<i32, NumForm>,
     tag_slots: HashMap<i32, i32>,
+    params: Vec<(i32, Option<i32>)>,
     aliases: Aliases,
 }
 
@@ -607,6 +618,7 @@ impl Binder {
             ctor_names: HashMap::new(),
             forms: seed,
             tag_slots: HashMap::new(),
+            params: Vec::new(),
             aliases,
         }
     }
@@ -616,6 +628,28 @@ impl Binder {
         self.scopes.last_mut().unwrap().insert(name.to_string(), b);
         b
     }
+    /// Asigna un parametro; si su tipo es `Real` lleva tag detras
+    /// del payload y queda registrado en `params`/`tag_slots`.
+    fn alloc_param(&mut self, name: &str, tagged: bool) -> Binding {
+        let payload = self.alloc(name);
+        let toff = if tagged {
+            match self.alloc(&format!("\0tag\0{name}")) {
+                Binding::Slot(o) => Some(o),
+                Binding::Cap(_) => None,
+            }
+        } else {
+            None
+        };
+        if let (Binding::Slot(poff), Some(toff)) = (payload, toff) {
+            self.tag_slots.insert(poff, toff);
+        }
+        self.params.push(match payload {
+            Binding::Slot(o) => (o, toff),
+            Binding::Cap(_) => (-1, toff),
+        });
+        payload
+    }
+
     fn lookup(&self, name: &str) -> Option<Binding> {
         for sc in self.scopes.iter().rev() {
             if let Some(b) = sc.get(name) {
@@ -644,6 +678,7 @@ impl Binder {
             ctor_names: std::mem::take(&mut self.ctor_names),
             forms: std::mem::take(&mut self.forms),
             tag_slots: std::mem::take(&mut self.tag_slots),
+            params: std::mem::take(&mut self.params),
         }
     }
 }
@@ -1836,8 +1871,12 @@ pub fn compile(
         top_frame = b.finish(0);
     }
     for item in &checked.items {
-        if let tino_syntax::parser::Item::Fundef { name, .. } = item {
+        if let tino_syntax::parser::Item::Fundef { name, params, .. } = item {
             a.user_funcs.insert(name.clone());
+            a.fn_param_tys.insert(
+                name.clone(),
+                params.iter().map(|pr| pr.ty.clone()).collect(),
+            );
         }
     }
     let needs_sched = {
@@ -1885,6 +1924,7 @@ pub fn compile(
         epilogue: None,
         user_print: checked.user_print,
         expect: Vec::new(),
+        ret_tagged: false,
     };
     a.b.push(0x55); // push rbp
     a.b.extend(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
@@ -1947,10 +1987,12 @@ pub fn compile(
             a.mark(&format!("f_{name}"));
             prologue(&mut a, frame.frame);
             if let tino_syntax::parser::Item::Fundef { params, .. } = item {
-                copy_args(&mut a, params.len());
+                copy_args(&mut a, params, &frame);
             }
             let ret_l = a.label();
             let save_ep = ctx.epilogue.replace(ret_l.clone());
+            let save_ret_tagged = ctx.ret_tagged;
+            ctx.ret_tagged = fundef_ret_tagged(item, aliases);
             let save_loops = std::mem::take(&mut ctx.loops);
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
@@ -1959,15 +2001,18 @@ pub fn compile(
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
                 if is_aggregate(&e.ty(), aliases) {
                     a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                } else if ctx.ret_tagged {
+                    a.emit_tag_for(e, &frame, aliases);
                 }
             }
             a.mark(&ret_l);
             if let tino_syntax::parser::Item::Fundef { params, .. } = item {
-                emit_writeback(&mut a, params);
+                emit_writeback(&mut a, params, &frame);
             }
             a.b.push(0xC9); // leave
             a.b.push(0xC3); // ret
             ctx.epilogue = save_ep;
+            ctx.ret_tagged = save_ret_tagged;
             ctx.loops = save_loops;
         }
     }
@@ -1984,10 +2029,12 @@ pub fn compile(
         a.store_rbp(frame.clos, Reg::R10);
         let node: &Node = unsafe { &**ptr };
         if let Kind::Fnlit { params, .. } = &node.kind {
-            copy_args(&mut a, params.len());
+            copy_args(&mut a, params, &frame);
         }
         let ret_l = a.label();
         let save_ep = ctx.epilogue.replace(ret_l.clone());
+        let save_ret_tagged = ctx.ret_tagged;
+        ctx.ret_tagged = fnlit_ret_tagged(node, aliases);
         if let Kind::Fnlit { body, .. } = &node.kind {
             for st in body.iter() {
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
@@ -1995,16 +2042,19 @@ pub fn compile(
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
                 if is_aggregate(&e.ty(), aliases) {
                     a.emit_copy(&e.ty(), &frame, &mut ctx, aliases)?;
+                } else if ctx.ret_tagged {
+                    a.emit_tag_for(e, &frame, aliases);
                 }
             }
         }
         a.mark(&ret_l);
         if let Kind::Fnlit { params, .. } = &node.kind {
-            emit_writeback(&mut a, params);
+            emit_writeback(&mut a, params, &frame);
         }
         a.b.push(0xC9); // leave
         a.b.push(0xC3); // ret
         ctx.epilogue = save_ep;
+        ctx.ret_tagged = save_ret_tagged;
     }
 
     if needs_sched && !checked.has_main {
@@ -2178,31 +2228,57 @@ pub fn compile(
 
 /// Copia los argumentos entrantes ([rbp+16+8*(n-1-i)]) a sus slots
 /// locales (-120-8i: los params se asignan primero en el binder).
-fn copy_args(a: &mut Asm, nparams: usize) {
-    for i in 0..nparams {
-        let src = 16 + 8 * ((nparams - 1 - i) as i32);
-        if (-128..=127).contains(&src) {
-            a.b.extend(&[0x48, 0x8B, 0x45, src as u8]); // mov rax,[rbp+d8]
-        } else {
-            a.b.extend(&[0x48, 0x8B, 0x85]);
-            a.b.extend(&src.to_le_bytes());
+fn copy_args(a: &mut Asm, params: &[tino_syntax::parser::Param], frame: &Frame) {
+    // La pila de entrada trae un item por argumento y uno mas (el
+    // tag, encima del payload) por parametro `Real` (fase 1).
+    let items = |from: usize| -> i32 {
+        frame.params[from..]
+            .iter()
+            .map(|pp| if pp.1.is_some() { 2 } else { 1 })
+            .sum()
+    };
+    for (i, _p) in params.iter().enumerate() {
+        let (poff, toff) = match frame.params.get(i) {
+            Some(pp) => *pp,
+            None => continue,
+        };
+        let after = items(i + 1) + if toff.is_some() { 1 } else { 0 };
+        let src = 16 + 8 * after;
+        a.load_rbp(src, Reg::Rax);
+        a.store_rbp(poff, Reg::Rax);
+        if let Some(toff) = toff {
+            a.load_rbp(src - 8, Reg::Rax);
+            a.store_rbp(toff, Reg::Rax);
         }
-        a.store_rbp(-120 - 8 * i as i32, Reg::Rax);
     }
 }
 
 /// Escritura de regreso de los parametros 'change' (RFC 0004, 4): si la
 /// llamada concedio un puntero (≠ 0), el valor actual del slot vuelve al
 /// almacenamiento del llamador. Se emite en el epilogo de cada funcion.
-fn emit_writeback(a: &mut Asm, params: &[tino_syntax::parser::Param]) {
-    let np = params.len() as i32;
+fn emit_writeback(
+    a: &mut Asm,
+    params: &[tino_syntax::parser::Param],
+    frame: &Frame,
+) {
+    // Los punteros change viven tras la region de valores (un item
+    // por argumento, dos si el parametro es `Real` etiquetado).
+    let total: i32 = frame
+        .params
+        .iter()
+        .map(|pp| if pp.1.is_some() { 2 } else { 1 })
+        .sum();
     let mut j: i32 = 0;
     for (i, p) in params.iter().enumerate() {
         if !p.change {
             continue;
         }
-        let slot = -120 - 8 * i as i32;
-        let disp = 16 + 8 * np + 8 * j;
+        let (slot, _toff) = frame
+            .params
+            .get(i)
+            .copied()
+            .unwrap_or((-120 - 8 * i as i32, None));
+        let disp = 16 + 8 * total + 8 * j;
         a.b.push(0x50); // push rax (valor de retorno)
         a.b.extend(&[0x48, 0x8B, 0x85]); // mov rax, [rbp+disp] (puntero)
         a.b.extend(&disp.to_le_bytes());
@@ -2212,6 +2288,9 @@ fn emit_writeback(a: &mut Asm, params: &[tino_syntax::parser::Param]) {
         a.b.extend(&[0x48, 0x8B, 0x8D]); // mov rcx, [rbp+slot]
         a.b.extend(&slot.to_le_bytes());
         a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+        // El tag de forma no se escribe de vuelta: una vista change
+        // puede ser un campo heap o una celda de captura, sin slot
+        // de tag adyacente garantizado (fase de contenedores).
         a.mark(&lbl);
         a.b.push(0x58); // pop rax
         j += 1;
@@ -2399,7 +2478,8 @@ fn bind_body_once(
 ) -> Frame {
     let mut b = Binder::new(seed, aliases.clone());
     for pr in params {
-        b.alloc(&pr.name);
+        let tagged = is_real_ty(&pr.ty, aliases);
+        b.alloc_param(&pr.name, tagged);
     }
     bind_block(body, &mut b);
     b.finish(0)
@@ -2436,6 +2516,45 @@ fn stmt_returns_form(stmts: &[Node], fr: &Frame, acc: &mut Option<NumForm>) {
             }
             _ => {}
         }
+    }
+}
+
+/// ¿La funcion devuelve `Real` (con tag)? Por `ret` declarado o por
+/// el tipo de algun `return` alcanzable (retorno inferido).
+fn body_returns_real_ty(stmts: &[Node], aliases: &Aliases) -> bool {
+    stmts.iter().any(|st| match &st.kind {
+        Kind::Return { e } => is_real_ty(&e.ty(), aliases),
+        Kind::If { then, els, .. } => {
+            body_returns_real_ty(then, aliases)
+                || els.as_ref().map_or(false, |eb| body_returns_real_ty(eb, aliases))
+        }
+        Kind::Cases { arms, other, .. } => {
+            arms.iter().any(|a| body_returns_real_ty(&a.body, aliases))
+                || other
+                    .as_ref()
+                    .map_or(false, |ob| body_returns_real_ty(ob, aliases))
+        }
+        _ => false,
+    })
+}
+
+fn fundef_ret_tagged(
+    item: &tino_syntax::parser::Item,
+    aliases: &Aliases,
+) -> bool {
+    match item {
+        tino_syntax::parser::Item::Fundef { ret, body, .. } => {
+            ret.as_ref().map_or(false, |t| is_real_ty(t, aliases))
+                || body_returns_real_ty(body, aliases)
+        }
+        _ => false,
+    }
+}
+
+fn fnlit_ret_tagged(node: &Node, aliases: &Aliases) -> bool {
+    match resolve(&node.ty(), aliases) {
+        Ty::Func(_, ret) => is_real_ty(&ret, aliases),
+        _ => false,
     }
 }
 
@@ -2654,7 +2773,8 @@ fn bind_expr(e: &Node, b: &mut Binder) {
                 fb.scopes[0].insert(c.clone(), Binding::Cap(i));
             }
             for pr in params {
-                fb.alloc(&pr.name);
+                let tagged = is_real_ty(&pr.ty, &b.aliases);
+                fb.alloc_param(&pr.name, tagged);
             }
             bind_block(body, &mut fb);
             let fr = fb.finish(0);
@@ -2824,6 +2944,30 @@ impl Asm {
                         self.jcc(4, &fail); // je: INT64_MIN
                         self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
                         self.mark(&done_l);
+                    } else if rcx_tagged(a, aliases) {
+                        // tag del retorno en rcx: se conserva en la
+                        // pila durante la negacion y vuelve a rcx
+                        let int_l = self.label();
+                        let done_l = self.label();
+                        self.b.push(0x51); // push rcx (tag)
+                        self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                        self.jcc(4, &int_l); // je: forma entera (tag)
+                        self.movabs_rcx_imm(i64::MIN);
+                        self.b.extend(&[0x48, 0x31, 0xC8]); // xor rax, rcx
+                        self.jmp(&done_l);
+                        self.mark(&int_l);
+                        let fail = self.new_fail(
+                            &format!(
+                                "overflow: -({}) does not fit Int64 (line {})",
+                                i64::MIN, e.line
+                            ),
+                            ctx.upto,
+                        );
+                        self.cmp_rax_imm(i64::MIN);
+                        self.jcc(4, &fail); // je: INT64_MIN
+                        self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+                        self.mark(&done_l);
+                        self.b.push(0x59); // pop rcx (tag)
                     } else {
                     match form_of(a, frame) {
                         NumForm::Float => {
@@ -3123,7 +3267,20 @@ impl Asm {
                             self.pop_rax();
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &arg.ty(), aliases);
-                            if let Some(toff) = tagged_real(arg, frame, aliases) {
+                            let call_ret_tag = rcx_tagged(arg, aliases);
+                            if call_ret_tag {
+                                let int_l = self.label();
+                                let done_l = self.label();
+                                self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                                self.jcc(4, &int_l); // je: forma entera (tag)
+                                self.call("q_real_f");
+                                self.jmp(&done_l);
+                                self.mark(&int_l);
+                                self.call("q_int");
+                                self.mark(&done_l);
+                            } else if let Some(toff) =
+                                tagged_real(arg, frame, aliases)
+                            {
                                 let int_l = self.label();
                                 let done_l = self.label();
                                 self.load_rbp(toff, Reg::Rcx);
@@ -3197,7 +3354,14 @@ impl Asm {
                     }
                     // valores de los argumentos (izq. a der.); los agregados de
                     // un change no concedido se copian (spec: cpy(av))
-                    for arg in args.iter() {
+                    let param_tys = self.call_param_tys(f, aliases);
+                    let tagged_args: Vec<bool> =
+                        args.iter().enumerate().map(|(i, _)| {
+                            param_tys
+                                .get(i)
+                                .map_or(false, |t| is_real_ty(t, aliases))
+                        }).collect();
+                    for (i, arg) in args.iter().enumerate() {
                         if arg.change_sig.get()
                             && !arg.change_arg.get()
                             && is_aggregate(&arg.ty(), aliases)
@@ -3208,6 +3372,11 @@ impl Asm {
                             self.push_rax();
                         } else {
                             self.emit(arg, frame, ctx, aliases)?;
+                            if tagged_args[i] {
+                                // tag sobre el payload en la pila
+                                self.emit_tag_for(arg, frame, aliases);
+                                self.push_reg(Reg::Rcx);
+                            }
                         }
                     }
                     // el cierre (o el codigo) en r10; el codigo en rax
@@ -3229,12 +3398,16 @@ impl Asm {
                     );
                     self.jcc(13, &of); // jae
                     self.b.extend(&[0xFF, 0xD0]); // call rax
+                    self.b.push(0x51); // push rcx (tag de retorno)
                     // profundidad --
                     self.b.extend(&[0x48, 0xB9]);
                     self.b.extend(&DEPTH_ADDR.to_le_bytes());
                     self.b.extend(&[0x48, 0x83, 0x29, 0x01]); // sub qword [rcx],1
+                    self.b.push(0x59); // pop rcx (tag de retorno)
                     // limpieza de la pila
-                    let n = (args.len() + nchg) as i32;
+                    let ntags =
+                        tagged_args.iter().filter(|t| **t).count() as i32;
+                    let n = args.len() as i32 + nchg as i32 + ntags;
                     if n > 0 {
                         self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, imm32
                         self.b.extend(&(8 * n).to_le_bytes());
@@ -4018,6 +4191,10 @@ impl Asm {
                 if is_aggregate(&e.ty(), aliases) {
                     self.emit_copy(&e.ty(), frame, ctx, aliases)?;
                 }
+                if ctx.ret_tagged {
+                    // el tag de retorno viaja en rcx junto al payload
+                    self.emit_tag_for(e, frame, aliases);
+                }
                 let ep = ctx
                     .epilogue
                     .clone()
@@ -4654,6 +4831,7 @@ impl Asm {
             }
             _ => return Err(unsupported(e, "Real arithmetic not compiled")),
         }
+            self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx (tag entero)
             self.jmp(&done_l);
             self.mark(&float_l);
         }
@@ -4722,6 +4900,7 @@ impl Asm {
             _ => return Err(unsupported(e, "Real arithmetic not compiled")),
         }
         self.b.extend(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+        self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1 (tag flotante)
         self.mark(&done_l);
         Ok(())
     }
@@ -5950,13 +6129,37 @@ fn form_of(n: &Node, frame: &Frame) -> NumForm {
 
 /// Slot de tag de una variable local con tag (None si no lleva).
 fn var_tag_slot(n: &Node, frame: &Frame) -> Option<i32> {
-    if let Kind::Var(_) = &n.kind {
-        let slot = n.slot.get();
-        if slot != -1 {
-            return frame.tag_slots.get(&slot).copied();
+    match &n.kind {
+        Kind::Var(_) => {
+            let slot = n.slot.get();
+            if slot != -1 {
+                frame.tag_slots.get(&slot).copied()
+            } else {
+                None
+            }
         }
+        // la negacion conserva la forma: el tag del operando vale
+        // para el resultado (la variable no se toca al negar)
+        Kind::Neg { a } => var_tag_slot(a, frame),
+        _ => None,
     }
-    None
+}
+
+/// El tag de forma de `n` queda en rcx tras emitirlo (fase 1):
+/// retorno de llamada `Real` sin guarda, o negacion de uno asi
+/// (la negacion conserva la forma y restaura rcx al salir).
+fn rcx_tagged(n: &Node, aliases: &Aliases) -> bool {
+    match &n.kind {
+        Kind::Call { .. } => {
+            is_real_ty(&n.ty(), aliases) && n.guard.borrow().is_none()
+        }
+        Kind::Neg { a } => rcx_tagged(a, aliases),
+        Kind::Bin { op, .. } => {
+            matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
+                && is_real_ty(&n.ty(), aliases)
+        }
+        _ => false,
+    }
 }
 
 /// Tag en memoria si `n` es una variable local `Real` etiquetada.
@@ -6645,6 +6848,21 @@ impl Asm {
 
     /// Emite un `spawn f(args)`: el callee y los argumentos se evaluan en
     /// el llamador (como en spec) y se crea la tarea con r_task_create.
+    /// Tipos de parametro del callee de una llamada (para etiquetar
+    /// los argumentos `Real` al marshalar): la firma registrada de
+    /// la funcion o el tipo `Func` del valor callee.
+    fn call_param_tys(&self, f: &Node, aliases: &Aliases) -> Vec<Ty> {
+        if let Kind::Var(name) = &f.kind {
+            if let Some(ps) = self.fn_param_tys.get(name) {
+                return ps.clone();
+            }
+        }
+        match resolve(&f.ty(), aliases) {
+            Ty::Func(ps, _) => ps.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     fn emit_spawn(
         &mut self,
         call: &Node,
@@ -6654,6 +6872,19 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
+        if self
+            .call_param_tys(f, aliases)
+            .iter()
+            .any(|t| is_real_ty(t, aliases))
+        {
+            // el arreglo de argumentos de la tarea es plano (un slot
+            // por argumento); etiquetarlo queda para otra tajada y
+            // mientras tanto se responde honesto, nunca falso
+            return Err(unsupported(
+                call,
+                "spawn with Real arguments is not compiled yet",
+            ));
+        }
         self.emit(f, frame, ctx, aliases)?; // cierre en la pila
         let n = args.len();
         heap_alloc(self, (8 * n.max(1)) as i64);
