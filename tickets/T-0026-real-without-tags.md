@@ -481,10 +481,17 @@ cuatro paridades nuevas (`chan_rendez`, `chan_conv_ok`,
 Fuera de alcance, sin cambio: imprimir el `recv` de un canal
 inferido (`x = channel(1)`) sigue rc 2 por la compuerta del
 checker de imprimir `Any` (los tags ya viajan en runtime para
-cuando se levante). Hueco adyacente preexistente (verificado
-identico en el HEAD previo): asignar el retorno guardado de
+cuando se levante). Hueco adyacente CERRADO: asignar el retorno guardado de
 una llamada de presencia a una variable (`g: Int | none = f()`)
-no guarda el tag y la variable imprime `0`.
+perdia el tag (imprimia `0`). Causa: `rcx_tagged` exigia
+`guard.is_none()` para confiar en el tag de retorno que viaja
+en `rcx`, y `emit_tag_for` (que tambien normaliza en
+`emit_guard`) recomputaba el tag por rango. Ahora un retorno
+de presencia manda en `rcx` aun con guarda adjunta, y
+`presence_tagged_reg` gana brazo Call: la guarda contra `Int`
+deja de aceptar el `none` y el mensaje imprime `none`
+(`value none does not fit Int`); `f() == none` tambien compara
+por presencia. Seis casos nuevos en `TestScalarPresenceT0027`.
 
 ### Avance: claves de mapa etiquetadas (2026-12-31)
 

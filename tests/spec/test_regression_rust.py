@@ -1115,6 +1115,58 @@ class TestScalarPresenceT0027(RustBase):
             "    print(p.x == none)\n"
             "    print(p.x)\n"
         ),
+        "retorno_call_none": (
+            "f(): Int | none\n"
+            "    return none\n"
+            "main(): none\n"
+            "    g: Int | none = f()\n"
+            "    print(g)\n"
+            "    print(g == none)\n"
+        ),
+        "retorno_call_valores": (
+            "f(): Int | none\n"
+            "    return 5\n"
+            "g(): Int | none\n"
+            "    return 0\n"
+            "main(): none\n"
+            "    a: Int | none = f()\n"
+            "    b: Int | none = g()\n"
+            "    print(a)\n"
+            "    print(b)\n"
+            "    print(b == none)\n"
+        ),
+        "call_a_parametro": (
+            "f(): Int | none\n"
+            "    return none\n"
+            "h(x: Int | none): none\n"
+            "    print(x)\n"
+            "main(): none\n"
+            "    h(f())\n"
+        ),
+        "call_encadenado": (
+            "f(): Int | none\n"
+            "    return none\n"
+            "k(): Int | none\n"
+            "    return f()\n"
+            "main(): none\n"
+            "    print(k())\n"
+            "    g: Int | none = k()\n"
+            "    print(g)\n"
+        ),
+        "call_guarda_int": (
+            "f(): Int | none\n"
+            "    return none\n"
+            "main(): none\n"
+            "    x: Int = f()\n"
+            "    print(x)\n"
+        ),
+        "call_igualdad_none": (
+            "f(): Int | none\n"
+            "    return none\n"
+            "main(): none\n"
+            "    print(f() == none)\n"
+            "    print(f() == 0)\n"
+        ),
     }
 
     def test_scalar_presence_parity(self):

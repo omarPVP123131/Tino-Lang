@@ -9861,6 +9861,8 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                 .unwrap_or(false),
             _ => false,
         },
+        // llamada con retorno de presencia: su tag viaja en rcx
+        Kind::Call { .. } => presence_union(&n.ty(), aliases),
         _ => false,
     }
 }
@@ -10603,8 +10605,16 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                         Ty::Chan(el, ..) if needs_form_tag(&el, aliases)
                     )
                 });
-            (needs_form_tag(&guard_print_ty(n, aliases), aliases) || recv_tagged)
-                && n.guard.borrow().is_none()
+            // Retorno de presencia: el tag de ausencia (2) viaja
+            // en rcx desde la llamada y manda tambien con guarda
+            // adjunta: emit_guard normaliza con emit_tag_for
+            // antes de apartar cand_tag, y recomputarlo por rango
+            // perdia la ausencia (g: Int | none = f() imprimia 0)
+            let pres_ret = presence_union(&n.ty(), aliases);
+            (pres_ret
+                || needs_form_tag(&guard_print_ty(n, aliases), aliases)
+                || recv_tagged)
+                && (pres_ret || n.guard.borrow().is_none())
         }
         Kind::Neg { a } => rcx_tagged(a, frame, aliases),
         Kind::Bin { op, .. } => {
