@@ -1474,9 +1474,18 @@ impl<'a> Parser<'a> {
                                      || self.peek(1).is_op("["));
                             if !ok_var {
                                 let _ = chg;
-                                return Err(self.err_here(
-                                    "'change' argument must be a variable",
-                                    &nxt));
+                                return Err(StaticError {
+                                    file: None,
+                                    msg: "'change' argument must be a variable"
+                                        .to_string(),
+                                    line: nxt.line,
+                                    col: nxt.col,
+                                    // el espec subraya 1 caracter aqui,
+                                    // no el largo del nombre (T-0026 r.6)
+                                    length: 1,
+                                    note: None,
+                                    help: None,
+                                });
                             }
                             let vt = self.next();
                             let w = match &vt.t {

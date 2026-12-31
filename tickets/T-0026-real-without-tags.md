@@ -254,8 +254,9 @@ Residuos que mantienen el ticket abierto:
 5. ~~Literal `-9223372036854775808`~~ CERRADO (ver avance al
    final): el espec lo acepta (es el unico literal fuera del
    rango simetrico que cabe en Int64).
-6. Cosmetico: el diagnostico de `change xs[0]` subraya 2
-   caracteres donde el espec subraya 1.
+6. ~~Cosmetico: el diagnostico de `change xs[0]` subraya 2
+   caracteres donde el espec subraya 1~~ CERRADO: el parser
+   usa longitud 1 en ese error, como el espec.
 
 ### Avance: plomeria del tag en predicados `where` (2026-12-31)
 
@@ -403,3 +404,14 @@ Regresiones en `TestLiteralsAndDepth::test_int64_min_literal`
 (7 casos en paridad exacta de tupla, incluidos los dos
 errores de desborde) y el positivo sale de la lista de fuera
 de rango. Suite 384 / 425 subtests y oracle 89/89 en verde.
+
+### Avance: caret del diagnostico de `change` (2026-12-31)
+
+Cerrado el residual 6. El sitio del parser construia el error
+con `err_here` (largo del token: 2 carets para `xs`); el espec
+fija longitud 1 explicita en el raise. Ahora el sitio arma el
+`StaticError` con `length: 1` (el espejo del checker ya lo
+hacia). Verificado byte a byte contra el espec en
+`xs[0]`, `p.x`, `3` y un nombre largo. Regresion:
+`TestLiteralsAndDepth::test_caret_change_no_variable`
+(stderr exacto, rc 2 en ambos).

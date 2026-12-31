@@ -148,6 +148,21 @@ class TestLiteralsAndDepth(RustBase):
             "main(): none\n    print(9223372036854775806)\n"})
         self.assertEqual(tuple_c, tuple_s)
 
+    def test_caret_change_no_variable(self):
+        # T-0026 residuo 6: el espec subraya 1 caracter en el
+        # diagnostico de 'change' sin variable, no el largo del
+        # nombre (`xs` a dos carets en el compilador)
+        text = ("f(change x: Int): none\n"
+                "    x = 1\n"
+                "main(): none\n"
+                "    xs: [Int] = [1, 2]\n"
+                "    f(change xs[0])\n")
+        src, _exe, _c, rc, err = self.compile({"main.tino": text})
+        self.assertEqual(rc, 2, err)
+        rc_s, _o, err_s = run([sys.executable, SPEC, src])
+        self.assertEqual(rc_s, 2)
+        self.assertEqual(err, err_s)
+
     def test_int64_min_literal(self):
         # T-0026 residuo 5: -9223372036854775808 es el literal
         # Int64 min (la magnitud 2^63 viaja marcada del lexer y
