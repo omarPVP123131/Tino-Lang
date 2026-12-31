@@ -1182,6 +1182,102 @@ class TestBinTaggedT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestCapturesT0026(RustBase):
+    """T-0026 (transporte): las capturas fnlit llevan tag cuando
+    la variable capturada es `Real` exacto o `Real or none`: la
+    lectura deja el tag en rcx desde la region de tags del objeto
+    cierre, la asignacion dentro del literal escribe payload y
+    tag en la copia capturada (foto al crear: el exterior no se
+    entera), y los agregados capturados se copian en profundidad.
+    Incluye el arreglo del checker: las referencias de un fnlit
+    anidado se propagan a las capturas del externo."""
+
+    CASES = {
+        "captura_real_y_asignacion": (
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    f = (): Real\n"
+            "        return -x\n"
+            "    print(f())\n"
+            "    print(f())\n"
+            "    base = 100\n"
+            "    add = (n: Int): Int\n"
+            "        return base + n\n"
+            "    print(add(5))\n"
+            "    base = 200\n"
+            "    print(add(5))\n"
+            "    m = 5\n"
+            "    inc = (): none\n"
+            "        m = m + 1\n"
+            "    inc()\n"
+            "    print(m)\n"
+        ),
+        "asignacion_con_tag_dentro": (
+            "main(): none\n"
+            "    x: Real = 0.0\n"
+            "    f = (): none\n"
+            "        x = 9007199254740993\n"
+            "        print(x)\n"
+            "    f()\n"
+            "    f()\n"
+            "    print(x)\n"
+        ),
+        "presencia_capturada": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 0.0]\n"
+            "    za = m[\"a\"]\n"
+            "    zz = m[\"zz\"]\n"
+            "    f = (): none\n"
+            "        print(zz == none)\n"
+            "        print(za == 0)\n"
+            "        print(za == zz)\n"
+            "        print(zz)\n"
+            "        w = za\n"
+            "        print(w)\n"
+            "    f()\n"
+        ),
+        "agregado_capturado_copia": (
+            "main(): none\n"
+            "    xs: [Real] = [0.0, 9007199254740993]\n"
+            "    f = (): none\n"
+            "        print(xs[0])\n"
+            "        xs[1] = 2.5\n"
+            "        print(xs[1])\n"
+            "    f()\n"
+            "    print(xs)\n"
+            "    m: [Text: Real] = [\"a\": 1.5]\n"
+            "    g = (): none\n"
+            "        m[\"b\"] = 9007199254740993\n"
+            "        print(m)\n"
+            "    g()\n"
+            "    print(m)\n"
+        ),
+        "anidado_y_parametro": (
+            "g(v: Real): Real\n"
+            "    f = (): Real\n"
+            "        return v\n"
+            "    return f()\n"
+            "main(): none\n"
+            "    print(g(9007199254740993))\n"
+            "    print(g(0.0))\n"
+            "    x: Real = 9007199254740993\n"
+            "    h = (): Real\n"
+            "        inner = (): Real\n"
+            "            return x\n"
+            "        return inner()\n"
+            "    print(h())\n"
+            "    print(-x)\n"
+        ),
+    }
+
+    def test_captures_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 

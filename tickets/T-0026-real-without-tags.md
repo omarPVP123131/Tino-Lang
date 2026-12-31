@@ -125,3 +125,24 @@ rama pareada de `emit_float_arith`, `emit_float_cmp_tagged`);
 sin puerta numerica se delega en `binop` tal cual. El carrier
 comparte la maquinaria con la igualdad con presencia.
 Regresiones: `TestBinTaggedT0026`.
+
+### Avance: capturas fnlit con tag (y propagacion de refs anidadas)
+
+El objeto cierre lleva ahora una region de tags tras los
+valores (`8 + 8*n` por captura): al crear el fnlit se copia el
+payload (y el tag si la captura es `Real` exacto o `Real or
+none`, por clase del tipo anotado por el checker en `cap_ty`)
+desde el slot de tag exterior o desde la region de tags del
+cierre exterior. La lectura de una captura con tag deja el tag
+en rcx (entra en `presence_tagged_reg`, `rcx_tagged` y en las
+puertas de `Bin` via `cap_tagged_var`), la asignacion dentro
+del literal escribe payload y tag en la copia capturada, y los
+agregados capturados se copian en profundidad (foto del espec:
+`xs[1] = 2.5` dentro no toca el exterior). De paso se arreglan
+dos bugs preexistentes que enmascaraban el frente: el checker
+tomaba `env.refs` dos veces en `check_fnlit` y perdia las
+referencias de fnlits anidados (una variable capturada solo por
+el interno no entraba en las capturas del externo), y
+`collect_fnlits` no descendia a los cuerpos (los fnlit anidados
+no se emitian: `label sin marcar`). El binder anota `cap_idx`
+tambien en destinos de `Assign`. Regresiones: `TestCapturesT0026`.

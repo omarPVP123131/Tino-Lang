@@ -1787,9 +1787,13 @@ impl<'a> Checker<'a> {
                     && !env.locals.contains(*n))
                 .cloned().collect();
             caps.sort();
+            let captys: Vec<Ty> = caps
+                .iter()
+                .map(|n| outer_t.get(n).cloned().unwrap_or(Ty::None_))
+                .collect();
             e.captures.replace(Some(caps));
+            e.cap_ty.replace(Some(captys));
         }
-        let body_refs = std::mem::take(&mut env.refs);
         env.types = outer_t;
         env.muts = outer_m;
         env.local_sigs = outer_sigs;

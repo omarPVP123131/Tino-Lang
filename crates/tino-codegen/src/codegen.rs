@@ -359,7 +359,7 @@ impl Asm {
             NumForm::Unknown => {
                 if let Some(toff) = var_tag_slot(init, frame) {
                     self.load_rbp(toff, Reg::Rcx);
-                } else if rcx_tagged(init, aliases) {
+                } else if rcx_tagged(init, frame, aliases) {
                     // el tag ya viene en rcx tras emitir (fase 1)
                 } else {
                     let int_l = self.label();
@@ -588,6 +588,13 @@ pub struct Frame {
     tag_slots: HashMap<i32, i32>,
     /// T-0026 fase 1: (payload, tag) de cada parametro, en orden.
     params: Vec<(i32, Option<i32>)>,
+    /// T-0026 (transporte): clase de tag de cada captura de
+    /// este fnlit (indice -> clase 1/2), para leer su tag de la
+    /// region de tags del objeto cierre.
+    cap_tags: HashMap<usize, i32>,
+    /// numero de capturas del fnlit cuyo cuerpo es este marco
+    /// (0 en funciones normales): dimensiona la region de tags.
+    ncap: usize,
 }
 
 /// Enlace de un nombre durante el pre-paso.
@@ -606,6 +613,10 @@ struct Binder {
     forms: HashMap<i32, NumForm>,
     tag_slots: HashMap<i32, i32>,
     params: Vec<(i32, Option<i32>)>,
+    /// clase de tag de las capturas del marco exterior en curso
+    /// (para empaquetar al crear un fnlit dentro del cuerpo)
+    cap_tags: HashMap<usize, i32>,
+    ncap: usize,
     aliases: Aliases,
 }
 
@@ -619,6 +630,8 @@ impl Binder {
             forms: seed,
             tag_slots: HashMap::new(),
             params: Vec::new(),
+            cap_tags: HashMap::new(),
+            ncap: 0,
             aliases,
         }
     }
@@ -689,7 +702,26 @@ impl Binder {
             forms: std::mem::take(&mut self.forms),
             tag_slots: std::mem::take(&mut self.tag_slots),
             params: std::mem::take(&mut self.params),
+            cap_tags: std::mem::take(&mut self.cap_tags),
+            ncap: self.ncap,
         }
+    }
+}
+
+/// region de tags del objeto cierre: 8 + 8*n valores, luego un
+/// slot por captura (tag de forma o presencia; 0 si no lleva).
+fn cap_tag_off(i: usize, n: usize) -> i32 {
+    8 + 8 * (n + i) as i32
+}
+
+/// 1 = tag de forma (Real exacto), 2 = presencia (Real or none).
+fn tag_class(t: &Ty, aliases: &Aliases) -> i32 {
+    if is_exact_real(t, aliases) {
+        1
+    } else if is_real_ty(t, aliases) {
+        2
+    } else {
+        0
     }
 }
 
@@ -2620,8 +2652,12 @@ fn is_fresh(kind: &Kind) -> bool {
 
 fn collect_fnlits(e: &Node, out: &mut Vec<*const Node>) {
     match &e.kind {
-        Kind::Fnlit { .. } => {
+        Kind::Fnlit { body, .. } => {
             out.push(e as *const Node);
+            // los literales anidados tambien emiten cuerpo propio
+            for st in body {
+                collect_fnlits(st, out);
+            }
         }
         Kind::Bin { a, b, .. } => {
             collect_fnlits(a, out);
@@ -2904,6 +2940,9 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
                 Some(Binding::Slot(off)) => off,
                 _ => -1,
             });
+            if let Some(Binding::Cap(i)) = b.lookup(name) {
+                st.cap_idx.set(i as i32);
+            }
             if path.is_empty() {
                 if let Some(Binding::Slot(off)) = b.lookup(name) {
                     let f = num_form(init, &b.forms);
@@ -3039,19 +3078,45 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             // origen de cada captura desde el alcance exterior
             let caps = e.captures.borrow().clone().unwrap_or_default();
             let mut srcs: Vec<(i8, i32)> = Vec::new();
+            let mut tags: Vec<(i32, i8)> = Vec::new();
             for c in &caps {
                 match b.lookup(c) {
-                    Some(Binding::Slot(off)) => srcs.push((0, off)),
-                    Some(Binding::Cap(i)) => srcs.push((1, i as i32)),
-                    None => srcs.push((0, 0)),
+                    Some(Binding::Slot(off)) => {
+                        srcs.push((0, off));
+                        tags.push((
+                            b.tag_slots.get(&off).copied().unwrap_or(0),
+                            0,
+                        ));
+                    }
+                    Some(Binding::Cap(i)) => {
+                        srcs.push((1, i as i32));
+                        tags.push((
+                            b.cap_tags.get(&i).copied().unwrap_or(0),
+                            1,
+                        ));
+                    }
+                    None => {
+                        srcs.push((0, 0));
+                        tags.push((0, 0));
+                    }
                 }
             }
             e.cap_src.replace(Some(srcs));
+            e.cap_tag.replace(Some(tags.clone()));
             // cuerpo del literal: marco propio, capturas primero
             let mut fb = Binder::new(HashMap::new(), b.aliases.clone());
+            let cap_tys = e.cap_ty.borrow().clone().unwrap_or_default();
             for (i, c) in caps.iter().enumerate() {
                 fb.scopes[0].insert(c.clone(), Binding::Cap(i));
+                let cls = cap_tys
+                    .get(i)
+                    .map_or(0, |t| tag_class(t, &b.aliases));
+                let (t, _) = tags.get(i).copied().unwrap_or((0, 0));
+                if cls != 0 || t != 0 {
+                    fb.cap_tags.insert(i, if cls != 0 { cls } else { 1 });
+                }
             }
+            fb.ncap = caps.len();
             for pr in params {
                 let tagged = is_real_ty(&pr.ty, &b.aliases);
                 fb.alloc_param(&pr.name, tagged);
@@ -3159,10 +3224,31 @@ impl Asm {
                         self.load_rbp(toff, Reg::Rcx);
                     }
                 } else if e.cap_idx.get() >= 0 {
-                    // valor copiado en el cierre: [clos + 8 + 8*idx]
+                    // valor copiado en el cierre: [clos + 8 + 8*idx];
+                    // su tag (si lleva) viaja en rcx desde la region
+                    // de tags del objeto cierre
+                    let idx = e.cap_idx.get();
                     self.load_rbp(frame.clos, Reg::Rax);
-                    let off = 8 + 8 * e.cap_idx.get();
-                    self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                    let off = 8 + 8 * idx;
+                    if (-128..=127).contains(&off) {
+                        self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x80]);
+                        self.b.extend(&off.to_le_bytes());
+                    }
+                    if frame.cap_tags.contains_key(&(idx as usize)) {
+                        self.b.push(0x50); // push rax = payload
+                        self.load_rbp(frame.clos, Reg::Rax);
+                        let toff = cap_tag_off(idx as usize, frame.ncap);
+                        if (-128..=127).contains(&toff) {
+                            self.b.extend(&[0x48, 0x8B, 0x40, toff as u8]);
+                        } else {
+                            self.b.extend(&[0x48, 0x8B, 0x80]);
+                            self.b.extend(&toff.to_le_bytes());
+                        }
+                        self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                        self.pop_rax();
+                    }
                 } else if self.atom_map.contains_key(name) {
                     let id = self.atom_id(name);
                     self.mov_rax_imm32(id);
@@ -3190,7 +3276,9 @@ impl Asm {
                     && (is_real_or_none_ty(&a.ty(), aliases)
                         || is_real_or_none_ty(&b.ty(), aliases)
                         || paired_tag_read(a, frame, aliases)
-                        || paired_tag_read(b, frame, aliases))
+                        || paired_tag_read(b, frame, aliases)
+                        || cap_tagged_var(a, frame)
+                        || cap_tagged_var(b, frame))
                 {
                     // sin return: el envoltorio empuja el rax final
                     self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
@@ -3198,7 +3286,9 @@ impl Asm {
                     op.as_str(),
                     "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
                 ) && (paired_tag_read(a, frame, aliases)
-                    || paired_tag_read(b, frame, aliases))
+                    || paired_tag_read(b, frame, aliases)
+                    || cap_tagged_var(a, frame)
+                    || cap_tagged_var(b, frame))
                 {
                     self.emit_bin_tagged(e, op, a, b, frame, ctx, aliases)?;
                 } else {
@@ -3241,7 +3331,7 @@ impl Asm {
                         self.jcc(4, &fail); // je: INT64_MIN
                         self.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
                         self.mark(&done_l);
-                    } else if rcx_tagged(a, aliases) {
+                    } else if rcx_tagged(a, frame, aliases) {
                         // tag del retorno en rcx: se conserva en la
                         // pila durante la negacion y vuelve a rcx
                         let int_l = self.label();
@@ -3655,7 +3745,7 @@ impl Asm {
                             self.pop_rax();
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &arg.ty(), aliases);
-                            let call_ret_tag = rcx_tagged(arg, aliases);
+                            let call_ret_tag = rcx_tagged(arg, frame, aliases);
                             if call_ret_tag {
                                 let int_l = self.label();
                                 let done_l = self.label();
@@ -3817,13 +3907,16 @@ impl Asm {
             Kind::Fnlit { .. } => {
                 let caps = e.captures.borrow().clone().unwrap_or_default();
                 let n = caps.len() as i64;
-                heap_alloc(self, 8 + 8 * n);
+                heap_alloc(self, 8 + 16 * n);
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = objeto
                 self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
                 self.abs.push((self.b.len(), format!("fn_{:x}", e as *const Node as usize)));
                 self.b.extend(&[0u8; 8]);
                 self.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
                 let srcs = e.cap_src.borrow().clone().unwrap_or_default();
+                let captags =
+                    e.cap_tag.borrow().clone().unwrap_or_default();
+                let ncap = caps.len();
                 for (i, (kind, v)) in srcs.iter().enumerate() {
                     if *kind == 0 {
                         self.load_rbp(*v, Reg::Rax);
@@ -3832,12 +3925,61 @@ impl Asm {
                         let off = (8 + 8 * *v) as u8;
                         self.b.extend(&[0x48, 0x8B, 0x40, off]); // mov rax,[rax+off]
                     }
+                    // agregado: la captura es copia en profundidad
+                    // (foto al crear el closure, RFC 0004 3); el
+                    // objeto vive en rcx y emit_copy lo pisa: se salva
+                    let tcap = e
+                        .cap_ty
+                        .borrow()
+                        .clone()
+                        .unwrap_or_default()
+                        .get(i)
+                        .cloned();
+                    if let Some(tcap) = tcap {
+                        if is_aggregate(&tcap, aliases) {
+                            self.b.push(0x51); // push rcx = objeto
+                            self.emit_copy(&tcap, frame, ctx, aliases)?;
+                            self.b.push(0x59); // pop rcx = objeto
+                        }
+                    }
                     let dst = 8 + 8 * i as i32;
                     if (-128..=127).contains(&dst) {
                         self.b.extend(&[0x48, 0x89, 0x41, dst as u8]); // mov [rcx+d8], rax
                     } else {
                         self.b.extend(&[0x48, 0x89, 0x81]);
                         self.b.extend(&dst.to_le_bytes());
+                    }
+                    // tag: slot de tag exterior o region de tags
+                    let (toffs, _org) =
+                        captags.get(i).copied().unwrap_or((0, 0));
+                    let cls = e
+                        .cap_ty
+                        .borrow()
+                        .clone()
+                        .unwrap_or_default()
+                        .get(i)
+                        .map_or(0, |t| tag_class(t, aliases));
+                    if toffs != 0 || cls != 0 {
+                        match *kind {
+                            0 => self.load_rbp(toffs, Reg::Rax),
+                            _ => {
+                                self.load_rbp(frame.clos, Reg::Rax);
+                                let off = cap_tag_off(*v as usize, ncap);
+                                if (-128..=127).contains(&off) {
+                                    self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
+                                } else {
+                                    self.b.extend(&[0x48, 0x8B, 0x80]);
+                                    self.b.extend(&off.to_le_bytes());
+                                }
+                            }
+                        }
+                        let dst = cap_tag_off(i, ncap);
+                        if (-128..=127).contains(&dst) {
+                            self.b.extend(&[0x48, 0x89, 0x41, dst as u8]);
+                        } else {
+                            self.b.extend(&[0x48, 0x89, 0x81]);
+                            self.b.extend(&dst.to_le_bytes());
+                        }
                     }
                 }
                 self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
@@ -3995,8 +4137,47 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        use tino_syntax::parser::TargetStep;
         self.load_rbp(root_slot, Reg::Rax); // rax = valor de la raiz
+        self.emit_path_from_root(path, frame, ctx, aliases)
+    }
+
+    /// Resuelve la raiz de un camino (slot local o captura del
+    /// cierre) y emite el camino hasta la direccion hoja en rax.
+    fn emit_place_rooted(
+        &mut self,
+        st: &Node,
+        path: &[tino_syntax::parser::TargetStep],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let off = st.slot.get();
+        if off != -1 {
+            return self.emit_place(off, path, frame, ctx, aliases);
+        }
+        if st.cap_idx.get() >= 0 {
+            self.load_rbp(frame.clos, Reg::Rax);
+            let o = 8 + 8 * st.cap_idx.get();
+            if (-128..=127).contains(&o) {
+                self.b.extend(&[0x48, 0x8B, 0x40, o as u8]);
+            } else {
+                self.b.extend(&[0x48, 0x8B, 0x80]);
+                self.b.extend(&o.to_le_bytes());
+            }
+            return self.emit_path_from_root(path, frame, ctx, aliases);
+        }
+        Err(internal("slot de camino sin asignar"))
+    }
+
+    /// Emite el camino de asignacion con la raiz ya en rax.
+    fn emit_path_from_root(
+        &mut self,
+        path: &[tino_syntax::parser::TargetStep],
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        use tino_syntax::parser::TargetStep;
         let n = path.len();
         for (i, step) in path.iter().enumerate() {
             let leaf = i + 1 == n;
@@ -4392,6 +4573,44 @@ impl Asm {
                     {
                         self.emit_copy(&init.ty(), frame, ctx, aliases)?;
                     }
+                    if st.slot.get() == -1 && st.cap_idx.get() >= 0 {
+                        // escritura en la copia capturada del cierre
+                        // (foto del espec: no sale al exterior)
+                        let idx = st.cap_idx.get();
+                        let has_tag =
+                            frame.cap_tags.contains_key(&(idx as usize));
+                        self.b.push(0x50); // push rax = valor
+                        if has_tag {
+                            self.emit_tag_for(init, frame, aliases);
+                            self.b.push(0x51); // push rcx = tag
+                        }
+                        self.load_rbp(frame.clos, Reg::Rax);
+                        if has_tag {
+                            self.pop_rcx(); // tag
+                        }
+                        self.pop_reg(Reg::R10); // valor
+                        let offv = 8 + 8 * idx;
+                        if (-128..=127).contains(&offv) {
+                            self.b.extend(&[0x4C, 0x89, 0x50, offv as u8]);
+                        } else {
+                            self.b.extend(&[0x4C, 0x89, 0x90]);
+                            self.b.extend(&offv.to_le_bytes());
+                        }
+                        if has_tag {
+                            let toff =
+                                cap_tag_off(idx as usize, frame.ncap);
+                            if (-128..=127).contains(&toff) {
+                                self.b.extend(&[0x4C, 0x89, 0x48, toff as u8]);
+                            } else {
+                                self.b.extend(&[0x4C, 0x89, 0x88]);
+                                self.b.extend(&toff.to_le_bytes());
+                            }
+                        }
+                        self.b.extend(&[0x4C, 0x89, 0xD0]); // mov rax, r10
+                        if want_value {
+                            self.push_rax();
+                        }
+                    } else {
                     let off = st.slot.get();
                     if off == -1 {
                         return Err(internal("slot de asignacion sin asignar"));
@@ -4403,6 +4622,7 @@ impl Asm {
                     }
                     if want_value {
                         self.push_rax();
+                    }
                     }
                 } else if matches!(
                     path.last(),
@@ -4430,12 +4650,14 @@ impl Asm {
                     } else {
                         self.emit(init, frame, ctx, aliases)?;
                     } // valor en pila
-                    let off = st.slot.get();
-                    if off == -1 {
-                        return Err(internal("slot de camino sin asignar"));
-                    }
                     let np = path.len();
-                    self.emit_place(off, &path[..np - 1], frame, ctx, aliases)?;
+                    self.emit_place_rooted(
+                        st,
+                        &path[..np - 1],
+                        frame,
+                        ctx,
+                        aliases,
+                    )?;
                     let (idx_node, kt) = match &path[np - 1] {
                         tino_syntax::parser::TargetStep::Index { idx, .. } => {
                             ((**idx).clone(), idx.ty())
@@ -4485,11 +4707,7 @@ impl Asm {
                     self.emit_tag_for(init, frame, aliases); // rcx = tag
                     self.b.extend(&[0x50]); // push rax (valor)
                     self.b.extend(&[0x51]); // push rcx (tag): [rsp]=tag, [rsp+8]=valor
-                    let off = st.slot.get();
-                    if off == -1 {
-                        return Err(internal("slot de camino sin asignar"));
-                    }
-                    self.emit_place(off, path, frame, ctx, aliases)?; // rax = dir
+                    self.emit_place_rooted(st, path, frame, ctx, aliases)?; // rax = dir
                     self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // mov rcx,[rsp+8]
                     self.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
                     self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
@@ -4502,11 +4720,7 @@ impl Asm {
                 } else {
                     // RFC 0004, 5: valor, luego camino, luego escritura
                     self.emit(init, frame, ctx, aliases)?; // valor en pila
-                    let off = st.slot.get();
-                    if off == -1 {
-                        return Err(internal("slot de camino sin asignar"));
-                    }
-                    self.emit_place(off, path, frame, ctx, aliases)?; // dir
+                    self.emit_place_rooted(st, path, frame, ctx, aliases)?; // dir
                     self.pop_rcx(); // valor
                     if is_aggregate(&init.ty(), aliases)
                         && !is_fresh(&init.kind)
@@ -4862,8 +5076,10 @@ impl Asm {
         // pareada, su forma manda por tag (r9/r8), no por rango:
         // la heuristica de rango confundiria el entero crudo
         // 9007199254740993 con bits f64. El resto delega.
-        let a_idx = paired_tag_read(a, frame, aliases);
-        let b_idx = paired_tag_read(b, frame, aliases);
+        let a_idx =
+            paired_tag_read(a, frame, aliases) || cap_tagged_var(a, frame);
+        let b_idx =
+            paired_tag_read(b, frame, aliases) || cap_tagged_var(b, frame);
         let (na, nb) =
             (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
         let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
@@ -4940,8 +5156,10 @@ impl Asm {
         if !numeric {
             return self.binop(e, op, a, b, frame, ctx, aliases);
         }
-        let ap = paired_tag_read(a, frame, aliases);
-        let bp = paired_tag_read(b, frame, aliases);
+        let ap =
+            paired_tag_read(a, frame, aliases) || cap_tagged_var(a, frame);
+        let bp =
+            paired_tag_read(b, frame, aliases) || cap_tagged_var(b, frame);
         match op {
             "+" | "-" | "*" | "/" | "%" => {
                 self.emit_float_arith(e, a, b, frame, op, ctx, aliases, ap, bp)
@@ -7082,7 +7300,12 @@ fn is_real_or_none_ty(t: &Ty, aliases: &Aliases) -> bool {
 fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
     match &n.kind {
         Kind::Var(_) => {
-            n.slot.get() != -1 && frame.tag_slots.contains_key(&n.slot.get())
+            (n.slot.get() != -1
+                && frame.tag_slots.contains_key(&n.slot.get()))
+                || (n.cap_idx.get() >= 0
+                    && frame
+                        .cap_tags
+                        .contains_key(&(n.cap_idx.get() as usize)))
         }
         Kind::Index { a, .. } => {
             list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
@@ -7105,6 +7328,14 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
 fn paired_tag_read(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
     matches!(n.kind, Kind::Index { .. } | Kind::Field { .. })
         && presence_tagged_reg(n, frame, aliases)
+}
+
+/// Variable capturada con tag (forma o presencia) en la region
+/// de tags del cierre: su lectura deja el tag en rcx.
+fn cap_tagged_var(n: &Node, frame: &Frame) -> bool {
+    matches!(n.kind, Kind::Var(_))
+        && n.cap_idx.get() >= 0
+        && frame.cap_tags.contains_key(&(n.cap_idx.get() as usize))
 }
 
 fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
@@ -7255,12 +7486,19 @@ fn var_tag_slot(n: &Node, frame: &Frame) -> Option<i32> {
 /// El tag de forma de `n` queda en rcx tras emitirlo (fase 1):
 /// retorno de llamada `Real` sin guarda, o negacion de uno asi
 /// (la negacion conserva la forma y restaura rcx al salir).
-fn rcx_tagged(n: &Node, aliases: &Aliases) -> bool {
+fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
     match &n.kind {
+        Kind::Var(_) => {
+            // captura con tag: su lectura lo deja en rcx
+            n.cap_idx.get() >= 0
+                && frame
+                    .cap_tags
+                    .contains_key(&(n.cap_idx.get() as usize))
+        }
         Kind::Call { .. } => {
             is_real_ty(&n.ty(), aliases) && n.guard.borrow().is_none()
         }
-        Kind::Neg { a } => rcx_tagged(a, aliases),
+        Kind::Neg { a } => rcx_tagged(a, frame, aliases),
         Kind::Bin { op, .. } => {
             matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
                 && is_real_ty(&n.ty(), aliases)
