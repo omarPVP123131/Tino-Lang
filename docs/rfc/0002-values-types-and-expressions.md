@@ -151,6 +151,36 @@ error: Text cannot be a value of Age
 
 Para cada almacenamiento de `Int`, el compilador elige el **más pequeño** de `{i8, u8, i16, u16, i32, u32, i64, u64}` cuyo rango **cubre al conjunto demostrado**. Ejemplo: `Age = 0..150` → `u8`; un `Int` sin conjunto demostrado → `i64`. Las guardas de §6 se computan contra el rango del tipo elegido. Consecuencia: la representación es función del conjunto demostrado —la filosofía conjuntista hecha bytes— y `Never` no necesita representación.
 
+### 10. Representación en el compilado: tags dirigidos por tipo (decisión 2026-12-21)
+
+**Decisión (Prioridad 1 del ROADMAP; tickets T-0026/T-0027):** el
+compilado deja de adivinar la forma de los valores ambiguos y guarda
+un **tag junto al payload solo donde el tipo estático es ambiguo**:
+
+| Tipo | Representación compilada |
+|---|---|
+| `Int` (cualquier tamaño del §9), `Bool`, átomos | payload plano, sin tag |
+| `Text`, `Bytes`, listas, mapas, structs, cierres, canales | puntero a bloque (jamás 0 si presente), sin tag |
+| `Real` | par `(payload, tag)`: `tag` distingue la forma entera cruda (payload `i64`) de los bits `f64`. El espec conserva la forma del valor asignado (`x: Real = 2` imprime `2`); el tag la conserva sin discriminar por rango |
+| `T or none` con `T` escalar (`Int`, `Real`, `Bool`) | par `(payload, presencia)`; el centinela 0 solo ya no basta (un `0` presente se leía como ausente) |
+| `T or none` con `T` de puntero | centinela 0 sobre el puntero (válido: presente jamás es 0) |
+
+El tag vive junto al payload en todo almacenamiento: variable local,
+parámetro, retorno, elemento de lista, valor de mapa y campo de
+struct. La representación sigue siendo función del tipo (§9 intacto:
+`Int` no lleva tag en ningún tamaño).
+
+**Fases.** La *fase honesta* (sin cambio de representación) ya aterrizó:
+análisis estático de forma por variable y por retorno (commit
+`1fe51bf`, cierra los casos demostrables de T-0026) y lectura de mapa
+con presencia explícita para `print(m[k])` directo (commit `43e2abc`,
+cierra el caso directo de T-0027). Quedan las fases con tags:
+(1) `Real` en toda la ABI interna (valor en registros, contenedores,
+impresoras, aritmética e igualdad dejaron de discriminar por rango),
+y (2) `or none` escalar con presencia viajando con el valor. Hasta que
+atericen, los tickets T-0026/T-0027 permanecen abiertos y los flujos de
+forma desconocida conservan la discriminación por rango heredada.
+
 ## Criterios de aceptación
 
 - [ ] Revisión: **cada forma** de la gramática de tipos y de expresiones tiene su regla de tipado y su regla de evaluación — sin huecos.

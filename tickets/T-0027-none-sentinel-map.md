@@ -33,5 +33,14 @@ La anterior; también tras crecer el mapa (con 40 llaves,
 
 ## Resolución
 
-Pendiente de la misma decisión que T-0026 (tags/bit de presencia vs
-limitación declarada).
+**Decisión tomada el 2026-12-21: tags dirigidos por tipo** (RFC 0002
+§10; misma decisión que T-0026).
+
+*Fase honesta* (`43e2abc`): `print(m[k])` directo ya distingue el
+valor `0`/`false` presente de la clave ausente, porque la lectura del
+mapa lleva la presencia explícita al consumidor. Regresión:
+`TestMapPresenceT0027`. Sigue pendiente la fase de tags: un opcional
+escalar guardado en variable, parámetro o contenedor debe viajar con
+su bit de presencia, y hoy no lo hace (p. ej. `y = m["a"]; print(y)`
+con valor `0` imprime `none`). El ticket sigue **abierto** hasta esa
+fase (RFC 0002 §10, fase 2).

@@ -42,5 +42,17 @@ función y `xs: [Real] = [0.0, 1]`. Los literales directos sí son MATCH
 
 ## Resolución
 
-Pendiente de decisión (tags vs limitación declarada). No tocar código
-sin esa discusión.
+**Decisión tomada el 2026-12-21: tags dirigidos por tipo** (RFC 0002
+§10; descarta la limitación declarada y el cambio de semántica).
+
+*Fase honesta* (`1fe51bf`): análisis estático de forma numérica por
+variable (punto fijo en el pre-paso) y por retorno de función. Los
+casos demostrables ya son paridad: `x: Real = 0.0` imprime `0.0`
+(antes `0`), `x: Real = 9007199254740993` imprime el entero (antes un
+f64 subnormal), y lo mismo vía retorno de función. Regresión:
+`TestNumericFormT0026`. Los flujos de forma desconocida (parámetros,
+elementos de contenedores leídos por la impresora anidada, asignaciones
+mixtas en bucles) conservan la discriminación por rango heredada y
+siguen pudiendo salir falsos en los extremos (`+0.0`, subnormales,
+enteros ≥ 2^53): eso lo cierra la fase de tags del RFC 0002 §10.
+El ticket sigue **abierto** hasta esa fase.

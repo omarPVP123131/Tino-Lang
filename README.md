@@ -31,7 +31,7 @@ están en [`docs/conventions.md`](docs/conventions.md).
 
 ```sh
 cargo build --release            # workspace completo (5 crates, sin dependencias externas)
-python3 -m pytest tests/spec -q  # 358 pruebas, 223 subtests
+python3 -m pytest tests/spec -q  # 360 pruebas, 223 subtests
 python3 tests/oracle.py          # corpus: 89 programas, paridad espec == compilado
 ```
 
