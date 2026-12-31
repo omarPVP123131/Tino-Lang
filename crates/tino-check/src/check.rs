@@ -131,15 +131,9 @@ pub(crate) fn widen(t: &Ty, aliases: &Aliases) -> Ty {
     if is_intish(t, aliases) {
         return Ty::Base("Int".into());
     }
-    // Un alias de struct conserva su nombre: es la etiqueta que el
-    // impresor necesita (dos structs con los mismos campos no son el
-    // mismo tipo a efectos de impresion). resolve() lo despliega
-    // donde haga falta la estructura.
-    if let Ty::Name(..) = t {
-        if matches!(resolve(t, aliases), Ty::Struct(_)) {
-            return t.clone();
-        }
-    }
+    // Espejo fiel del espec: los alias se despliegan tambien aqui
+    // (un struct vale su estructura; la identidad nominal viaja
+    // en el valor, palabra 0, T-0030, no en el tipo almacenado).
     let r = resolve(t, aliases);
     match &r {
         Ty::List(e, ..) => Ty::List(Box::new(widen(e, aliases)), 0, 0),
@@ -1112,9 +1106,10 @@ impl<'a> Checker<'a> {
                         return Err(err);
                     }
                 }
-                // El tipo del constructor es su nombre, no la estructura
-                // desplegada: la etiqueta de impresion es nominal.
-                Ok(Ty::Name(name.clone(), e.line, e.col))
+                // El tipo del constructor es la estructura
+                // desplegada (espejo del espec): la identidad
+                // nominal viaja en el valor (palabra 0).
+                Ok(Ty::Struct(want_fields.clone()))
             }
             Kind::List { elems } => {
                 if elems.is_empty() {
@@ -4249,7 +4244,113 @@ impl<'a> Checker<'a> {
     /// construccion debe usar el layout del destino (p. ej. una
     /// lista mixta guardada en un [Real] exacto va pareada). Recurre
     /// a los elementos literales anidados.
+    /// ¿Admite el tipo el valor `none` (el mismo o una union con
+    /// el)? Para no borrar presencia al re-tipificar literales.
+    fn admits_none_ty(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::None_ => true,
+            Ty::Union(a, b) => {
+                Self::admits_none_ty(&a, aliases)
+                    || Self::admits_none_ty(&b, aliases)
+            }
+            Ty::Where { base, .. } => Self::admits_none_ty(&base, aliases),
+            _ => false,
+        }
+    }
+
+    /// ¿El valor de `orig` trae un `none` en alguna posicion que
+    /// el layout de `dest` no puede representar (y se perderia
+    /// al construir el literal ya con el tipo destino)?
+    fn presence_erased(orig: &Ty, dest: &Ty, aliases: &Aliases) -> bool {
+        match (resolve(orig, aliases), resolve(dest, aliases)) {
+            (Ty::None_, d) => !Self::admits_none_ty(&d, aliases),
+            (Ty::Union(a, b), _) => {
+                Self::presence_erased(&a, dest, aliases)
+                    || Self::presence_erased(&b, dest, aliases)
+            }
+            (Ty::List(o, ..), Ty::List(d, ..)) => {
+                Self::presence_erased(&o, &d, aliases)
+            }
+            (Ty::Map(ok, ov, ..), Ty::Map(dk, dv, ..)) => {
+                Self::presence_erased(&ok, &dk, aliases)
+                    || Self::presence_erased(&ov, &dv, aliases)
+            }
+            (Ty::Struct(of), Ty::Struct(df)) => of
+                .iter()
+                .zip(df.iter())
+                .any(|((_, ot), (_, dt))| {
+                    Self::presence_erased(ot, dt, aliases)
+                }),
+            _ => false,
+        }
+    }
+
+    /// Destino injertado con la presencia que `orig` trae y
+    /// `dest` no admite: la construccion conserva los tags de
+    /// presencia y la guarda contra `dest` puede fallar como
+    /// en el espec (`[none]` contra `[Int]`).
+    fn graft_presence(orig: &Ty, dest: &Ty, aliases: &Aliases) -> Ty {
+        match (resolve(orig, aliases), resolve(dest, aliases)) {
+            (Ty::None_, d) => {
+                if Self::admits_none_ty(&d, aliases) {
+                    dest.clone()
+                } else {
+                    Ty::union(dest.clone(), Ty::None_)
+                }
+            }
+            (Ty::Union(a, b), _) => {
+                if Self::presence_erased(&a, dest, aliases) {
+                    Self::graft_presence(&a, dest, aliases)
+                } else if Self::presence_erased(&b, dest, aliases) {
+                    Self::graft_presence(&b, dest, aliases)
+                } else {
+                    dest.clone()
+                }
+            }
+            (Ty::List(o, ..), Ty::List(d, ..)) => Ty::List(
+                Box::new(Self::graft_presence(&o, &d, aliases)),
+                0,
+                0,
+            ),
+            (Ty::Map(ok, ov, ..), Ty::Map(dk, dv, ..)) => Ty::Map(
+                Box::new(Self::graft_presence(&ok, &dk, aliases)),
+                Box::new(Self::graft_presence(&ov, &dv, aliases)),
+                0,
+                0,
+            ),
+            (Ty::Struct(of), Ty::Struct(df)) => Ty::Struct(
+                of.iter()
+                    .zip(df.iter())
+                    .map(|((n, ot), (_, dt))| {
+                        (
+                            n.clone(),
+                            Self::graft_presence(ot, dt, aliases),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => dest.clone(),
+        }
+    }
+
     fn retype_to(&self, node: &Node, dest: &Ty) {
+        // Nunca borrar presencia: si el valor trae `none` donde
+        // el destino no lo admite, se construye con la presencia
+        // injertada (y la guarda contra el destino falla).
+        let orig = node
+            .src_ty
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| node.ty());
+        let forced;
+        let dest: &Ty = if Self::presence_erased(&orig, dest, self.aliases)
+        {
+            forced = Self::graft_presence(&orig, dest, self.aliases);
+            node.src_ty.replace(Some(forced.clone()));
+            &forced
+        } else {
+            dest
+        };
         match &node.kind {
             Kind::List { elems } => {
                 let rt = resolve(dest, self.aliases);

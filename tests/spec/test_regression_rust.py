@@ -1718,6 +1718,103 @@ class TestStructNominalIdT0030(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestStructPrinterGuards(RustBase):
+    """Guardas e impresion de structs (cierre de residuos de
+    T-0029): la pertenencia contra destino struct camina los
+    campos (id nominal + campos), el impresor despacha por el
+    id del constructor del valor (no por el tipo estatico), las
+    uniones escalar|struct imprimen por clase admitiendo la
+    pila, y ningun `none` se pierde al re-tipificar un literal
+    (la construccion conserva la presencia para que la guarda
+    falle como el espec). Incluye el espejo fiel de `widen`
+    (alias desplegados en tipos almacenados)."""
+
+    PARITY = {
+        "decl_struct_no_struct": (
+            "P = (x: Int)\nmain(): none\n"
+            "    p: P = 1\n    print(p)\n"
+        ),
+        "decl_lista_struct_malo": (
+            "P = (x: Int)\nmain(): none\n"
+            "    xs: [P] = [1]\n    print(xs)\n"
+        ),
+        "imprime_nombre_del_ctor": (
+            "P = (x: Int)\nQ = (x: Int)\nmain(): none\n"
+            "    q: Q = P(x: 1)\n    print(q)\n"
+        ),
+        "imprime_ctor_int_en_real": (
+            "P = (x: Real)\nQ = (x: Int)\nmain(): none\n"
+            "    p: P = Q(x: 1)\n    print(p)\n"
+        ),
+        "union_struct_escalar": (
+            "P = (x: Int)\nmain(): none\n"
+            "    v: P | Int = P(x: 1)\n    print(v)\n"
+            "    v = 3\n    print(v)\n"
+        ),
+        "lista_struct_o_escalar": (
+            "P = (x: Int)\nmain(): none\n"
+            "    xs: [P | Int] = [P(x: 1), 2]\n    print(xs)\n"
+        ),
+        "guarda_assign_render_desplegado": (
+            "P = (x: Int)\nmain(): none\n"
+            "    p: P = P(x: 1)\n    p = 2\n    print(p)\n"
+        ),
+        "assign_none_a_lista_presencia": (
+            "main(): none\n"
+            "    xs: [Int | none] = [0]\n    xs = [none]\n"
+            "    print(xs)\n"
+        ),
+        "return_none_a_lista_int": (
+            "f(): [Int]\n    return [none]\nmain(): none\n"
+            "    print(f())\n"
+        ),
+        "arg_none_a_lista_int": (
+            "f(xs: [Int]): Int\n    return xs.len\nmain(): none\n"
+            "    print(f([none]))\n"
+        ),
+        "decl_mapa_none": (
+            "main(): none\n"
+            "    m: [Text: Int] = [\"a\": none]\n    print(m)\n"
+        ),
+        "none_por_indice_a_presencia": (
+            "main(): none\n"
+            "    xs: [Int | none] = [none]\n"
+            "    x: Int | none = none\n    x = xs[0]\n"
+            "    print(x)\n"
+        ),
+    }
+
+    STATIC = {
+        "binop_render_desplegado": (
+            "P = (x: Int)\nmain(): none\n"
+            "    p = P(x: 1)\n    print(p + 1)\n"
+        ),
+        "campo_sobre_union": (
+            "P = (x: Int)\nmain(): none\n"
+            "    v: P | Int = P(x: 1)\n    print(v.x)\n"
+        ),
+    }
+
+    def test_struct_printer_guards_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_static_render_desplegado(self):
+        for name, text in self.STATIC.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text})
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, out_s, err_s = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 2)
+                self.assertEqual(err_s, err)
+                self.assertEqual(out_s, "")
+
+
 class TestNumericUnionsT0026(RustBase):
     """T-0026 (uniones numericas): los elementos/campos/valores
     `Int | Real` (y las uniones con `Real` en general) viajan

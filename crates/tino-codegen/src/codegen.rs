@@ -16,6 +16,10 @@ const DEPTH_ADDR: u64 = RW_BASE;
 const HEAP_PTR_ADDR: u64 = RW_BASE + 8;
 const HEAP_START: u64 = RW_BASE + 0x1000;
 const HEAP_SIZE: u64 = 64 * 1024 * 1024;
+/// Suelo de la pila (principal o de tarea, mmap): los slots de
+/// ctor viven ahi y un struct en pila (`v: P | Int = P(..)`) debe
+/// contar como puntero en el despacho por clase.
+const STACK_FLOOR: u64 = 0x7F00_0000_0000;
 /// Pila de cada tarea (RFC 0007, seccion 5.2): mmap propio por tarea.
 const TASK_STACK_SIZE: i64 = 8 * 1024 * 1024;
 /// Globales del scheduler en el segmento RW (tras DEPTH y HEAP_PTR).
@@ -932,9 +936,15 @@ fn canonical_struct_name(t: &Ty, aliases: &Aliases) -> Option<String> {
 
 fn printer_for(t: &Ty, aliases: &Aliases) -> String {
     if let Ty::Struct(_) = t {
-        return canonical_struct_name(t, aliases)
-            .map(|n| format!("p_st_{n}"))
-            .unwrap_or_else(|| "p_int".into());
+        // despacho maestro por id nominal (la forma estatica
+        // puede diferir de la del valor: `p: P = Q(..)` con
+        // campos Int~Real ensanchados; el cuerpo correcto es
+        // el del constructor del valor)
+        return if canonical_struct_name(t, aliases).is_some() {
+            "p_st_any".into()
+        } else {
+            "p_int".into()
+        };
     }
     if let Ty::Name(n, _, _) = t {
         if !aliases.contains_key(n) {
@@ -942,9 +952,11 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
         }
         let r = resolve(t, aliases);
         if matches!(r, Ty::Struct(_)) {
-            return canonical_struct_name(t, aliases)
-                .map(|name| format!("p_st_{name}"))
-                .unwrap_or_else(|| "p_int".into());
+            return if canonical_struct_name(t, aliases).is_some() {
+                "p_st_any".into()
+            } else {
+                "p_int".into()
+            };
         }
         return printer_for(&r, aliases);
     }
@@ -2315,14 +2327,17 @@ fn emit_print_literal(
     Ok(())
 }
 
-/// p_st_N: escribe `Nombre(f: v, ...)` en stdout, espejo de render(spec).
+/// Cuerpo de un impresor de structs: escribe `Nombre(f: v, ...)`
+/// en stdout, espejo de render(spec). La etiqueta la pone el
+/// despachante de grupo (o `p_st_N` si el grupo tiene un nombre).
 fn emit_struct_printer(
     a: &mut Asm,
+    label: &str,
     name: &str,
     fts: &[(String, Ty)],
     aliases: &Aliases,
 ) {
-    a.mark(&format!("p_st_{name}"));
+    a.mark(label);
     a.b.push(0x41);
     a.b.push(0x54); // push r12
     a.b.extend(&[0x49, 0x89, 0xFC]); // mov r12, rdi
@@ -2744,11 +2759,36 @@ pub fn compile(
             &mut st_list,
         );
     }
-    for (name, fts) in &st_list {
+    for (_name, fts) in &st_list {
         for (_, ft) in fts {
             register_print_ty(&mut a, ft, aliases);
         }
-        emit_struct_printer(&mut a, name, fts, aliases);
+    }
+    // impresoras de structs: un despacho maestro por el id
+    // nominal de la palabra 0 (T-0030) a los cuerpos de cada
+    // nombre. El impreso lo dirige el constructor del valor, no
+    // el tipo estatico del sitio: `q: Q = P(..)` imprime `P(..)`
+    // y `p: P = Q(..)` (Int ensanchado a Real) imprime con el
+    // layout plano de Q, no con el pareado de P.
+    if !st_list.is_empty() {
+        a.mark("p_st_any");
+        a.b.extend(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] (id nominal)
+        let mut bodies: Vec<(String, Vec<(String, Ty)>, String)> =
+            Vec::new();
+        for (name, fts) in &st_list {
+            let lbl = a.label();
+            let id = a.ctor_id(name);
+            a.b.extend(&[0x48, 0x3D]); // cmp rax, id
+            a.b.extend(&(id as i32).to_le_bytes());
+            a.jcc(4, &lbl); // je: este constructor
+            bodies.push((name.clone(), fts.clone(), lbl));
+        }
+        let def_lbl = bodies[0].2.clone();
+        a.jmp(&def_lbl);
+        for (name, fts, lbl) in &bodies {
+            a.mark(&format!("p_st_{name}"));
+            emit_struct_printer(&mut a, lbl, name, fts, aliases);
+        }
     }
     // ---- impresoras de listas (tipadas, recursivas)
     let mut li = 0;
@@ -4617,7 +4657,15 @@ impl Asm {
                             let fin_l = self.label();
                             let sc_l = self.label();
                             self.mov_rax_r9();
-                            emit_ptr_class_jump(self, &ptr_l, &sc_l);
+                            emit_ptr_class_jump(
+                                self,
+                                &ptr_l,
+                                &sc_l,
+                                matches!(
+                                    resolve(ptr_ty, aliases),
+                                    Ty::Struct(_)
+                                ),
+                            );
                             self.mark(&sc_l);
                             self.mov_rr(Reg::Rdi, Reg::R9);
                             self.call(scalar);
@@ -7037,6 +7085,24 @@ impl Asm {
         }
         let src_t = resolve(&e.src_ty_or_ty(), aliases);
         let layout_t = resolve(&e.ty(), aliases);
+        if !ctx.in_pred
+            && !Self::ty_admits_none(g, aliases)
+            && sentinel_presence_ty(
+                &eff_ty(e, frame, aliases),
+                aliases,
+            )
+        {
+            // el centinela 0 ES el ausente en este layout: sin
+            // tag en rcx que lo diga, manda el propio valor
+            let present_l = self.label();
+            self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+            self.jcc(5, &present_l); // jne: presente
+            self.mov_r9_rax();
+            self.mov_rax_imm32(0);
+            self.b.extend(&[0x41, 0xBA, 0x02, 0x00, 0x00, 0x00]); // mov r10d, 2
+            self.jmp(&absent_end);
+            self.mark(&present_l);
+        }
         let dst_t = resolve(g, aliases);
         if let (Some(se), Some(ge)) = (chan_elem(&src_t), chan_elem(&dst_t)) {
             if subset3(&se, &ge, aliases) == Trit::Yes {
@@ -7376,8 +7442,9 @@ impl Asm {
                 self.add_rr(Reg::Rcx, Reg::Rax);
                 self.load_mem(Reg::Rax, Reg::Rcx, 8); // elemento i
                 if paired_walk && is_int_target(elem, aliases) {
-                    // con tag flotante el elemento no es Int
-                    self.b.extend(&[0x48, 0x83, 0x79, 0x08, 0x00]); // cmp qword [rcx+8], 0
+                    // con tag flotante (o ausente) el elemento no
+                    // es Int: el tag va tras el payload ([rcx+16])
+                    self.b.extend(&[0x48, 0x83, 0x79, 0x10, 0x00]); // cmp qword [rcx+16], 0
                     self.jcc(5, &false_l); // jne: forma flotante
                 }
                 let eh = hint.and_then(|h| list_elem_hint(h, aliases));
@@ -7493,6 +7560,133 @@ impl Asm {
                 self.jmp(&end_l);
                 self.mark(&false_l);
                 self.pop_rax();
+                self.pop_reg(Reg::R9);
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+            }
+            Ty::Struct(tfields) => {
+                // pista de layout no-struct: la clase no casa
+                // (fit_in False); sin pista, el layout destino.
+                // Esto va antes que cualquier salto a `end_l`:
+                // los retornos tempranos no la dejan marcada.
+                let src_fields = match layout {
+                    Some(l) => struct_fields_of_ty(l, aliases),
+                    None => Some(tfields.clone()),
+                };
+                let src_fields = match src_fields {
+                    Some(f) => f,
+                    None => {
+                        self.mov_rax_imm32(0);
+                        return Ok(());
+                    }
+                };
+                if src_fields.len() != tfields.len() {
+                    // aridades distintas: nunca pertenece
+                    self.mov_rax_imm32(0);
+                    return Ok(());
+                }
+                // valor nulo (none vivo de una union): no es struct
+                let nz_l = self.label();
+                self.mov_rax_r9();
+                self.test_rax();
+                self.jcc(5, &nz_l); // jne: hay puntero
+                self.mov_rax_imm32(0);
+                self.jmp(&end_l);
+                self.mark(&nz_l);
+                // clase: un escalar chico no es un struct (la
+                // pista de layout puede mentir cuando el literal
+                // se re-tipa al declarado: `[P] = [1]`; sin este
+                // chequeo el id se lee de la direccion 1)
+                let ptr_l = self.label();
+                self.mov_rax_r9();
+                self.cmp_rax_imm(BASE as i64);
+                self.jcc(13, &ptr_l); // jge (con signo): puntero
+                self.mov_rax_imm32(0);
+                self.jmp(&end_l);
+                self.mark(&ptr_l);
+                // identidad nominal: la palabra 0 debe ser el id
+                // de un constructor con esta misma forma (una
+                // lista/mapa/otro struct no cuela por el hueco de
+                // clase, T-0002). Sin grupo (struct anonimo sin
+                // alias) no hay ids que exigir.
+                let tkey = ty_key(
+                    &Ty::Struct(tfields.clone()),
+                    aliases,
+                    &mut std::collections::HashSet::new(),
+                );
+                let mut group_ids: Vec<i64> = Vec::new();
+                let mut alias_names: Vec<String> =
+                    aliases.keys().cloned().collect();
+                alias_names.sort();
+                for n in &alias_names {
+                    let nt = Ty::Name(n.clone(), 0, 0);
+                    if matches!(resolve(&nt, aliases), Ty::Struct(_))
+                        && ty_key(
+                            &nt,
+                            aliases,
+                            &mut std::collections::HashSet::new(),
+                        ) == tkey
+                    {
+                        group_ids.push(self.ctor_id(n));
+                    }
+                }
+                if !group_ids.is_empty() {
+                    let id_ok = self.label();
+                    self.load_mem(Reg::Rax, Reg::R9, 0); // id nominal
+                    for id in &group_ids {
+                        self.b.extend(&[0x48, 0x3D]); // cmp rax, id
+                        self.b.extend(&(*id as i32).to_le_bytes());
+                        self.jcc(4, &id_ok); // je: constructor del grupo
+                    }
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                    self.mark(&id_ok);
+                }
+                let (src_layout, _) = struct_layout(&src_fields, aliases);
+                let f_l = self.label();
+                self.push_reg(Reg::R9); // ptr
+                for (i, (_, ft)) in tfields.iter().enumerate() {
+                    let (off, paired) = src_layout
+                        .get(i)
+                        .copied()
+                        .unwrap_or((8 + 8 * i as i32, false));
+                    self.load_mem(Reg::Rax, Reg::Rsp, 0); // ptr
+                    if paired && is_int_target(ft, aliases) {
+                        // tag flotante en el campo: no es Int
+                        if (-128..=127).contains(&(off + 8)) {
+                            self.b.extend(&[0x48, 0x83, 0x78, (off + 8) as u8, 0x00]); // cmp qword [rax+off+8], 0
+                        } else {
+                            self.b.extend(&[0x48, 0x83, 0xB8]); // cmp qword [rax+off32], 0
+                            self.b.extend(&(off + 8).to_le_bytes());
+                            self.b.push(0x00);
+                        }
+                        self.jcc(5, &f_l); // jne: forma flotante
+                    }
+                    if (-128..=127).contains(&off) {
+                        self.b.extend(&[0x48, 0x8B, 0x40, off as u8]); // mov rax,[rax+off]
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x80]); // mov rax,[rax+off32]
+                        self.b.extend(&off.to_le_bytes());
+                    }
+                    let fh = src_fields
+                        .get(i)
+                        .map(|(_, t)| t.clone());
+                    self.emit_fits_h(
+                        Reg::Rax,
+                        ft,
+                        fh.as_ref(),
+                        fh.as_ref(),
+                        frame,
+                        ctx,
+                        aliases,
+                    )?;
+                    self.test_rax();
+                    self.jcc(4, &f_l); // je: campo no pertenece
+                }
+                self.pop_reg(Reg::R9); // ptr original
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&f_l);
                 self.pop_reg(Reg::R9);
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
@@ -7906,7 +8100,12 @@ fn emit_mix_list_printer(a: &mut Asm, name: &str, ptr_elem: &Ty, scalar: &str, a
     let cptr = a.label();
     let cfin = a.label();
     let csc = a.label();
-    emit_ptr_class_jump(a, &cptr, &csc);
+    emit_ptr_class_jump(
+        a,
+        &cptr,
+        &csc,
+        matches!(resolve(ptr_elem, aliases), Ty::Struct(_)),
+    );
     a.mark(&csc);
     a.call(scalar);
     a.jmp(&cfin);
@@ -8046,7 +8245,12 @@ fn emit_mix_scalar_printer(
     a.mov_rr(Reg::Rax, Reg::Rdi);
     let ptr_l = a.label();
     let sc_l = a.label();
-    emit_ptr_class_jump(a, &ptr_l, &sc_l);
+    emit_ptr_class_jump(
+        a,
+        &ptr_l,
+        &sc_l,
+        matches!(resolve(pt, aliases), Ty::Struct(_)),
+    );
     a.mark(&sc_l);
     a.jmp(scalar);
     a.mark(&ptr_l);
@@ -8059,7 +8263,12 @@ fn emit_mix_scalar_printer(
 /// despacho por clase de los mensajes de guarda (T-0023) para que un
 /// entero grande (que finge puntero ante la guarda) no crashee al
 /// imprimirse como texto.
-fn emit_ptr_class_jump(a: &mut Asm, ptr_l: &str, scalar_l: &str) {
+fn emit_ptr_class_jump(
+    a: &mut Asm,
+    ptr_l: &str,
+    scalar_l: &str,
+    admit_stack: bool,
+) {
     a.cmp_rax_imm(BASE as i64);
     a.jcc(12, scalar_l); // jl: < BASE (o negativo) -> escalar
     a.movabs_r64(Reg::Rcx, 0); // .etext via relocacion absoluta
@@ -8070,8 +8279,14 @@ fn emit_ptr_class_jump(a: &mut Asm, ptr_l: &str, scalar_l: &str) {
     a.cmp_rax_imm(HEAP_START as i64);
     a.jcc(2, scalar_l); // jb: hueco sin mapear entre segmentos
     a.cmp_rax_imm((HEAP_START + HEAP_SIZE) as i64);
-    a.jcc(3, scalar_l); // jae: pasado el heap -> escalar
-    a.jmp(ptr_l);
+    a.jcc(2, ptr_l); // jb: dentro del heap
+    if admit_stack {
+        // la rama puntero es struct: sus valores pueden vivir
+        // en la pila (slot de ctor), no solo en el heap
+        a.cmp_rax_imm(STACK_FLOOR as i64);
+        a.jcc(3, ptr_l); // jae: zona de pila -> puntero
+    }
+    a.jmp(scalar_l);
 }
 
 /// Plan de impresion para el mensaje de guarda dinamico.
@@ -8179,6 +8394,22 @@ fn leaf_step_paired(path: &[tino_syntax::parser::TargetStep]) -> bool {
 /// el contenedor buscado (lista si `want_list`, mapa si no)?
 /// Solo clases definidas deciden: uniones, inter, any y never
 /// no (el recorrido habitual sigue mandando).
+/// Campos del primer miembro struct de `t` (tras desenvolver
+/// uniones e `Where`): el layout real de un valor cuya pista de
+/// tipo es una union con rama struct.
+fn struct_fields_of_ty(
+    t: &Ty,
+    aliases: &Aliases,
+) -> Option<Vec<(String, Ty)>> {
+    match resolve(t, aliases) {
+        Ty::Struct(f) => Some(f),
+        Ty::Union(a, b) | Ty::Inter(a, b) => struct_fields_of_ty(&a, aliases)
+            .or_else(|| struct_fields_of_ty(&b, aliases)),
+        Ty::Where { base, .. } => struct_fields_of_ty(&base, aliases),
+        _ => None,
+    }
+}
+
 fn definite_other_container(l: &Ty, aliases: &Aliases, want_list: bool) -> bool {
     match resolve(l, aliases) {
         Ty::List(..) => !want_list,
