@@ -241,12 +241,12 @@ sin salida falsa salvo el residual 1.
 
 Residuos que mantienen el ticket abierto:
 
-1. **Predicados `where` con candidatos >= 2^53**: la guarda
-   discrimina forma por rango (`emit_fits_h` no recibe el tag
-   del candidato), asi que acepta o rechaza mal en la frontera
-   (`x: Real where x < 9007199254740992` acepta 9007199254740993).
-   Preexistente; cerrarlo exige plomeria del tag del candidato
-   por todas las entradas de `emit_fits_h`.
+1. ~~**Predicados `where` con candidatos >= 2^53**~~ CERRADO
+   (ver avance al final): el tag del candidato viaja en `rcx`,
+   se aparta en slots del marco (`cand_tag`/`pred_tag`) por
+   todas las entradas de `emit_fits_h` y las comparaciones del
+   predicado discriminan por forma real; los brazos contenedores
+   pasan el tag del elemento/campo/valor.
 2. Payloads de canal etiquetados (rc 2 honesto, punto 4).
 3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
    punto 3).
@@ -255,3 +255,50 @@ Residuos que mantienen el ticket abierto:
    parser (+-(2^63-1)); el espec lo acepta. Ajeno a los tags.
 6. Cosmetico: el diagnostico de `change xs[0]` subraya 2
    caracteres donde el espec subraya 1.
+
+### Avance: plomeria del tag en predicados `where` (2026-12-31)
+
+Cerrado el residual 1. Convencion: el tag de forma del candidato
+viaja en `rcx` a la entrada de `emit_guard`/`emit_fits_h` (los
+llamadores lo normalizan con `emit_tag_for` o
+`emit_range_tag_rcx`); `emit_fits_h` lo aparta en el slot
+`cand_tag` del marco, las ramas de union/inter lo restauran
+antes de la segunda rama, y el brazo `Where` copia
+`cand_tag -> pred_tag` ANTES del fits base (que pisa `cand_tag`
+con tags de elementos) y preserva tag y candidato a traves de
+la emision del predicado (`push [pred_tag]` / `push r9`). Dentro
+del predicado, la variable ligadora y su negacion leen el tag
+de `pred_tag` (ruta `emit_bin_tagged` / `emit_operands_with_tags`
+/ `emit_eq_presence`). Los brazos lista/mapa/struct cargan el
+tag del elemento/valor/campo (layout pareado) o un tag por rango
+(sin tag) en `rcx` antes de recursar; lo mismo en colas de canal
+y handles `Shared`/`Permit`. El marco reserva dos slots fijos
+(`cand_tag=-112`, `pred_tag=-120`) y los locales empiezan en
+`-136`.
+
+Verificado: `x > 9007199254740992` acepta 9007199254740993
+(literal, variable, parametro via llamada, binario, lista, mapa,
+struct, asignacion, `in`) y rechaza por la frontera en el otro
+sentido (`x < 9007199254740992`, igualdad, `-x`); regresiones en
+`TestExactCompareT0026` (19 casos nuevos: 40 paridad + 6 rc 2).
+Suite 377 / 377 subtests y oracle 89/89 en verde; el barrido ya
+no muestra la falsa aceptacion `q39b`.
+
+Residuos nuevos que mantienen el ticket abierto:
+
+7. **Fits escalares ciegos a la forma (salida falsa)**: los
+   brazos `Int`/`Bool`/`Text`/`Bytes` de `emit_fits_h` devuelven
+   "pertenece" sin pista de clase mixta, confiando en el chequeo
+   estatico; un valor float-form llega a variables `Int` y
+   listas `[Bool]` sin guarda (`x: Real = 1.5` cabe en
+   `y: Int = x` y se imprime `1.5`; `[1.5]` cabe en
+   `[Int | Text]`). El checker deja pasar `Int <- Real`
+   (subconjunto numerico) delegando en el tag: hay que usarlo
+   en los fits (`cand_tag` ya viaja a la entrada).
+8. **Impresion de uniones mixtas con `Real` (salida falsa)**:
+   `Real | Text` viaja plano (sin tag); el printer mixto usa
+   `q_real_f` por clase y un entero >= 2^53 se imprime como
+   double subnormal (`y: Real | Text = 9007199254740993` imprime
+   `4.450147717014404e-308`). Igual en elementos de lista/mapa,
+   campos y retornos. Cerrar exige tag de forma en la
+   representacion mixta (RFC) o rc 2 honesto interino.

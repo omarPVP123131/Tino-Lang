@@ -2236,6 +2236,130 @@ class TestExactCompareT0026(RustBase):
             "    y: Big = 1.5\n"
             "    print(y)\n"
         ),
+        "pred_big_acepta": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_big_float_acepta": (
+            "Big = x: Real where x > 9007199254740992.0\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_big_rechaza": (
+            "Big = x: Real where x < 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_big_igualdad_rechaza": (
+            "Big = x: Real where x == 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_float_rechaza": (
+            "Big = x: Real where x > 2.0\n"
+            "main(): none\n"
+            "    y: Big = 1.5\n"
+            "    print(y)\n"
+        ),
+        "pred_lista_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    ys: [Big] = [9007199254740993, 9007199254740995]\n"
+            "    print(ys)\n"
+        ),
+        "pred_lista_big_rechaza": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    ys: [Big] = [9007199254740991]\n"
+            "    print(ys)\n"
+        ),
+        "pred_mapa_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    m: [Text: Big] = [\"a\": 9007199254740993]\n"
+            "    print(m)\n"
+        ),
+        "pred_struct_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "P = (x: Big)\n"
+            "main(): none\n"
+            "    a: P = P(x: 9007199254740993)\n"
+            "    print(a)\n"
+        ),
+        "pred_llamada_big": (
+            "f(): Real\n"
+            "    return 9007199254740993\n"
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = f()\n"
+            "    print(y)\n"
+        ),
+        "pred_bin_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    x: Real = 9007199254740992\n"
+            "    y: Big = x + 1\n"
+            "    print(y)\n"
+        ),
+        "pred_var_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    y: Big = x\n"
+            "    print(y)\n"
+        ),
+        "pred_float_var": (
+            "Pos = x: Real where x > 0.0\n"
+            "main(): none\n"
+            "    x: Real = 1.5\n"
+            "    y: Pos = x\n"
+            "    print(y)\n"
+        ),
+        "pred_lista_float_big": (
+            "Big = x: Real where x < 9007199254740994.0\n"
+            "main(): none\n"
+            "    ys: [Big] = [9007199254740992.0]\n"
+            "    print(ys)\n"
+        ),
+        "pred_in_expr": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    x: Real = 9007199254740993\n"
+            "    print(x in Big)\n"
+            "    z: Real = 5\n"
+            "    print(z in Big)\n"
+        ),
+        "pred_neg_rechaza": (
+            "Neg = x: Real where -x < 9007199254740992\n"
+            "main(): none\n"
+            "    y: Neg = -9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_y_big": (
+            "Big = x: Real where x > 9007199254740992 and x < 9007199254740994.0\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_asign_big": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740995\n"
+            "    y = 9007199254740993\n"
+            "    print(y)\n"
+        ),
+        "pred_asign_big_rechaza": (
+            "Big = x: Real where x > 9007199254740992\n"
+            "main(): none\n"
+            "    y: Big = 9007199254740995\n"
+            "    y = 9007199254740991\n"
+            "    print(y)\n"
+        ),
     }
 
     HONEST = {

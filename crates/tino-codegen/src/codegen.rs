@@ -387,6 +387,20 @@ impl Asm {
         }
     }
 
+    /// Tag de forma por rango en rcx (payload en rax): para
+    /// candidatos sin nodo ni tags en memoria (elementos de
+    /// listas/mapas planos, valores encolados).
+    fn emit_range_tag_rcx(&mut self) {
+        let int_l = self.label();
+        let done_l = self.label();
+        self.jcc_intform(0, &int_l);
+        self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+        self.jmp(&done_l);
+        self.mark(&int_l);
+        self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+        self.mark(&done_l);
+    }
+
     /// Salta a `int_l` si `n` tiene forma entera: por forma estatica,
     /// por tag en memoria (locales etiquetados) o, en transicion, por
     /// la discriminacion por rango heredada.
@@ -598,6 +612,8 @@ struct Ctx {
 #[derive(Clone)]
 pub struct Frame {
     pred: i32,
+    pred_tag: i32,
+    cand_tag: i32,
     buf_end: i32,
     clos: i32,
     lp1: i32,
@@ -660,7 +676,7 @@ impl Binder {
         // n deja fijos: clos=-8, pred=-16, buf_end=-80 (iguales en todo marco)
         Binder {
             scopes: vec![HashMap::new()],
-            n: 112,
+            n: 128,
             ctor_names: HashMap::new(),
             forms: seed,
             tag_slots: HashMap::new(),
@@ -735,9 +751,11 @@ impl Binder {
     fn finish(&mut self, _buf: i32) -> Frame {
         let frame = (self.n + 15) & !15;
         // layout desde rbp: buf[-8..-72] clos -80 pred -88 lp1 -96 lp2 -104
-        // locales desde -120
+        // cand_tag -112 pred_tag -120; locales desde -136
         Frame {
             pred: -88,
+            pred_tag: -120,
+            cand_tag: -112,
             buf_end: -8,
             clos: -80,
             lp1: -96,
@@ -3112,7 +3130,7 @@ pub fn compile(
 }
 
 /// Copia los argumentos entrantes ([rbp+16+8*(n-1-i)]) a sus slots
-/// locales (-120-8i: los params se asignan primero en el binder).
+/// locales (-136-8i: los params se asignan primero en el binder).
 fn copy_args(a: &mut Asm, params: &[tino_syntax::parser::Param], frame: &Frame) {
     // La pila de entrada trae un item por argumento y uno mas (el
     // tag, encima del payload) por parametro `Real` (fase 1).
@@ -3162,7 +3180,7 @@ fn emit_writeback(
             .params
             .get(i)
             .copied()
-            .unwrap_or((-120 - 8 * i as i32, None));
+            .unwrap_or((-136 - 8 * i as i32, None));
         let disp = 16 + 8 * total + 8 * j;
         a.b.push(0x50); // push rax (valor de retorno)
         a.b.push(0x51); // push rcx (el tag de retorno viaja en rcx)
@@ -4104,6 +4122,7 @@ impl Asm {
                 None => {
                     self.emit(a, frame, ctx, aliases)?;
                     self.pop_rax();
+                    self.emit_tag_for(a, frame, aliases);
                     let ht = a.ty();
                     self.emit_fits_h(Reg::Rax, ty, Some(&ht), Some(&ht), frame, ctx, aliases)?;
                 }
@@ -5952,6 +5971,10 @@ impl Asm {
                 self.b.extend(&[0x48, 0xC7, 0xC1, 0x02, 0x00, 0x00, 0x00]); // mov rcx, 2
             } else if let Some(toff) = tagged_real(n, frame, aliases) {
                 self.load_rbp(toff, Reg::Rcx);
+            } else if ctx.in_pred && is_pred_var(n) {
+                // variable del predicado: su tag de forma lo
+                // dejo la guarda `where` en el slot reservado
+                self.load_rbp(frame.pred_tag, Reg::Rcx);
             } else if !ctx.in_pred && presence_tagged_reg(n, frame, aliases) {
                 // rcx ya lleva el tag (convencion rcx_tagged)
             } else if !ctx.in_pred && sentinel_operand(n, frame, aliases) {
@@ -6039,13 +6062,17 @@ impl Asm {
             // alguna forma float rige la promocion a float.
             let fa = cmp_form(
                 a,
-                a_idx || tagged_real(a, frame, aliases).is_some(),
+                a_idx
+                    || tagged_real(a, frame, aliases).is_some()
+                    || (ctx.in_pred && is_pred_var(a)),
                 frame,
                 aliases,
             );
             let fb = cmp_form(
                 b,
-                b_idx || tagged_real(b, frame, aliases).is_some(),
+                b_idx
+                    || tagged_real(b, frame, aliases).is_some()
+                    || (ctx.in_pred && is_pred_var(b)),
                 frame,
                 aliases,
             );
@@ -6302,10 +6329,12 @@ impl Asm {
         }
         let ap = paired_tag_read(a, frame, aliases)
             || cap_tagged_var(a, frame)
-            || tagged_real(a, frame, aliases).is_some();
+            || tagged_real(a, frame, aliases).is_some()
+            || (ctx.in_pred && is_pred_var(a));
         let bp = paired_tag_read(b, frame, aliases)
             || cap_tagged_var(b, frame)
-            || tagged_real(b, frame, aliases).is_some();
+            || tagged_real(b, frame, aliases).is_some()
+            || (ctx.in_pred && is_pred_var(b));
         match op {
             "+" | "-" | "*" | "/" | "%" => {
                 self.emit_float_arith(e, a, b, frame, op, ctx, aliases, ap, bp)
@@ -7601,6 +7630,7 @@ impl Asm {
             self.load_mem(Reg::Rcx, Reg::Rax, 24); // queue
             self.add_rr(Reg::Rcx, Reg::Rdx);
             self.load_mem(Reg::Rax, Reg::Rcx, 0); // valor encolado
+            self.emit_range_tag_rcx();
             self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases)?;
             self.test_rax();
             self.jcc(4, &false_l); // je: no pertenece
@@ -7637,6 +7667,7 @@ impl Asm {
             self.push_reg(Reg::R9);
             self.load_mem(Reg::Rax, Reg::R9, 0); // bloque
             self.load_mem(Reg::Rax, Reg::Rax, 0); // valor guardado
+            self.emit_range_tag_rcx();
             let r = self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases);
             self.pop_reg(Reg::R9); // restaura el handle en r9
             return r;
@@ -7650,6 +7681,9 @@ impl Asm {
             self.mov_rax_imm32(0);
             return Ok(());
         }
+        // rcx = tag de forma del candidato (lo apartan y
+        // consumen los predicados `where` via cand_tag/pred_tag)
+        self.emit_tag_for(e, frame, aliases);
         let r = self.emit_fits_h(
             Reg::Rax, g, Some(&src_t), Some(&layout_t), frame, ctx, aliases,
         );
@@ -7681,6 +7715,12 @@ impl Asm {
             Reg::Rax => self.mov_r9_rax(),
             _ => return Err(internal("emit_fits: registro no soportado")),
         }
+        // El tag de forma del candidato (en rcx por convencion
+        // de los llamadores) se aparta aqui: los brazos que
+        // recursan sobre el mismo valor lo restauran desde el
+        // slot antes de cada llamada; el brazo Where lo copia
+        // a pred_tag para evaluar el predicado.
+        self.store_rbp(frame.cand_tag, Reg::Rcx);
         // Clase estatica del valor incompatible con el destino
         // (`m: [Text: Real] = []`): fit_in del espec es False por
         // clase; sin esto el recorrido lee el heap con la forma
@@ -7807,6 +7847,7 @@ impl Asm {
                 self.jcc(4, &try_b); // je: probar la otra rama
                 self.jmp(&end_l);
                 self.mark(&try_b);
+                self.load_rbp(frame.cand_tag, Reg::Rcx);
                 self.emit_fits_h(Reg::R9, y, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
@@ -7819,6 +7860,7 @@ impl Asm {
                 self.emit_fits_h(Reg::R9, x, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
+                self.load_rbp(frame.cand_tag, Reg::Rcx);
                 self.emit_fits_h(Reg::R9, y, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
@@ -7829,6 +7871,11 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Where { base, pred, .. } => {
+                // El tag del candidato va a su slot ANTES del
+                // fits base (que puede pisar cand_tag con tags
+                // de elementos); el predicado lo lee de ahi.
+                self.load_rbp(frame.cand_tag, Reg::Rax);
+                self.store_rbp(frame.pred_tag, Reg::Rax);
                 self.emit_fits_h(Reg::R9, base, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
@@ -7837,13 +7884,21 @@ impl Asm {
                 ctx.in_pred = true;
                 // El candidato vive en r9 durante todo el
                 // guard: un predicado por la ruta etiquetada lo
-                // pisaria (pop_operands_with_tags usa r9/r8).
+                // pisaria (pop_operands_with_tags usa r9/r8). El
+                // slot del tag se preserva igual: un `in` dentro
+                // del predicado podria pisarlo con su candidato.
+                self.b.extend(&[0xFF, 0xB5]); // push [pred_tag] (disp32)
+                self.b.extend(&frame.pred_tag.to_le_bytes());
                 self.b.extend(&[0x41, 0x51]); // push r9
                 let r = self.emit(pred, frame, ctx, aliases);
                 ctx.in_pred = saved;
                 r?;
                 self.pop_rax(); // resultado del predicado
                 self.b.extend(&[0x41, 0x59]); // pop r9 (candidato)
+                self.mov_rr(Reg::R10, Reg::Rax);
+                self.pop_rax(); // tag guardado
+                self.store_rbp(frame.pred_tag, Reg::Rax);
+                self.mov_rr(Reg::Rax, Reg::R10);
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.mov_rax_imm32(1);
@@ -7892,6 +7947,11 @@ impl Asm {
                     // es Int: el tag va tras el payload ([rcx+16])
                     self.b.extend(&[0x48, 0x83, 0x79, 0x10, 0x00]); // cmp qword [rcx+16], 0
                     self.jcc(5, &false_l); // jne: forma flotante
+                }
+                if paired_walk {
+                    self.load_mem(Reg::Rcx, Reg::Rcx, 16); // tag del elemento
+                } else {
+                    self.emit_range_tag_rcx();
                 }
                 let eh = hint.and_then(|h| list_elem_hint(h, aliases));
                 let lh = layout.and_then(|h| list_elem_hint(h, aliases));
@@ -7981,7 +8041,13 @@ impl Asm {
                         self.b.extend(&[0x48, 0x83, 0x78, 0x08, 0x00]); // cmp qword [rax+8], 0
                         self.jcc(5, &false_l); // jne: forma flotante
                     }
+                    if paired_walk && disp == 32 {
+                        self.load_mem(Reg::Rcx, Reg::Rax, 8); // tag del valor
+                    }
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+                    if !(paired_walk && disp == 32) {
+                        self.emit_range_tag_rcx();
+                    }
                     let ct: &Ty = ct;
                     self.emit_fits_h(
                         Reg::Rax,
@@ -8108,11 +8174,17 @@ impl Asm {
                         }
                         self.jcc(5, &f_l); // jne: forma flotante
                     }
+                    if paired {
+                        self.load_mem(Reg::Rcx, Reg::Rax, off + 8); // tag del campo
+                    }
                     if (-128..=127).contains(&off) {
                         self.b.extend(&[0x48, 0x8B, 0x40, off as u8]); // mov rax,[rax+off]
                     } else {
                         self.b.extend(&[0x48, 0x8B, 0x80]); // mov rax,[rax+off32]
                         self.b.extend(&off.to_le_bytes());
+                    }
+                    if !paired {
+                        self.emit_range_tag_rcx();
                     }
                     let fh = src_fields
                         .get(i)
@@ -9477,6 +9549,18 @@ fn var_tag_slot(n: &Node, frame: &Frame) -> Option<i32> {
         // para el resultado (la variable no se toca al negar)
         Kind::Neg { a } => var_tag_slot(a, frame),
         _ => None,
+    }
+}
+
+/// ¿Es la variable del predicado `where` en curso? En un
+/// predicado, `emit(Var)` carga siempre el candidato desde
+/// el slot pred (ver Kind::Var), asi que cualquier variable
+/// desnuda (o negada) es la variable del predicado.
+fn is_pred_var(n: &Node) -> bool {
+    match &n.kind {
+        Kind::Var(_) => true,
+        Kind::Neg { a } => is_pred_var(a),
+        _ => false,
     }
 }
 
