@@ -1554,9 +1554,6 @@ class TestAuditTail(RustBase):
             ("int_o_bool_escalar_escalar",
              'main(): none\n    xs: [Int | Bool] = [1, true]\n'
              '    print(xs)\n'),
-            ("real_o_texto",
-             'main(): none\n    xs: [Real | Text] = [1.5, "a"]\n'
-             '    print(xs)\n'),
             ("dos_ramas_puntero",
              'P = (x: Int)\nmain(): none\n'
              '    xs: [P | Text] = [P(x: 1), "a"]\n    print(xs)\n'),
@@ -1598,7 +1595,12 @@ class TestUndispatchableUnionsT0029(RustBase):
             "    xs: [Int | [Text: Int]] = [1, [\"a\": 2]]\n"
             "    print(xs)\n"
         ),
-        "mapa_o_none_en_lista": (
+                "dos_structs": (
+            "P = (x: Int)\nQ = (y: Text)\nmain(): none\n"
+            "    xs: [P | Q] = [P(x: 1), Q(y: \"a\")]\n"
+            "    print(xs)\n"
+        ),
+"mapa_o_none_en_lista": (
             "main(): none\n"
             "    xs: [[Text: Int] | none] = [[\"a\": 1], none]\n"
             "    print(xs)\n"
@@ -1619,11 +1621,6 @@ class TestUndispatchableUnionsT0029(RustBase):
         "mapas_distintas_firmas": (
             "main(): none\n"
             "    xs = [[\"a\": 1, \"b\": 2.5], [\"a\": 1]]\n"
-            "    print(xs)\n"
-        ),
-        "dos_structs": (
-            "P = (x: Int)\nQ = (y: Text)\nmain(): none\n"
-            "    xs: [P | Q] = [P(x: 1), Q(y: \"a\")]\n"
             "    print(xs)\n"
         ),
         "listas_distinto_elemento": (
@@ -1746,6 +1743,19 @@ class TestStructPrinterGuards(RustBase):
             "P = (x: Real)\nQ = (x: Int)\nmain(): none\n"
             "    p: P = Q(x: 1)\n    print(p)\n"
         ),
+        "lista_real_o_texto": (
+            "main(): none\n"
+            "    xs: [Real | Text] = [1.5, \"a\"]\n    print(xs)\n"
+        ),
+        "escalar_real_o_texto": (
+            "main(): none\n"
+            "    v: Real | Text = 1.5\n    print(v)\n"
+            "    v = \"a\"\n    print(v)\n"
+        ),
+        "union_dos_structs_escalar": (
+            "P = (x: Int)\nQ = (y: Text)\nmain(): none\n"
+            "    v: P | Q = Q(y: \"a\")\n    print(v)\n"
+        ),
         "union_struct_escalar": (
             "P = (x: Int)\nmain(): none\n"
             "    v: P | Int = P(x: 1)\n    print(v)\n"
@@ -1801,6 +1811,30 @@ class TestStructPrinterGuards(RustBase):
                 _src, _exe, _cert, tuple_c, tuple_s = \
                     self.run_both({"main.tino": text})
                 self.assertEqual(tuple_c, tuple_s)
+
+    HONEST = {
+        # dos clases escalares tras el puntero: el despacho no
+        # distingue true de 1 (antes imprimia 1 en silencio)
+        "escalar_int_bool_texto": (
+            "main(): none\n"
+            "    v: Int | Bool | Text = true\n    print(v)\n"
+        ),
+        "lista_int_bool_texto": (
+            "main(): none\n"
+            "    xs: [Int | Bool | Text] = [true, \"a\"]\n"
+            "    print(xs)\n"
+        ),
+    }
+
+    def test_multi_scalar_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
 
     def test_static_render_desplegado(self):
         for name, text in self.STATIC.items():

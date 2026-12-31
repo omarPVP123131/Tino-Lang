@@ -1009,6 +1009,11 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
                 identical_list_sig(&Ty::Union(a.clone(), b.clone()), aliases)
             {
                 format!("p_list_{}", list_tag(&e, aliases))
+            } else if union_all_structs(
+                &Ty::Union(a.clone(), b.clone()),
+                aliases,
+            ) {
+                "p_st_any".into()
             } else {
                 "p_int".into()
             }
@@ -1050,6 +1055,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
                     || identical_list_sig(t, aliases)
                         .map(|e| printable(&e, aliases))
                         .unwrap_or(false)
+                    || union_all_structs(t, aliases)
                     || matches!(resolve(t, aliases), Ty::Union(..))
                         && {
                             // Int/Range puros: los imprime p_int
@@ -1443,7 +1449,7 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
             if let Some((scalar, pt)) = mixed_dispatch(&e, aliases) {
-                if !union_has_real_ty(&e, aliases) && !is_or_none(&e, aliases) {
+                if !numeric_union_real(&e, aliases) && !is_or_none(&e, aliases) {
                     register_mix_printer(a, &pt, &scalar, aliases);
                     register_print_ty(a, &e, aliases);
                     return;
@@ -1504,7 +1510,7 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
             } else if let Some((scalar, pt)) =
                 mixed_dispatch(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
-                if !union_has_real_ty(&Ty::Union(ua.clone(), ub.clone()), aliases)
+                if !numeric_union_real(&Ty::Union(ua.clone(), ub.clone()), aliases)
                     && !is_or_none(&Ty::Union(ua.clone(), ub.clone()), aliases)
                 {
                     let name = mix_scalar_label(
@@ -7908,22 +7914,6 @@ fn erased_mix(hint: &Ty, aliases: &Aliases, want_ptr: bool) -> bool {
 /// ¿La union (desplegada) contiene una rama Real? Las impresoras
 /// mixtas despachan por clase escalar/puntero y los bits de un Real
 /// fingen puntero: sin tags no hay despacho honesto para ellas.
-fn union_has_real_ty(t: &Ty, aliases: &Aliases) -> bool {
-    fn walk(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        match resolve(t, aliases) {
-            Ty::Union(a, b) | Ty::Inter(a, b) => {
-                walk(&a, aliases, depth + 1) || walk(&b, aliases, depth + 1)
-            }
-            Ty::Where { base, .. } => walk(&base, aliases, depth + 1),
-            Ty::Base(b) => b == "Real",
-            _ => false,
-        }
-    }
-    walk(t, aliases, 0)
-}
 
 fn mix_clean(key: &str) -> String {
     key.chars()
@@ -7949,7 +7939,7 @@ fn is_or_none(t: &Ty, aliases: &Aliases) -> bool {
 /// Etiqueta de la impresora mixta de lista si el elemento es una
 /// union escalar+puntero imprimible por despacho de clase.
 fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(e, aliases) || is_or_none(e, aliases) {
+    if numeric_union_real(e, aliases) || is_or_none(e, aliases) {
         return None;
     }
     mixed_dispatch(e, aliases).map(|(scalar, pt)| mix_name(&pt, &scalar, aliases))
@@ -7958,7 +7948,7 @@ fn mix_list_label(e: &Ty, aliases: &Aliases) -> Option<String> {
 /// Etiqueta de la impresora de escalar mixto si `t` es una union
 /// escalar+puntero imprimible por despacho de clase.
 fn mix_scalar_label(t: &Ty, aliases: &Aliases) -> Option<String> {
-    if union_has_real_ty(t, aliases) || is_or_none(t, aliases) {
+    if numeric_union_real(t, aliases) || is_or_none(t, aliases) {
         return None;
     }
     mixed_dispatch(t, aliases).map(|(scalar, pt)| {
@@ -7970,6 +7960,26 @@ fn mix_scalar_label(t: &Ty, aliases: &Aliases) -> Option<String> {
 
 fn mix_printable_codegen(t: &Ty, aliases: &Aliases) -> bool {
     mix_scalar_label(t, aliases).is_some()
+}
+
+/// ¿Todos los miembros de la union son structs? La impresion
+/// despacha por el id nominal (palabra 0): cada valor cae en
+/// el cuerpo de su constructor (`p_st_any`). Espejo en checker.
+fn union_all_structs(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, depth + 1) && walk(&b, aliases, depth + 1)
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, depth + 1),
+            Ty::Struct(_) => true,
+            _ => false,
+        }
+    }
+    walk(t, aliases, 0)
 }
 
 fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
@@ -8006,7 +8016,9 @@ fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
                 scalar_labels.insert("q_bool".into());
             }
             Ty::Base(n) if n == "Real" => {
-                scalar_labels.insert("q_real".into());
+                // en los mixtos el valor viaja plano en bits f64
+                // (sin carrier (payload, tag) que lea q_real)
+                scalar_labels.insert("q_real_f".into());
             }
             Ty::Base(_) => return None,
             Ty::Range { .. } => {
@@ -8032,13 +8044,14 @@ fn mixed_dispatch(t: &Ty, aliases: &Aliases) -> Option<(String, Ty)> {
     if !printable(&pt, aliases) || scalar_labels.is_empty() {
         return None;
     }
-    let label = if scalar_labels.len() == 1 {
-        scalar_labels.into_iter().next().unwrap()
-    } else if scalar_labels.contains("q_int") {
-        "q_int".into()
-    } else {
+    // Una sola clase escalar: con dos etiquetas (Int|Bool,
+    // Int|Real|Text) el despacho por clase no distingue el
+    // valor; elegir una miente (imprimia true como 1). Esos
+    // casos quedan en rc 2 honesto por las compuertas.
+    if scalar_labels.len() != 1 {
         return None;
-    };
+    }
+    let label = scalar_labels.into_iter().next().unwrap();
     Some((label, pt))
 }
 

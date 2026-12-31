@@ -180,12 +180,22 @@ fn mixed_printable_ty(t: &Ty, aliases: &Aliases) -> bool {
     }
     let mut branches = Vec::new();
     walk(t, aliases, &mut branches, 0);
-    let mut scalar = false;
+    // clases escalares distinguibles por el despacho: una sola
+    // (espejo de mixed_dispatch en codegen; Real plano vale)
+    let mut labels: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
     let mut ptr: Option<Ty> = None;
     for b in &branches {
         match b {
-            Ty::Base(n) if n == "Real" => return false,
-            Ty::Base(n) if n == "Int" || n == "Bool" => scalar = true,
+            Ty::Base(n) if n == "Real" => {
+                labels.insert("r");
+            }
+            Ty::Base(n) if n == "Int" => {
+                labels.insert("i");
+            }
+            Ty::Base(n) if n == "Bool" => {
+                labels.insert("b");
+            }
             Ty::Base(n) if n == "Text" || n == "Bytes" => {
                 if ptr.is_some() {
                     return false;
@@ -193,9 +203,16 @@ fn mixed_printable_ty(t: &Ty, aliases: &Aliases) -> bool {
                 ptr = Some(b.clone());
             }
             Ty::Base(_) => return false,
-            Ty::Range { .. } | Ty::None_ => scalar = true,
+            Ty::Range { .. } => {
+                labels.insert("i");
+            }
+            Ty::None_ => {
+                labels.insert("n");
+            }
             Ty::Never => {}
-            Ty::Name(..) => scalar = true, // atomo: resolve no lo despliega
+            Ty::Name(..) => {
+                labels.insert("a");
+            } // atomo: resolve no lo despliega
             Ty::Any => return false,
             other => {
                 if ptr.is_some() {
@@ -205,11 +222,30 @@ fn mixed_printable_ty(t: &Ty, aliases: &Aliases) -> bool {
             }
         }
     }
-    scalar
+    labels.len() == 1
         && ptr
             .as_ref()
             .map(|p| printable_arg(p, aliases))
             .unwrap_or(false)
+}
+
+/// ¿Todos los miembros de la union son structs? (espejo de
+/// `union_all_structs` en codegen: despacho por id nominal).
+fn all_struct_members_c(t: &Ty, aliases: &Aliases) -> bool {
+    fn walk(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                walk(&a, aliases, depth + 1) && walk(&b, aliases, depth + 1)
+            }
+            Ty::Where { base, .. } => walk(&base, aliases, depth + 1),
+            Ty::Struct(_) => true,
+            _ => false,
+        }
+    }
+    walk(t, aliases, 0)
 }
 
 /// Miembros de una union aplanados (espejo de `union_members` en
@@ -438,6 +474,7 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
                         .map(|e| printable_arg(&e, aliases))
                         .unwrap_or(false)
                     || mixed_printable_ty(t, aliases)
+                    || all_struct_members_c(t, aliases)
             }
         }
         // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
