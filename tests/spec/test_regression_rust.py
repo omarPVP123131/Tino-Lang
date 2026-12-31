@@ -1849,6 +1849,172 @@ class TestStructPrinterGuards(RustBase):
                 self.assertEqual(out_s, "")
 
 
+class TestFitsFormsT0026(RustBase):
+    """T-0026 (residuo 7, fits): la pertenencia `fit_in` decide
+    por FORMA (un 1.5 no cabe en Int/[Int]/0..10 ni un 0.0 en
+    Bool) y el mensaje de la guarda imprime el valor con su
+    forma (1.5, [0.0], [1.5] en un rango), discriminando por el
+    tag del candidato y no por el rango de sus bits. Un flotante
+    entero SI cabe en un rango y se imprime flotante ([2.0]).
+    Lo que pierde presencia/form en listas/mapas/campos sin
+    parear es rc 2 honesto (sin tags no hay salida falsa)."""
+
+    RC1 = {
+        "int_cero_float": (
+            "main(): none\n"
+            "    x: Real = 0.0\n"
+            "    y: Int = x\n"
+            "    print(y)\n"
+        ),
+        "lista_de_real_escalar": (
+            "main(): none\n"
+            "    x: Real = 1.5\n"
+            "    y: [Int] = x\n"
+            "    print(y)\n"
+        ),
+        "mapa_float_a_int": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 1.5]\n"
+            "    y: Int = m[\"a\"]\n"
+            "    print(y)\n"
+        ),
+        "bool_cero_float_lista": (
+            "main(): none\n"
+            "    x: Real = 0.0\n"
+            "    ys: [Bool] = [x]\n"
+            "    print(ys)\n"
+        ),
+        "lista_float_en_int": (
+            "main(): none\n"
+            "    x: Real = 1.5\n"
+            "    ys: [Int] = [x]\n"
+            "    print(ys)\n"
+        ),
+        "rango_float_frac_lista": (
+            "main(): none\n"
+            "    x: Real = 1.5\n"
+            "    ys: [0..10] = [x]\n"
+            "    print(ys)\n"
+        ),
+        "rango_float_frac": (
+            "main(): none\n"
+            "    x: Real = 2.5\n"
+            "    y: 0..10 = x\n"
+            "    print(y)\n"
+        ),
+        "rango_float_neg": (
+            "main(): none\n"
+            "    x: Real = -2.0\n"
+            "    y: 0..10 = x\n"
+            "    print(y)\n"
+        ),
+        "mapa_literal_float": (
+            "main(): none\n"
+            "    m: [Text: Int] = [\"a\": 1.5]\n"
+            "    print(m)\n"
+        ),
+        "nulo_literal_en_int": (
+            "main(): none\n"
+            "    ys: [Int] = [none]\n"
+            "    print(ys)\n"
+        ),
+        "struct_campo_float": (
+            "P = (v: Int)\n"
+            "main(): none\n"
+            "    x: Real = 1.5\n"
+            "    p: P = P(v: x)\n"
+            "    print(p)\n"
+        ),
+        "union_float_a_text": (
+            "main(): none\n"
+            "    x: Real | Text = 1.5\n"
+            "    y: Text = x\n"
+            "    print(y)\n"
+        ),
+        "entero_grande_en_bool_lista": (
+            "main(): none\n"
+            "    x: Int = 9007199254740993\n"
+            "    ys: [Bool] = [x]\n"
+            "    print(ys)\n"
+        ),
+    }
+
+    PARITY = {
+        "float_en_rango_lista": (
+            "main(): none\n"
+            "    x: Real = 2.0\n"
+            "    ys: [0..10] = [x]\n"
+            "    print(ys)\n"
+        ),
+        "rango_desde_real": (
+            "main(): none\n"
+            "    x: Real = 2.0\n"
+            "    r: 0..10 = x\n"
+            "    print(r)\n"
+        ),
+    }
+
+    HONEST = {
+        "nulo_en_lista_var": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    ys: [Int] = [x]\n"
+            "    print(ys)\n"
+        ),
+        "nulo_en_lista_conversion": (
+            "main(): none\n"
+            "    zs: [Int | none] = [none]\n"
+            "    ys: [Int] = zs\n"
+            "    print(ys)\n"
+        ),
+        "nulo_en_mapa": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    m: [Text: Int] = [\"a\": x]\n"
+            "    print(m)\n"
+        ),
+        "nulo_en_mapa_conversion": (
+            "main(): none\n"
+            "    m1: [Text: Int | none] = [\"a\": none]\n"
+            "    m2: [Text: Int] = m1\n"
+            "    print(m2)\n"
+        ),
+        "nulo_en_campo_struct": (
+            "P = (v: Int)\n"
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    p: P = P(v: x)\n"
+            "    print(p)\n"
+        ),
+    }
+
+    def test_fits_rc1_exact(self):
+        for name, text in self.RC1.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(
+                    run([exe]), run([sys.executable, SPEC, src]))
+
+    def test_fits_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = self.run_both(
+                    {"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+    def test_presencia_perdida_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 class TestMergedContainerSigs(RustBase):
     """Uniones de contenedores con la misma clase de layout
     (todas listas con igual pareado de elemento, o todos mapas

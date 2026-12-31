@@ -209,6 +209,9 @@ struct Asm {
     lbl_n: usize,
     list_printers: Vec<(String, Ty)>,
     list_seen: std::collections::HashSet<String>,
+    /// impresoras a medida para listas literales en mensajes de
+    /// guarda: (etiqueta, impresora por elemento, en orden)
+    lit_printers: Vec<(String, Vec<String>)>,
     /// impresoras de listas mixtas para mensajes de guarda (T-0023):
     /// (etiqueta, tipo de la rama puntero, etiqueta escalar)
     mix_printers: Vec<(String, Ty, String)>,
@@ -246,6 +249,7 @@ impl Asm {
             lbl_n: 0,
             list_printers: Vec::new(),
             list_seen: std::collections::HashSet::new(),
+            lit_printers: Vec::new(),
             mix_printers: Vec::new(),
             pushfail_printers: Vec::new(),
             mixscalar_printers: Vec::new(),
@@ -1761,6 +1765,13 @@ fn q_printer_nested(t: &Ty, aliases: &Aliases) -> String {
     if matches!(resolve(t, aliases), Ty::Base(ref b) if b == "Text") {
         return "q_textq".into();
     }
+    if matches!(resolve(t, aliases), Ty::Range { .. }) {
+        // Un rango puede guardar la forma flotante (2.0 cabe en
+        // 0..10): sin tag en el contenedor, q_int imprimiria los
+        // bits; q_real discrimina por rango (entero < 2^53 ->
+        // entero, resto -> flotante).
+        return "q_real".into();
+    }
     q_printer_for(t, aliases)
 }
 
@@ -1979,6 +1990,50 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     a.pop_reg(Reg::R12);
     a.pop_reg(Reg::Rbx);
     a.b.push(0xC3); // ret
+}
+
+/// Impresora a medida de una lista literal construida SIN parear
+/// (layout del destino): el heap no guarda tags de forma, asi que
+/// cada elemento se imprime con la impresora que dicta su forma
+/// estatica en el literal (mensajes de guarda: `[0.0]`, no `[0]`).
+/// rdi = lista; stride 8; el largo es el del literal por construccion.
+fn emit_lit_list_printer(a: &mut Asm, name: &str, elem_printers: &[String]) {
+    a.mark(name);
+    a.push_reg(Reg::Rbx);
+    a.b.extend(&[0x48, 0x89, 0xFB]); // mov rbx, rdi
+    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8 (primer elemento)
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    for (i, pr) in elem_printers.iter().enumerate() {
+        if i > 0 {
+            a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+            emit_write_byte(a);
+            a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+            emit_write_byte(a);
+        }
+        a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
+        a.push_reg(Reg::Rbx);
+        a.call(pr);
+        a.pop_reg(Reg::Rbx);
+        a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    }
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// Registra la impresora a medida para la lista de impresoras por
+/// elemento dada (deduplicada por contenido); devuelve su etiqueta.
+fn register_lit_list_printer(a: &mut Asm, elem_printers: Vec<String>) -> String {
+    if let Some((n, _)) =
+        a.lit_printers.iter().find(|(_, ps)| *ps == elem_printers)
+    {
+        return n.clone();
+    }
+    let name = format!("q_litlst{}", a.lit_printers.len());
+    a.lit_printers.push((name.clone(), elem_printers));
+    name
 }
 
 /// print de una lista literal: elemento a elemento, cada uno con la
@@ -3049,6 +3104,19 @@ pub fn compile(
         let (xname, xsc, xpt) = a.mixscalar_printers[xi].clone();
         emit_mix_scalar_printer(&mut a, &xname, &xsc, &xpt, aliases);
         xi += 1;
+        while li < a.list_printers.len() {
+            let (lname, lelem) = a.list_printers[li].clone();
+            emit_list_printer(&mut a, &lname, &lelem, aliases);
+            li += 1;
+        }
+    }
+
+    // ---- impresoras de listas literales (mensajes de guarda) ----
+    let mut ti = 0;
+    while ti < a.lit_printers.len() {
+        let (tname, tps) = a.lit_printers[ti].clone();
+        emit_lit_list_printer(&mut a, &tname, &tps);
+        ti += 1;
         while li < a.list_printers.len() {
             let (lname, lelem) = a.list_printers[li].clone();
             emit_list_printer(&mut a, &lname, &lelem, aliases);
@@ -4260,6 +4328,31 @@ impl Asm {
                 self.b.extend(&cid.to_le_bytes());
                 self.store_rbp(base, Reg::Rax);
                 for (i, arg) in args.iter().enumerate() {
+                    let (_, field_paired) = layout
+                        .get(i)
+                        .copied()
+                        .unwrap_or((8 + 8 * i as i32, false));
+                    if !field_paired {
+                        // Sin tag de presencia el `none` se
+                        // imprimiria `0` en el campo: rc 2 honesto
+                        // (como en listas y mapas sin parear).
+                        let v = &arg.v;
+                        let presence_risk =
+                            ty_admits_none(&v.src_ty_or_ty(), aliases)
+                                || ty_admits_none(&v.ty(), aliases)
+                                || ty_admits_none(
+                                    &eff_ty(v, frame, aliases),
+                                    aliases,
+                                );
+                        if presence_risk
+                            && !matches!(v.kind, Kind::Lit(_))
+                        {
+                            return Err(unsupported(
+                                e,
+                                "none values in a struct field whose type has no presence tag are not compiled yet",
+                            ));
+                        }
+                    }
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
                     if is_aggregate(&arg.v.ty(), aliases) {
@@ -4268,7 +4361,9 @@ impl Asm {
                             resolve(&e.ty(), aliases)
                         {
                             if let Some((_, ft)) = fields.get(i) {
-                                if layout_differs(&arg.v.ty(), ft, aliases) {
+                                if layout_differs(&arg.v.ty(), ft, aliases)
+                                    && !guard_always_fails(&arg.v, frame, aliases)
+                                {
                                     let ft = ft.clone();
                                     self.emit_copy_to(
                                         &arg.v.ty(),
@@ -4298,6 +4393,35 @@ impl Asm {
                 // [len][e0]...; cada literal crea su propio arbol.
                 // [Real] exacto: pareada (payload, tag) por elemento.
                 let paired = list_paired(&e.ty(), aliases);
+                if !paired {
+                    // Sin parear no hay tags en el heap: un elemento
+                    // `none` se imprimiria `0` (salida falsa). El
+                    // espec lo acepta y lo imprime `none`: rc 2
+                    // honesto. Los literales no-none nunca pierden
+                    // nada; el literal `none` lo rechaza la guarda
+                    // (rc 1) antes que importar.
+                    for x in elems.iter() {
+                        let sx = x.src_ty_or_ty();
+                        // `src_ty` puede venir injertado contra el
+                        // destino sin el `none` (p. ej. el Var de un
+                        // `Int | none` reescrito a `Int`); el tipo
+                        // propio del nodo conserva la admision.
+                        let presence_risk = ty_admits_none(&sx, aliases)
+                            || ty_admits_none(&x.ty(), aliases)
+                            || ty_admits_none(
+                                &eff_ty(x, frame, aliases),
+                                aliases,
+                            );
+                        if presence_risk
+                            && !matches!(x.kind, Kind::Lit(_))
+                        {
+                            return Err(unsupported(
+                                e,
+                                "none values inside a list whose element type has no presence tag are not compiled yet",
+                            ));
+                        }
+                    }
+                }
                 let stride: i64 = if paired { 16 } else { 8 };
                 let n = elems.len() as i64;
                 heap_alloc(self, 8 + stride * n);
@@ -4350,6 +4474,28 @@ impl Asm {
                         .unwrap_or_else(|| Ty::Base("Int".into())),
                 };
                 let paired_v = map_paired(&e.ty(), aliases);
+                if !paired_v {
+                    // Sin tag de presencia el valor `none` se
+                    // imprimiria `0` (salida falsa), como en las
+                    // listas sin parear: rc 2 honesto.
+                    for (_, v) in pairs.iter() {
+                        let presence_risk =
+                            ty_admits_none(&v.src_ty_or_ty(), aliases)
+                                || ty_admits_none(&v.ty(), aliases)
+                                || ty_admits_none(
+                                    &eff_ty(v, frame, aliases),
+                                    aliases,
+                                );
+                        if presence_risk
+                            && !matches!(v.kind, Kind::Lit(_))
+                        {
+                            return Err(unsupported(
+                                e,
+                                "none values in a map whose value type has no presence tag are not compiled yet",
+                            ));
+                        }
+                    }
+                }
                 let setter =
                     self.register_map_setter(&kt, paired_v, e, aliases)?;
                 let npair = pairs.len() as i64;
@@ -4647,19 +4793,22 @@ impl Asm {
                                 .cloned()
                                 .unwrap_or_else(|| arg.ty());
                             let src_ty = eff_ty(arg, frame, aliases);
-                            self.emit_copy_to(
-                                &src_ty,
-                                &dst_ty,
-                                frame,
-                                ctx,
-                                aliases,
-                            )?;
+                            if !guard_always_fails(arg, frame, aliases) {
+                                self.emit_copy_to(
+                                    &src_ty,
+                                    &dst_ty,
+                                    frame,
+                                    ctx,
+                                    aliases,
+                                )?;
+                            }
                             self.push_rax();
                         } else {
                             self.emit(arg, frame, ctx, aliases)?;
                             if is_aggregate(&arg.ty(), aliases) {
                                 if let Some(pt) = param_tys.get(i) {
                                     if layout_differs(&eff_ty(arg, frame, aliases), pt, aliases)
+                                        && !guard_always_fails(arg, frame, aliases)
                                     {
                                         self.pop_rax();
                                         let src_ty = eff_ty(arg, frame, aliases);
@@ -4844,13 +4993,13 @@ impl Asm {
                     let plan = match register_pushfail_printer(self, e, &g, aliases)
                         .map(GuardPrint::Label)
                         .or_else(|| {
-                            let sty = e.src_ty_or_ty();
-                            plan_guard_printer(self, &sty, &g, aliases)
+                            let sty = guard_print_ty(e, aliases);
+                            plan_guard_printer(self, e, frame, &sty, &g, aliases)
                         })
                     {
                         Some(pl) => pl,
                         None => {
-                            let sty = e.src_ty_or_ty();
+                            let sty = guard_print_ty(e, aliases);
                             if !printable(&sty, aliases)
                                 && union_members(&sty, aliases, false)
                                     .iter()
@@ -4912,6 +5061,44 @@ impl Asm {
                         GuardPrint::Label(pr) => {
                             self.mov_rr(Reg::Rdi, Reg::R9);
                             self.call(pr);
+                        }
+                        GuardPrint::TaggedReal => {
+                            // tag del candidato recomputado (tras
+                            // los fits rcx ya no vale y cand_tag
+                            // puede no haberse escrito si la guarda
+                            // fallo antes de los fits): forma
+                            // estatica, slot de la variable, o por
+                            // rango sobre el payload
+                            self.mov_rr(Reg::Rax, Reg::R9);
+                            match form_of(e, frame) {
+                                NumForm::Float => {
+                                    self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+                                }
+                                NumForm::Int => {
+                                    self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                }
+                                NumForm::Unknown => {
+                                    if let Some(toff) = var_tag_slot(e, frame) {
+                                        self.load_rbp(toff, Reg::Rcx);
+                                    } else if rcx_tagged(e, frame, aliases) {
+                                        // el tag verdadero viajo en
+                                        // rcx a emit_fits_h: quedo en
+                                        // cand_tag (aqui ya se piso)
+                                        self.load_rbp(frame.cand_tag, Reg::Rcx);
+                                    } else {
+                                        let int_l = self.label();
+                                        let done_l = self.label();
+                                        self.jcc_intform(0, &int_l);
+                                        self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+                                        self.jmp(&done_l);
+                                        self.mark(&int_l);
+                                        self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                        self.mark(&done_l);
+                                    }
+                                }
+                            }
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_real_t");
                         }
                         GuardPrint::Mixed { scalar, ptr_ty } => {
                             let pl = q_printer_nested(ptr_ty, aliases);
@@ -5183,6 +5370,19 @@ impl Asm {
                 let src_paired = elem_paired(&elem, aliases);
                 let (dst_elem, dst_paired) =
                     dst_list_elem(dst_ty, &elem, aliases);
+                if src_paired && !dst_paired {
+                    // La conversion descarta los tags: un `none`
+                    // se imprimiria `0` en el destino plano y un
+                    // flotante entero en un rango se imprimiria
+                    // como bits. El espec conserva la forma (rc 0
+                    // con otra salida): rc 2 honesto.
+                    let presence_loss = ty_admits_none(&elem, aliases);
+                    if presence_loss {
+                        return Err(unsupported_plain(
+                            "dropping element tags (presence or float form) in a list copy is not compiled yet",
+                        ));
+                    }
+                }
                 self.b.extend(&[0x48, 0xC1, 0xE2, if dst_paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
                 // alloc dinamico: rax = bytes -> rax = dst
@@ -5308,6 +5508,16 @@ impl Asm {
                     vty.as_ref(),
                     aliases,
                 );
+                if src_paired_v
+                    && !dst_paired_v
+                    && ty_admits_none(vty.as_ref(), aliases)
+                {
+                    // La conversion descarta la presencia (el
+                    // `none` se imprimiria `0`): rc 2 honesto.
+                    return Err(unsupported_plain(
+                        "dropping value presence tags in a map copy is not compiled yet",
+                    ));
+                }
                 self.emit_resolve_map(Reg::Rax); // origen vigente
                 // ---- salvar r12-r15 (los usa el bucle) ----
                 self.b.push(0x41); self.b.push(0x54); // push r12
@@ -5456,6 +5666,7 @@ impl Asm {
                 if is_aggregate(&init.ty(), aliases)
                     && (!is_fresh(&init.kind)
                         || layout_differs(&init.ty(), dty, aliases))
+                    && !guard_always_fails(init, frame, aliases)
                 {
                     let src_ty = eff_ty(init, frame, aliases);
                     self.emit_copy_to(
@@ -5487,6 +5698,7 @@ impl Asm {
                     if is_aggregate(&init.ty(), aliases)
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
+                        && !guard_always_fails(init, frame, aliases)
                     {
                         let src_ty = eff_ty(init, frame, aliases);
                         self.emit_copy_to(
@@ -5604,6 +5816,7 @@ impl Asm {
                     if is_aggregate(&init.ty(), aliases)
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
+                        && !guard_always_fails(init, frame, aliases)
                     {
                         self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x10]); // rax=[rsp+16]
                         self.emit_copy_to(
@@ -5666,6 +5879,7 @@ impl Asm {
                     if is_aggregate(&init.ty(), aliases)
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
+                        && !guard_always_fails(init, frame, aliases)
                     {
                         self.b.extend(&[0x50]); // push dir
                         self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
@@ -5896,7 +6110,15 @@ impl Asm {
                     let dst_ty =
                         ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
                     let src_ty = eff_ty(e, frame, aliases);
-                    self.emit_copy_to(&src_ty, &dst_ty, frame, ctx, aliases)?;
+                    if !guard_always_fails(e, frame, aliases) {
+                        self.emit_copy_to(
+                            &src_ty,
+                            &dst_ty,
+                            frame,
+                            ctx,
+                            aliases,
+                        )?;
+                    }
                 }
                 if ctx.ret_tagged {
                     // el tag de retorno viaja en rcx junto al payload
@@ -7672,13 +7894,15 @@ impl Asm {
             self.pop_reg(Reg::R9); // restaura el handle en r9
             return r;
         }
-        if guard_force_fail(e, g, aliases) {
+        if guard_force_fail(e, g, frame, aliases) {
             // Valor constante disjunto o push con elemento disjunto:
             // la pertenencia falla siempre (rc 1 como el espec); el
             // mensaje sale por la via constante o por la impresora
-            // de fallo de push, segun el caso.
+            // de fallo de push, segun el caso. El `absent_end` se
+            // marca aqui: el prologo de ausencia ya salto a el.
             self.mov_r9_rax();
             self.mov_rax_imm32(0);
+            self.mark(&absent_end);
             return Ok(());
         }
         // rcx = tag de forma del candidato (lo apartan y
@@ -7740,11 +7964,70 @@ impl Asm {
         }
         let false_l = self.label();
         let end_l = self.label();
+        // Forma del candidato (tag en rcx, apartado en cand_tag):
+        // un valor float-form (1) o ausente (2) nunca pertenece a
+        // Int/Bool/Text/Bytes ni a tipos puntero (lista, mapa,
+        // struct, canal, handles, funcion); un ausente tampoco a
+        // Real. Sin estos cortes los brazos base daban
+        // "pertenece" por construccion y un 1.5 cabia en un Int
+        // o en un [Bool] (salida falsa; fit_in del espec decide
+        // por forma). Un puntero legitimo nunca lleva tag 1/2:
+        // el de los valores sin slot es por rango ( heap < 2^53).
+        let reject_float = matches!(
+            &t,
+            Ty::Base(b) if matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes")
+        ) || matches!(
+            &t,
+            Ty::List(..)
+                | Ty::Map(..)
+                | Ty::Struct(..)
+                | Ty::Chan(..)
+                | Ty::Shared(..)
+                | Ty::Permit(..)
+                | Ty::Func(..)
+        );
+        let reject_absent =
+            reject_float || matches!(&t, Ty::Base(b) if b == "Real");
+        let done_l = self.label();
+        if reject_float || reject_absent {
+            let ok_l = self.label();
+            let fail_l = self.label();
+            if reject_float {
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
+                self.jcc(4, &fail_l); // je: forma flotante
+            }
+            self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+            self.jcc(4, &fail_l); // je: ausente
+            self.jmp(&ok_l);
+            self.mark(&fail_l);
+            self.mov_rax_imm32(0);
+            self.jmp(&done_l);
+            self.mark(&ok_l);
+        }
         match &t {
             Ty::Any => self.mov_rax_imm32(1),
             Ty::Never => self.mov_rax_imm32(0),
             Ty::Range { lo, hi, closed } => {
+                // fit_in del espec: un float entero convierte
+                // (2.0 cabe en 0..10 y el valor guardado sigue
+                // siendo 2.0); un ausente (tag 2) nunca pertenece.
+                let int_l = self.label();
+                let cmps_l = self.label();
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                self.jcc(4, &false_l); // je: ausente
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
+                self.jcc(5, &int_l); // jne: forma entera
                 self.mov_rax_r9();
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                self.b.extend(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+                self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC8]); // cvtsi2sd xmm1, rax
+                self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // comisd xmm0, xmm1
+                self.jcc(10, &false_l); // jp: NaN no convierte
+                self.jcc(5, &false_l); // jne: no es entero exacto
+                self.jmp(&cmps_l);
+                self.mark(&int_l);
+                self.mov_rax_r9();
+                self.mark(&cmps_l);
                 self.cmp_rax_imm(*lo);
                 self.jcc(12, &false_l); // jl
                 self.cmp_rax_imm(*hi);
@@ -7792,6 +8075,21 @@ impl Asm {
                     || (b.as_str() == "Bool" && hint_es("Int"))
                 {
                     self.mov_rax_imm32(0);
+                } else if b.as_str() == "Bool" {
+                // el pre-chequeo ya descarto float/ausente: quedan
+                // los payloads 0/1 (un Int 5 etiquetado entero no
+                // es un Bool; fit_in exige bool de verdad)
+                let f_l = self.label();
+                self.mov_rax_r9();
+                self.cmp_rax_imm(0);
+                self.jcc(12, &f_l); // jl: negativo
+                self.cmp_rax_imm(1);
+                self.jcc(15, &f_l); // jg: mayor que true
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&f_l);
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
                 } else {
                 let want_ptr = matches!(b.as_str(), "Text" | "Bytes");
                 let mixed = hint.map(|h| {
@@ -7816,10 +8114,19 @@ impl Asm {
                 }
             }
             Ty::None_ => {
+                // solo el centinela (payload 0) con tag no
+                // flotante: un 0.0 (tag 1, bits 0) no es none
+                let f_l = self.label();
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
+                self.jcc(4, &f_l); // je: forma flotante
                 self.mov_rax_r9();
                 self.cmp_rax_imm(0);
-                self.setcc_al(4); // sete: solo el centinela es none
-                self.movzx_rax_al();
+                self.jcc(5, &f_l); // jne: no es el centinela
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&f_l);
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
             }
             // Chan/Shared/Permit (RFC 0007): el valor nace de su unico
             // constructor (channel/shared/permit) ya chequeado; como en
@@ -8089,13 +8396,14 @@ impl Asm {
                     Some(f) => f,
                     None => {
                         self.mov_rax_imm32(0);
-                        return Ok(());
+                        self.jmp(&done_l);
+                        Vec::new()
                     }
                 };
                 if src_fields.len() != tfields.len() {
                     // aridades distintas: nunca pertenece
                     self.mov_rax_imm32(0);
-                    return Ok(());
+                    self.jmp(&done_l);
                 }
                 // valor nulo (none vivo de una union): no es struct
                 let nz_l = self.label();
@@ -8216,6 +8524,7 @@ impl Asm {
                 ));
             }
         }
+        self.mark(&done_l);
         Ok(())
     }
 }
@@ -8818,6 +9127,7 @@ fn emit_ptr_class_jump(
 enum GuardPrint {
     Label(String),
     Mixed { scalar: String, ptr_ty: Ty },
+    TaggedReal,
 }
 
 /// Si `t` es una union de listas (o una lista), [union de elementos].
@@ -8849,7 +9159,24 @@ fn all_list_elem_union(t: &Ty, aliases: &Aliases) -> Option<Ty> {
     }
 }
 
-fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Option<GuardPrint> {
+/// Tipo para imprimir el candidato en el mensaje de la guarda:
+/// el tipo propio del nodo manda cuando es Real (o union
+/// numerica con Real), porque `src_ty` puede venir injertado
+/// contra el destino por `retype_to` (`Int | none` para un
+/// `m["a"]` Real asignado a un Int) y elegiria la impresora
+/// entera, imprimiendo los bits del f64. En el resto de los
+/// casos manda `src_ty` (los literales se reescriben al tipo
+/// de construccion en `ty`).
+fn guard_print_ty(e: &Node, aliases: &Aliases) -> Ty {
+    let ty = e.ty();
+    if is_exact_real(&ty, aliases) || numeric_union_real(&ty, aliases) {
+        ty
+    } else {
+        e.src_ty_or_ty()
+    }
+}
+
+fn plan_guard_printer(a: &mut Asm, e: &Node, frame: &Frame, src: &Ty, dst: &Ty, aliases: &Aliases) -> Option<GuardPrint> {
     let src_r = resolve(src, aliases);
     // `T or none` se imprime con la impresora de T (el centinela 0
     // solo llega al mensaje si la guarda falla, caso inalcanzable
@@ -8864,6 +9191,38 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
     let src = &src_eff;
     let dst_r = resolve(dst, aliases);
     if let (Ty::List(se, ..), Ty::List(..)) = (&src_r, &dst_r) {
+        // Lista literal construida sin parear (layout del destino):
+        // el heap no guarda tags de forma y la impresora del tipo
+        // discrimina por rango (imprime `[0]` por `[0.0]`). Si
+        // algun elemento tiene forma estatica conocida, los
+        // elementos se imprimen con la impresora de su forma.
+        if let Kind::List { elems } = &e.kind {
+            if !elems.is_empty() && !list_paired(&e.ty(), aliases) {
+                let mut labels: Vec<String> = Vec::new();
+                let mut any_known = false;
+                for el in elems.iter() {
+                    match form_of(el, frame) {
+                        NumForm::Float => {
+                            any_known = true;
+                            labels.push("q_real_f".to_string());
+                        }
+                        NumForm::Int => {
+                            any_known = true;
+                            labels.push("q_int".to_string());
+                        }
+                        NumForm::Unknown => {
+                            let et = el.src_ty_or_ty();
+                            register_print_ty(a, &et, aliases);
+                            labels.push(q_printer_nested(&et, aliases));
+                        }
+                    }
+                }
+                if any_known {
+                    let label = register_lit_list_printer(a, labels);
+                    return Some(GuardPrint::Label(label));
+                }
+            }
+        }
         if let Some((scalar, pt)) = mixed_dispatch(se, aliases) {
             let label = register_mix_printer(a, &pt, &scalar, aliases);
             return Some(GuardPrint::Label(label));
@@ -8874,6 +9233,17 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
             let label = register_mix_printer(a, &pt, "q_int", aliases);
             return Some(GuardPrint::Label(label));
         }
+    }
+    if is_exact_real(src, aliases)
+        || numeric_union_real(src, aliases)
+        || matches!(resolve(src, aliases), Ty::Range { .. })
+    {
+        // Real exacto o union numerica con Real (el widening del
+        // checker da Int | Real para lecturas de mapas/listas):
+        // el mensaje discrimina por el tag del candidato, no por
+        // rango (un 0.0 es flotante aunque sus bits sean el
+        // entero 0; un entero >= 2^53 no es float)
+        return Some(GuardPrint::TaggedReal);
     }
     if printable(src, aliases) {
         register_print_ty(a, src, aliases);
@@ -9832,7 +10202,19 @@ fn value_disjoint(v: &Value, t: &Ty, aliases: &Aliases) -> bool {
         }
         (Value::Bool(_), Ty::Range { .. }) => true,
         (Value::Int(_), Ty::Base(b)) => b == "Bool",
-        (Value::Real(_), Ty::Base(b)) => matches!(b.as_str(), "Int" | "Bool"),
+        (Value::Real(_), Ty::Base(b)) => {
+            matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes")
+        }
+        (Value::Real(f), Ty::Range { lo, hi, .. }) => {
+            // disjunto si no es entero exacto o sale del rango
+            // (bordes conservadores: el igual cae a la guarda)
+            f.fract() != 0.0 || *f < *lo as f64 || *f > *hi as f64
+        }
+        (Value::Int(i), Ty::Range { lo, hi, .. }) => i < lo || i > hi,
+        (Value::NoneVal, t) => {
+            !(ty_admits_none(t, aliases)
+                || matches!(resolve(t, aliases), Ty::Any))
+        }
         (Value::List(xs), Ty::List(e, ..)) => {
             xs.iter().any(|x| value_disjoint(x, e, aliases))
         }
@@ -9885,13 +10267,98 @@ fn push_fail_parts(e: &Node, g: &Ty, aliases: &Aliases) -> Option<(Ty, Ty)> {
     }
 }
 
+/// ¿Un valor de forma flotante pertenece jamas a `t`? (fit_in del
+/// espec: el float solo cabe en Real, en un rango si es entero
+/// exacto, o en Any). Para escalares no numericos y todo tipo
+/// puntero la respuesta es no, vengan de donde vengan.
+fn float_never_fits(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Base(b) => matches!(b.as_str(), "Int" | "Bool" | "Text" | "Bytes"),
+        Ty::List(..)
+        | Ty::Map(..)
+        | Ty::Struct(..)
+        | Ty::Chan(..)
+        | Ty::Shared(..)
+        | Ty::Permit(..)
+        | Ty::Func(..)
+        | Ty::None_
+        | Ty::Never => true,
+        Ty::Union(a, b) => {
+            float_never_fits(&a, aliases) && float_never_fits(&b, aliases)
+        }
+        Ty::Inter(a, b) => {
+            float_never_fits(&a, aliases) || float_never_fits(&b, aliases)
+        }
+        Ty::Where { base, .. } => float_never_fits(&base, aliases),
+        _ => false,
+    }
+}
+
+/// Literal con un elemento/clave/valor/campo de forma flotante
+/// estatica contra un destino que nunca la admite: el builder
+/// guarda sin tags en los layouts no pareados y el recorrido de
+/// la guarda solo veria el payload, asi que un 0.0 cabria en un
+/// [Bool] (salida falsa). La pertenencia falla siempre (rc 1).
+fn literal_float_disjoint(
+    e: &Node,
+    g: &Ty,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> bool {
+    if form_of(e, frame) == NumForm::Float && float_never_fits(g, aliases) {
+        return true;
+    }
+    match (&e.kind, resolve(g, aliases)) {
+        (Kind::List { elems }, Ty::List(et, ..)) => elems
+            .iter()
+            .any(|x| literal_float_disjoint(x, &et, frame, aliases)),
+        (Kind::Map { pairs }, Ty::Map(kt, vt, ..)) => pairs.iter().any(|(k, v)| {
+            literal_float_disjoint(k, &kt, frame, aliases)
+                || literal_float_disjoint(v, &vt, frame, aliases)
+        }),
+        (Kind::Ctor { args, .. }, Ty::Struct(fields)) => args.iter().any(|a| {
+            fields
+                .iter()
+                .find(|(n, _)| n == &a.name)
+                .map(|(_, ft)| literal_float_disjoint(&a.v, ft, frame, aliases))
+                .unwrap_or(false)
+        }),
+        (_, Ty::Union(a, b)) => {
+            literal_float_disjoint(e, &a, frame, aliases)
+                && literal_float_disjoint(e, &b, frame, aliases)
+        }
+        (_, Ty::Inter(a, b)) => {
+            literal_float_disjoint(e, &a, frame, aliases)
+                || literal_float_disjoint(e, &b, frame, aliases)
+        }
+        (_, Ty::Where { base, .. }) => literal_float_disjoint(e, &base, frame, aliases),
+        _ => false,
+    }
+}
+
 /// ¿La guarda de `e` contra `g` debe fallar siempre? Valor constante
-/// disjunto con `g`, o `push` con el valor anadido disjunto.
-fn guard_force_fail(e: &Node, g: &Ty, aliases: &Aliases) -> bool {
+/// disjunto con `g`, literal con forma flotante disjunta, o
+/// `push` con el valor anadido disjunto.
+/// ¿La guarda del nodo rechaza siempre el valor (constante
+/// disjunta o literal con elemento disjunto)? En ese caso la
+/// copia/conversion que los sitios de emision hacen tras la
+/// guarda es inalcanzable en runtime (la guarda falla con rc 1
+/// antes): saltarla conserva el rc 1 exacto del espec en vez de
+/// disparar una compuerta rc 2 de representacion sobre un valor
+/// que nunca llega a almacenarse.
+fn guard_always_fails(e: &Node, frame: &Frame, aliases: &Aliases) -> bool {
+    match e.guard.borrow().clone() {
+        Some(g) => guard_force_fail(e, &g, frame, aliases),
+        None => false,
+    }
+}
+
+fn guard_force_fail(e: &Node, g: &Ty, frame: &Frame, aliases: &Aliases) -> bool {
     if let Some(v) = const_eval(e) {
         return value_disjoint(&v, g, aliases);
     }
-    push_fail_parts(e, g, aliases).is_some()
+    literal_float_disjoint(e, g, frame, aliases)
+        || push_fail_parts(e, g, aliases).is_some()
 }
 
 /// Registra (si falta) la impresora del mensaje de guarda de un push
@@ -9965,6 +10432,40 @@ fn guard_msg(e: &Node, g: &Ty, aliases: &Aliases) -> Result<String, StaticError>
         tino_syntax::types::render(g, aliases, true),
         e.line
     ))
+}
+
+/// ¿El tipo admite `none` (miembro `None_` en la union, tras
+/// desenvolver alias, `Where` e `Inter`)?
+fn ty_admits_none(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::None_ => true,
+        Ty::Union(a, b) => {
+            ty_admits_none(&a, aliases) || ty_admits_none(&b, aliases)
+        }
+        Ty::Inter(a, b) => {
+            ty_admits_none(&a, aliases) && ty_admits_none(&b, aliases)
+        }
+        Ty::Where { base, .. } => ty_admits_none(&base, aliases),
+        _ => false,
+    }
+}
+
+/// Como `unsupported` pero sin nodo (errores en caminos de copia
+/// sin nodo a mano): el CLI lo reporta igual, en rc 2.
+fn unsupported_plain(what: &str) -> StaticError {
+    StaticError {
+        file: None,
+        msg: format!("the compiler does not support this yet: {what}"),
+        line: 1,
+        col: 1,
+        length: 1,
+        note: Some(
+            "the reference interpreter (spec/) already implements it; \
+             the compiler catches up in the next step"
+                .to_string(),
+        ),
+        help: None,
+    }
 }
 
 fn unsupported(e: &Node, what: &str) -> StaticError {
@@ -10502,6 +11003,7 @@ impl Asm {
                     || pty.as_ref().map_or(false, |pt| {
                         layout_differs(&arg.ty(), pt, aliases)
                     }))
+                && !guard_always_fails(arg, frame, aliases)
             {
                 // firma change sin concesion en spawn: copia (spec
                 // cpy); y conversion de layout al tipo del parametro
@@ -11945,6 +12447,22 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.mark("p_real_f");
     a.call("q_real_f");
     a.jmp("nl");
+
+    // q_real_t: como q_real pero el tag de forma llega en rcx
+    // (mensajes de guarda con candidato Real exacto: 0 = entera,
+    // 1 = flotante, 2 = ausente; sin discriminar por rango)
+    a.mark("q_real_t");
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+    let none_l = a.label();
+    a.jcc(4, &none_l); // je: ausente
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let int_l = a.label();
+    a.jcc(4, &int_l); // je: forma entera
+    a.jmp("q_real_f");
+    a.mark(&int_l);
+    a.jmp("q_int");
+    a.mark(&none_l);
+    a.jmp("q_none");
 
     // q_bool
     a.mark("q_bool");

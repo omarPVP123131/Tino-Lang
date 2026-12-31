@@ -286,7 +286,8 @@ no muestra la falsa aceptacion `q39b`.
 
 Residuos nuevos que mantienen el ticket abierto:
 
-7. **Fits escalares ciegos a la forma (salida falsa)**: los
+7. ~~**Fits escalares ciegos a la forma (salida falsa)**~~ CERRADO
+   (ver avance al final): los
    brazos `Int`/`Bool`/`Text`/`Bytes` de `emit_fits_h` devuelven
    "pertenece" sin pista de clase mixta, confiando en el chequeo
    estatico; un valor float-form llega a variables `Int` y
@@ -302,3 +303,52 @@ Residuos nuevos que mantienen el ticket abierto:
    `4.450147717014404e-308`). Igual en elementos de lista/mapa,
    campos y retornos. Cerrar exige tag de forma en la
    representacion mixta (RFC) o rc 2 honesto interino.
+
+### Avance: fits por forma y mensajes exactos (2026-12-31)
+
+Cerrado el residual 7. `emit_fits_h` abre con un pre-chequeo
+por el tag del candidato (`cand_tag`): un float-form (1) o un
+ausente (2) nunca pertenece a `Int`/`Bool`/`Text`/`Bytes` ni a
+tipos puntero, y un ausente tampoco a `Real`; el brazo `Bool`
+exige payload 0..1 y el de rango acepta un flotante entero
+exacto (convertir/comparar/volver a convertir con SSE, `jp`
+rechaza NaN). La guarda estatica `literal_float_disjoint`
+rechaza literales flotantes en destinos que nunca los admiten
+(su mensaje lo imprime una impresora a medida por elemento,
+`q_litlst*`, con la forma estatica de cada elemento del
+literal: `[0.0]`, `[1.5]`, no los bits). El tipo para imprimir
+al candidato lo da `guard_print_ty` (el tipo propio del nodo
+si es `Real`/union numerica/`Range`, porque `retype_to` puede
+injektar `src_ty` contra el destino: `Int | none` para un
+`m["a"]` Real), y el mensaje discrimina por tag (`q_real_t`:
+2 none, 0 entero, 1 flotante; sin rango), con el tag del
+candidato recomputado en el sitio del mensaje (forma estatica,
+slot de la variable, `cand_tag` si viajo en `rcx`, o rango en
+ultimo caso). `value_disjoint` completo: `none` disjunto si el
+destino no admite `none` (salvo `Any`), `Real`/`Int` contra
+rango por entero exacto y bordes, `Real` contra `Text`/`Bytes`.
+Los sitios de copia tras la guarda saltan la conversion cuando
+la guarda es siempre falsa (`guard_always_fails`): la copia es
+inalcanzable y el rc 1 exacto del espec se conserva.
+
+La impresion anidada de `Range` usa `q_real` (discriminante
+por rango): `[2.0]` en `[0..10]` imprime flotante, no bits. Un
+entero >= 2^53 dentro de un rango impreso anidado se leeria
+como flotante (misma limitacion del discriminante; en
+escalares el slot de tag lo resuelve).
+
+Regresiones: `TestFitsFormsT0026` (13 rc 1 exactos, 2 paridad
+rc 0, 5 rc 2 honestos). Suite 380 / 397 subtests y oracle
+89/89 en verde.
+
+Residuo nuevo que mantiene el ticket abierto:
+
+9. **Presencia perdida en contenedores sin parear (rc 2
+   honesto)**: un `none` como elemento de lista/mapa o campo
+   de struct cuyo tipo destino no lleva tag se imprimia `0`
+   (salida falsa). Ahora es rc 2 en la construccion del
+   literal y en la conversion de copia
+   (`Int | none -> Int` plano pierde la presencia; el espec
+   acepta el valor e imprime `none`). Cerrar exige parear por
+   el tipo origen o un tag de presencia en el contenedor
+   (cambio de representacion, RFC); hasta entonces, rc 2.
