@@ -110,3 +110,18 @@ igualdad de structs (formas con bandera pareada; conversión por
 tag) usan el mismo layout. La igualdad escalar suma las
 lecturas pareadas (indexadas o de campo) a la ruta con tag
 dinámico. Regresiones: `TestStructsT0026`.
+
+### Avance: aritmetica y comparaciones sobre lecturas pareadas
+
+Un `Bin` aritmetico o de orden con un operando de lectura
+pareada (elemento indexado de lista `[Real]` exacta o campo
+`Real` exacto de struct) emitia los operandos sin tag y
+convertia por rango: `xs[0] + 0.0` con `xs[0]` entero crudo de
+9007199254740993 imprimia el subnormal de sus bits. Ahora el
+brazo `Bin` usa un carrier con tags (`emit_operands_with_tags`:
+payload+tag a la pila, tags en r9/r8 tras recoger) y la
+conversion/decision de forma va por tag (`load_num_xmm{0,1}t`,
+rama pareada de `emit_float_arith`, `emit_float_cmp_tagged`);
+sin puerta numerica se delega en `binop` tal cual. El carrier
+comparte la maquinaria con la igualdad con presencia.
+Regresiones: `TestBinTaggedT0026`.

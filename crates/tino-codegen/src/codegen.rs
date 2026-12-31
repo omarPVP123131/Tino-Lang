@@ -3194,6 +3194,13 @@ impl Asm {
                 {
                     // sin return: el envoltorio empuja el rax final
                     self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
+                } else if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
+                ) && (paired_tag_read(a, frame, aliases)
+                    || paired_tag_read(b, frame, aliases))
+                {
+                    self.emit_bin_tagged(e, op, a, b, frame, ctx, aliases)?;
                 } else {
                     self.emit(a, frame, ctx, aliases)?;
                     self.emit(b, frame, ctx, aliases)?;
@@ -4778,10 +4785,12 @@ impl Asm {
     /// ausente; con ambos presentes manda la comparacion
     /// numerica habitual de `binop`. El literal `none` cuenta
     /// como ausente estatico (tag 2).
-    fn emit_eq_presence(
+    /// Emite ambos operandos empujando payload y tag de cada uno:
+    /// en la pila quedan [payload a][tag a][payload b][tag b].
+    /// El literal `none` cuenta como ausente estatico (tag 2);
+    /// sin tag dinamico se empuja 0 (presente).
+    fn emit_operands_with_tags(
         &mut self,
-        e: &Node,
-        op: &str,
         a: &Node,
         b: &Node,
         frame: &Frame,
@@ -4802,10 +4811,30 @@ impl Asm {
             }
             self.b.push(0x51); // push rcx = tag
         }
+        Ok(())
+    }
+
+    /// Recoge los operandos de emit_operands_with_tags:
+    /// rax = payload a, rcx = payload b, r9 = tag a, r8 = tag b.
+    fn pop_operands_with_tags(&mut self) {
         self.pop_reg(Reg::R8); // tag b
         self.pop_rcx(); // payload b
         self.pop_reg(Reg::R9); // tag a
         self.pop_rax(); // payload a
+    }
+
+    fn emit_eq_presence(
+        &mut self,
+        e: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        self.emit_operands_with_tags(a, b, frame, ctx, aliases)?;
+        self.pop_operands_with_tags();
         let a_present = self.label();
         let both_present = self.label();
         let unequal = self.label();
@@ -4887,6 +4916,42 @@ impl Asm {
         }
         self.mark(&done);
         Ok(())
+    }
+
+    /// Aritmetica/comparacion numerica con un operando pareado:
+    /// los tags viajan en la pila (r9/r8 tras recoger) y mandan
+    /// la decision de forma; sin puerta numerica se delega en
+    /// binop tal cual (los mismos rc2 de hoy).
+    fn emit_bin_tagged(
+        &mut self,
+        e: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        let (na, nb) =
+            (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
+        let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
+        self.emit_operands_with_tags(a, b, frame, ctx, aliases)?;
+        self.pop_operands_with_tags();
+        if !numeric {
+            return self.binop(e, op, a, b, frame, ctx, aliases);
+        }
+        let ap = paired_tag_read(a, frame, aliases);
+        let bp = paired_tag_read(b, frame, aliases);
+        match op {
+            "+" | "-" | "*" | "/" | "%" => {
+                self.emit_float_arith(e, a, b, frame, op, ctx, aliases, ap, bp)
+            }
+            "<" | "<=" | ">" | ">=" => {
+                self.emit_float_cmp_tagged(op, a, b, frame, aliases, ap, bp);
+                Ok(())
+            }
+            _ => self.binop(e, op, a, b, frame, ctx, aliases),
+        }
     }
 
     fn emit_eq_values(
@@ -5385,7 +5450,9 @@ impl Asm {
                         num_kind(&b.ty(), aliases),
                     );
                     if (na == 1 || nb == 1) && na != 2 && nb != 2 {
-                        self.emit_float_arith(e, a, b, frame, op, ctx, aliases)?;
+                        self.emit_float_arith(
+                            e, a, b, frame, op, ctx, aliases, false, false,
+                        )?;
                         return Ok(());
                     }
                 }
@@ -5499,11 +5566,93 @@ impl Asm {
         }
     }
 
+    /// Como load_num_xmm0, pero si el operando va pareado su
+    /// conversion manda el tag en r9 (carrier de Bin con tags).
+    fn load_num_xmm0t(
+        &mut self,
+        n: &Node,
+        frame: &Frame,
+        aliases: &Aliases,
+        paired: bool,
+    ) {
+        if !paired {
+            self.load_num_xmm0(n, frame, aliases);
+            return;
+        }
+        let int_l = self.label();
+        let done_l = self.label();
+        self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+        self.jcc(4, &int_l); // je: forma entera (tag)
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.jmp(&done_l);
+        self.mark(&int_l);
+        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+        self.mark(&done_l);
+    }
+
+    /// Como load_num_xmm1, pero si el operando va pareado su
+    /// conversion manda el tag en r8 (carrier de Bin con tags).
+    fn load_num_xmm1t(
+        &mut self,
+        n: &Node,
+        frame: &Frame,
+        aliases: &Aliases,
+        paired: bool,
+    ) {
+        if !paired {
+            self.load_num_xmm1(n, frame, aliases);
+            return;
+        }
+        let int_l = self.label();
+        let done_l = self.label();
+        self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+        self.jcc(4, &int_l); // je: forma entera (tag)
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        self.jmp(&done_l);
+        self.mark(&int_l);
+        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+        self.mark(&done_l);
+    }
+
     /// Comparacion numerica con al menos un operando Real: ucomisd y
     /// setcc; con NaN toda comparacion es falsa (como en el espec).
     fn emit_float_cmp(&mut self, op: &str, a: &Node, b: &Node, frame: &Frame, aliases: &Aliases) {
         self.load_num_xmm0(a, frame, aliases);
         self.load_num_xmm1(b, frame, aliases);
+        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+        let nan_l = self.label();
+        let end_l = self.label();
+        self.jcc(10, &nan_l); // jp: NaN
+        let cc = match op {
+            "==" => 4,  // je
+            "<>" => 5,  // jne
+            "<" => 2,   // jb
+            "<=" => 6,  // jbe
+            ">" => 7,   // ja
+            _ => 3,     // >=: jae
+        };
+        self.setcc_al(cc);
+        self.movzx_rax_al();
+        self.jmp(&end_l);
+        self.mark(&nan_l);
+        self.mov_rax_imm32(if op == "<>" { 1 } else { 0 });
+        self.mark(&end_l);
+    }
+
+    /// Como emit_float_cmp, pero la conversion de cada lado
+    /// pareado manda su tag (r9/r8) en vez de la heuristica.
+    fn emit_float_cmp_tagged(
+        &mut self,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        aliases: &Aliases,
+        a_paired: bool,
+        b_paired: bool,
+    ) {
+        self.load_num_xmm0t(a, frame, aliases, a_paired);
+        self.load_num_xmm1t(b, frame, aliases, b_paired);
         self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
         let nan_l = self.label();
         let end_l = self.label();
@@ -5535,6 +5684,8 @@ impl Asm {
         op: &str,
         ctx: &mut Ctx,
         aliases: &Aliases,
+        a_paired: bool,
+        b_paired: bool,
     ) -> Result<(), StaticError> {
         // Ambos con forma entera cruda (Int en contexto Real): la
         // operacion es entera y el resultado conserva la forma
@@ -5551,10 +5702,21 @@ impl Asm {
             if !both_int {
                 let a_int = self.label();
                 let int_l = self.label();
-                self.emit_jump_if_intform(a, frame, 0, &a_int, aliases);
+                if a_paired {
+                    // forma dinamica por tag (r9), no por rango
+                    self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                    self.jcc(4, &a_int); // je: forma entera
+                } else {
+                    self.emit_jump_if_intform(a, frame, 0, &a_int, aliases);
+                }
                 self.jmp(&float_l);
                 self.mark(&a_int);
-                self.emit_jump_if_intform(b, frame, 1, &int_l, aliases);
+                if b_paired {
+                    self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                    self.jcc(4, &int_l); // je: forma entera
+                } else {
+                    self.emit_jump_if_intform(b, frame, 1, &int_l, aliases);
+                }
                 self.jmp(&float_l);
                 self.mark(&int_l);
             }
@@ -5577,8 +5739,8 @@ impl Asm {
             self.jmp(&done_l);
             self.mark(&float_l);
         }
-        self.load_num_xmm0(a, frame, aliases);
-        self.load_num_xmm1(b, frame, aliases);
+        self.load_num_xmm0t(a, frame, aliases, a_paired);
+        self.load_num_xmm1t(b, frame, aliases, b_paired);
         match op {
             "+" => self.b.extend(&[0xF2, 0x0F, 0x58, 0xC1]), // addsd xmm0, xmm1
             "-" => self.b.extend(&[0xF2, 0x0F, 0x5C, 0xC1]), // subsd xmm0, xmm1

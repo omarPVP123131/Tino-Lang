@@ -1134,6 +1134,54 @@ class TestStructsT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestBinTaggedT0026(RustBase):
+    """T-0026 (transporte): la aritmetica y las comparaciones de
+    orden con un operando de lectura pareada (indexada o campo
+    de struct) convierten por tag dinamico (carrier con tags en
+    r9/r8), no por rango: el entero crudo 9007199254740993 ya no
+    se lee como flotante subnormal ni `0.0` como entero."""
+
+    CASES = {
+        "aritmetica_indexada": (
+            "main(): none\n"
+            "    xs: [Real] = [9007199254740993, 0.0]\n"
+            "    print(xs[0] + 0.0)\n"
+            "    print(xs[0] * 1.0)\n"
+            "    print(xs[1] + 1)\n"
+            "    print(-xs[0])\n"
+        ),
+        "aritmetica_de_campos": (
+            "P = (x: Real, y: Real)\n"
+            "main(): none\n"
+            "    p = P(x: 9007199254740993, y: 0.0)\n"
+            "    print(p.x + 0.0)\n"
+            "    print(p.x * 2)\n"
+            "    print(p.x + p.y)\n"
+            "    print(p.y + 1)\n"
+            "    print(p.x > 1.0)\n"
+            "    print(p.x < 1.0)\n"
+            "    print(p.y == 0)\n"
+            "    print(p.y + 0)\n"
+            "    print(-p.x)\n"
+            "    v: Real = p.x\n"
+            "    print(v + 0.0)\n"
+            "    print(v * 1.0)\n"
+            "    xs: [Real] = [p.x, 0.0]\n"
+            "    print(xs[0] + 0.0)\n"
+            "    print(xs[1] * 3)\n"
+            "    print(p.x % 2)\n"
+            "    print(p.x / 2)\n"
+        ),
+    }
+
+    def test_bin_tagged_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 
