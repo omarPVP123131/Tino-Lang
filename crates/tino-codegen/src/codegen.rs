@@ -224,7 +224,7 @@ struct Asm {
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
     /// setters de mapas: (etiqueta, tipo clave, valor pareado, nodo)
-    map_setters: Vec<(String, Ty, bool, *const tino_syntax::parser::Node)>,
+    map_setters: Vec<(String, Ty, bool, bool, *const tino_syntax::parser::Node)>,
     /// impresoras de `T or none`: (etiqueta, tipo no-none)
     opt_printers: Vec<(String, Ty)>,
 }
@@ -1143,12 +1143,13 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
         Ty::List(e, ..) => printable(e, aliases),
         Ty::Map(k, v, ..) => {
-            // clave Real exacta o union numerica con Real: la
-            // clave viaja plana (sin tag) y el impresor la
-            // discrimina por rango (0.0 saldria como 0)
+            // clave Real exacta o union numerica con Real sin
+            // none: va pareada (tag en la entrada) e imprimible;
+            // con none la forma sigue sin viajar (residual 9)
             printable(k, aliases)
                 && printable(v, aliases)
-                && !numeric_union_real(k, aliases)
+                && !(numeric_union_real(k, aliases)
+                    && ty_admits_none(k, aliases))
         }
         Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) => true,
         Ty::None_ => true,
@@ -2117,6 +2118,7 @@ fn register_map_setter(
     a: &mut Asm,
     kt: &Ty,
     paired_v: bool,
+    paired_k: bool,
     e: &Node,
     aliases: &Aliases,
 ) -> Result<String, StaticError> {
@@ -2127,14 +2129,21 @@ fn register_map_setter(
             "map keys without a static shape are not compiled yet",
         ));
     }
-    let name = if paired_v {
-        format!("q_mapset_{}rp", list_tag(kt, aliases))
-    } else {
-        format!("q_mapset_{}", list_tag(kt, aliases))
-    };
-    if !a.map_setters.iter().any(|(n, _, _, _)| *n == name) {
-        a.map_setters
-            .push((name.clone(), kt.clone(), paired_v, e as *const Node));
+    let mut name = format!("q_mapset_{}", list_tag(kt, aliases));
+    if paired_v {
+        name.push_str("rp");
+    }
+    if paired_k {
+        name.push_str("kp");
+    }
+    if !a.map_setters.iter().any(|(n, _, _, _, _)| *n == name) {
+        a.map_setters.push((
+            name.clone(),
+            kt.clone(),
+            paired_v,
+            paired_k,
+            e as *const Node,
+        ));
     }
     Ok(name)
 }
@@ -2180,6 +2189,7 @@ impl Asm {
                 "map keys without a static shape are not compiled yet",
             ));
         }
+        let stride = map_stride(paired_v, map_key_paired(kt, aliases));
         let loop_l = self.label();
         let found_l = self.label();
         let miss_l = self.label();
@@ -2198,14 +2208,7 @@ impl Asm {
         self.jcc(3, &miss_l); // jae: clave ausente
         // clave_i = [mapa + 24 + paso*i] en rax; rcx = clave buscada
         self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-        if paired_v {
-            self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-            self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-            self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-        } else {
-            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        }
+        emit_stride_i(self, Reg::Rax, Reg::Rcx, stride); // rax = paso*i
         self.load_mem(Reg::Rcx, Reg::Rsp, 24); // mapa
         self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -2219,14 +2222,7 @@ impl Asm {
         self.mark(&found_l);
         // rax = [mapa + 32 + paso*i]
         self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-        if paired_v {
-            self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-            self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-            self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-        } else {
-            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        }
+        emit_stride_i(self, Reg::Rax, Reg::Rcx, stride); // rax = paso*i
         self.load_mem(Reg::Rcx, Reg::Rsp, 24); // mapa
         self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
@@ -2272,10 +2268,11 @@ impl Asm {
         &mut self,
         kt: &Ty,
         paired_v: bool,
+        paired_k: bool,
         e: &Node,
         aliases: &Aliases,
     ) -> Result<String, StaticError> {
-        register_map_setter(self, kt, paired_v, e, aliases)
+        register_map_setter(self, kt, paired_v, paired_k, e, aliases)
     }
 }
 
@@ -2298,8 +2295,10 @@ fn emit_opt_printer(a: &mut Asm, name: &str, t: &Ty, aliases: &Aliases) {
 }
 
 fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases) {
-    // valor Real exacto: entradas pareadas (clave, payload, tag)
+    // valor Real exacto: entradas pareadas (clave, payload, tag);
     let paired_v = elem_paired(vt, aliases);
+    let paired_k = map_key_paired(kt, aliases);
+    let stride = map_stride(paired_v, paired_k);
     a.mark(name);
     a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
     a.b.push(0x53); // push rbx
@@ -2326,33 +2325,34 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
     a.mark(&sin_sep);
     // rdi = [rbx + 24 + 16*i] (clave)
     a.b.extend(&[0x4C, 0x89, 0xE8]); // mov rax, r13
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-    }
+    emit_stride_i(a, Reg::Rax, Reg::Rcx, stride);
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
-    a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
-    let pk = q_printer_nested(kt, aliases);
-    a.call(&pk);
+    if paired_k {
+        // tag de la clave: [rax+16|24] (rax = slot de la clave)
+        a.b.extend(&[0x48, 0x8B, 0x48, if paired_v { 0x18 } else { 0x10 }]); // mov rcx, [rax+N] = tag clave
+        a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+        a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        let lk_int = a.label();
+        let lk_fin = a.label();
+        a.jcc(4, &lk_int); // je: forma entera
+        a.call("q_real_f");
+        a.jmp(&lk_fin);
+        a.mark(&lk_int);
+        a.call("q_int");
+        a.mark(&lk_fin);
+    } else {
+        a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+        let pk = q_printer_nested(kt, aliases);
+        a.call(&pk);
+    }
     a.b.extend(&[0xB1, 0x3A]); // mov cl, ':'
     emit_write_byte(a);
     a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
     emit_write_byte(a);
     // rdi = [rbx + 32 + 16*i] (valor)
     a.b.extend(&[0x4C, 0x89, 0xE8]); // mov rax, r13
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-    }
+    emit_stride_i(a, Reg::Rax, Reg::Rcx, stride);
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
     if paired_v {
@@ -2409,13 +2409,18 @@ fn emit_map_setter(
     name: &str,
     kt: &Ty,
     paired_v: bool,
+    paired_k: bool,
     e: &Node,
     aliases: &Aliases,
 ) {
     // Entrada pareada (valor Real exacto): (clave, payload, tag),
-    // paso 24; el tag llega en rcx. Pila (48 B): [rsp]=mapa
+    // paso 24; el tag llega en rcx. Con clave pareada la entrada
+    // lleva ademas el tag de la clave al final (paso 32) y llega
+    // en r8. Pila (48 B, 56 con clave pareada): [rsp]=mapa
     // [rsp+8]=clave [rsp+16]=valor [rsp+24]=tag [rsp+32]=n
-    // [rsp+40]=i (luego: capacidad nueva).
+    // [rsp+40]=i (luego: capacidad nueva) [rsp+48]=tag_clave.
+    let stride = map_stride(paired_v, paired_k);
+    let frame_sz: u8 = if paired_k { 56 } else { 48 };
     let sk = eq_shape(kt, aliases, 0);
     let loop_l = a.label();
     let found_l = a.label();
@@ -2427,12 +2432,15 @@ fn emit_map_setter(
     let done_l = a.label();
     a.mark(name);
     a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
-    a.b.extend(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
+    a.b.extend(&[0x48, 0x83, 0xEC, frame_sz]); // sub rsp, 48|56
     a.b.extend(&[0x48, 0x89, 0x3C, 0x24]); // mov [rsp], rdi
     a.b.extend(&[0x48, 0x89, 0x74, 0x24, 0x08]); // mov [rsp+8], rsi
     a.b.extend(&[0x48, 0x89, 0x54, 0x24, 0x10]); // mov [rsp+16], rdx
     if paired_v {
         a.b.extend(&[0x48, 0x89, 0x4C, 0x24, 0x18]); // mov [rsp+24], rcx = tag
+    }
+    if paired_k {
+        a.b.extend(&[0x4C, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+48], r8 = tag clave
     }
     a.b.extend(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] = mapa
     a.b.extend(&[0x48, 0x8B, 0x40, 0x10]); // mov rax, [rax+16] = n
@@ -2445,14 +2453,7 @@ fn emit_map_setter(
     a.jcc(3, &grow_l); // jae
     // rax = [mapa + 24 + paso*i] (clave existente)
     a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x28]); // mov rax, [rsp+40]
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-    }
+    emit_stride_i(a, Reg::Rax, Reg::Rcx, stride);
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp] = mapa
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -2466,14 +2467,7 @@ fn emit_map_setter(
     a.mark(&found_l);
     // [mapa + 32 + paso*i] = valor (, [..+40] = tag)
     a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x28]); // mov rax, [rsp+40]
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-    }
+    emit_stride_i(a, Reg::Rax, Reg::Rcx, stride);
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp]
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
@@ -2495,14 +2489,7 @@ fn emit_map_setter(
     a.mark(&append_l);
     // dir = mapa + paso*n; [dir+24] = clave; [dir+32] = valor; n++
     a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32] = n
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-    }
+    emit_stride_i(a, Reg::Rax, Reg::Rcx, stride);
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp]
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // mov rcx, [rsp+8] = clave
@@ -2512,6 +2499,10 @@ fn emit_map_setter(
     if paired_v {
         a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = tag
         a.b.extend(&[0x48, 0x89, 0x48, 0x28]); // mov [rax+40], rcx
+    }
+    if paired_k {
+        a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x30]); // mov rcx, [rsp+48] = tag clave
+        a.b.extend(&[0x48, 0x89, 0x48, if paired_v { 0x30 } else { 0x28 }]); // mov [rax+40|48], rcx
     }
     a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x20]); // inc qword [rsp+32]
     a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32] = n+1
@@ -2533,12 +2524,7 @@ fn emit_map_setter(
     a.b.extend(&[0x48, 0x89, 0x4C, 0x24, 0x28]); // mov [rsp+40], rcx = newcap
     // bytes = 24 + paso*newcap -> rdx; alloc dinamico (rax = ndst)
     a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
-    a.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*newcap)
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
-        a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (8*newcap)
-        a.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax (24*newcap)
-    }
+    emit_stride_i(a, Reg::Rdx, Reg::Rax, stride);
     a.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
     a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
     a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
@@ -2559,23 +2545,11 @@ fn emit_map_setter(
     a.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x00]); // mov rsi, [rsp] = mapa
     a.b.extend(&[0x48, 0x83, 0xC6, 0x18]); // add rsi, 24
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32] = n
-    a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4 (16*n)
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
-        a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3 (8*n)
-        a.b.extend(&[0x48, 0x01, 0xD1]); // add rcx, rdx (24*n)
-    }
+    emit_stride_i(a, Reg::Rcx, Reg::Rdx, stride);
     a.b.extend(&[0xF3, 0xA4]); // rep movsb
     // append en ndst: rcx = ndst + paso*n; pares en +24/+32 (+40 tag)
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32] = n
-    if paired_v {
-        a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
-        a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
-        a.b.extend(&[0x48, 0x01, 0xD1]); // add rcx, rdx (24*n)
-    } else {
-        a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
-    }
+    emit_stride_i(a, Reg::Rcx, Reg::Rdx, stride);
     a.b.extend(&[0x48, 0x01, 0xC1]); // add rcx, rax (ndst)
     a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x08]); // mov rdx, [rsp+8] = clave
     a.b.extend(&[0x48, 0x89, 0x51, 0x18]); // mov [rcx+24], rdx
@@ -2585,6 +2559,10 @@ fn emit_map_setter(
         a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x18]); // mov rdx, [rsp+24] = tag
         a.b.extend(&[0x48, 0x89, 0x51, 0x28]); // mov [rcx+40], rdx
     }
+    if paired_k {
+        a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x30]); // mov rdx, [rsp+48] = tag clave
+        a.b.extend(&[0x48, 0x89, 0x51, if paired_v { 0x30 } else { 0x28 }]); // mov [rcx+40|48], rdx
+    }
     // n++ -> [rax+16] (rax sigue siendo ndst)
     a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x20]); // inc qword [rsp+32]
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32]
@@ -2593,7 +2571,7 @@ fn emit_map_setter(
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp] = mapa viejo
     a.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
     a.mark(&done_l);
-    a.b.extend(&[0x48, 0x83, 0xC4, 0x30]); // add rsp, 48
+    a.b.extend(&[0x48, 0x83, 0xC4, frame_sz]); // add rsp, 48|56
     a.b.push(0xC3); // ret
 }
 
@@ -3226,12 +3204,13 @@ pub fn compile(
     // ---- setters de mapas ----
     let mut si = 0;
     while si < a.map_setters.len() {
-        let (sname, skt, spaired, snode) = a.map_setters[si].clone();
+        let (sname, skt, spaired, spk, snode) = a.map_setters[si].clone();
         emit_map_setter(
             &mut a,
             &sname,
             &skt,
             spaired,
+            spk,
             unsafe { &*snode },
             aliases,
         );
@@ -4582,6 +4561,7 @@ impl Asm {
                         .unwrap_or_else(|| Ty::Base("Int".into())),
                 };
                 let paired_v = map_paired(&e.ty(), aliases);
+                let paired_k = map_key_paired(&kt, aliases);
                 if !paired_v {
                     // Sin tag de presencia el valor `none` se
                     // imprimiria `0` (salida falsa), como en las
@@ -4624,12 +4604,13 @@ impl Asm {
                         }
                     }
                 }
-                let setter =
-                    self.register_map_setter(&kt, paired_v, e, aliases)?;
+                let setter = self.register_map_setter(
+                    &kt, paired_v, paired_k, e, aliases,
+                )?;
                 let npair = pairs.len() as i64;
                 heap_alloc(
                     self,
-                    24 + (if paired_v { 24 } else { 16 }) * npair,
+                    24 + map_stride(paired_v, paired_k) * npair,
                 );
                 // [rax] = rax (vigente); [rax+8] = capacidad = npair;
                 // [rax+16] = 0 (largo)
@@ -4643,10 +4624,16 @@ impl Asm {
                     for (k, v) in pairs.iter() {
                         self.emit(k, frame, ctx, aliases)?;
                         self.pop_rax();
+                        if paired_k {
+                            // tag de la clave tras emitirla (emit(v)
+                            // pisa rcx): slot propio bajo la clave
+                            self.emit_tag_for(k, frame, aliases);
+                            self.b.extend(&[0x51]); // push tag clave
+                        }
                         self.b.extend(&[0x50]); // push clave
                         self.emit(v, frame, ctx, aliases)?;
                         self.pop_rax();
-                        if paired_v {
+                        if paired_v && !paired_k {
                             // tag en rcx (emit_tag_for no depende del
                             // destino, que vive en la pila)
                             self.emit_tag_for(v, frame, aliases);
@@ -4659,6 +4646,30 @@ impl Asm {
                             self.call(&setter);
                             self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x18]); // [rsp+24]=rax
                             self.b.extend(&[0x48, 0x83, 0xC4, 0x18]); // add rsp, 24 (queda dst)
+                        } else if paired_k {
+                            // [val][vtag?][clave][ktag][dst]: ktag en r8
+                            if paired_v {
+                                self.emit_tag_for(v, frame, aliases);
+                                self.b.extend(&[0x51]); // push vtag
+                                self.b.extend(&[0x50]); // push valor: [val][vtag][clave][ktag][dst]
+                                self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // rdx,[rsp]
+                                self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // rcx,[rsp+8]
+                                self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x10]); // rsi,[rsp+16]
+                                self.b.extend(&[0x4C, 0x8B, 0x44, 0x24, 0x18]); // r8,[rsp+24]
+                                self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x20]); // rdi,[rsp+32]
+                                self.call(&setter);
+                                self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x20]); // [rsp+32]=rax
+                                self.b.extend(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32 (queda dst)
+                            } else {
+                                self.b.extend(&[0x50]); // push valor: [val][clave][ktag][dst]
+                                self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // mov rdx,[rsp]
+                                self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x08]); // rsi,[rsp+8]
+                                self.b.extend(&[0x4C, 0x8B, 0x44, 0x24, 0x10]); // r8,[rsp+16]
+                                self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x18]); // rdi,[rsp+24]
+                                self.call(&setter);
+                                self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x18]); // [rsp+24]=rax
+                                self.b.extend(&[0x48, 0x83, 0xC4, 0x18]); // add rsp, 24
+                            }
                         } else {
                             self.b.extend(&[0x50]); // push valor: [val][key][dst]
                             self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // mov rdx,[rsp]
@@ -5498,13 +5509,14 @@ impl Asm {
     fn emit_place(
         &mut self,
         root_slot: i32,
+        root_ty: &Ty,
         path: &[tino_syntax::parser::TargetStep],
         frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
         self.load_rbp(root_slot, Reg::Rax); // rax = valor de la raiz
-        self.emit_path_from_root(path, frame, ctx, aliases)
+        self.emit_path_from_root(path, root_ty, frame, ctx, aliases)
     }
 
     /// Resuelve la raiz de un camino (slot local o captura del
@@ -5517,9 +5529,10 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
+        let root_ty = assign_dst_ty(st, frame);
         let off = st.slot.get();
         if off != -1 {
-            return self.emit_place(off, path, frame, ctx, aliases);
+            return self.emit_place(off, &root_ty, path, frame, ctx, aliases);
         }
         if st.cap_idx.get() >= 0 {
             self.load_rbp(frame.clos, Reg::Rax);
@@ -5530,7 +5543,9 @@ impl Asm {
                 self.b.extend(&[0x48, 0x8B, 0x80]);
                 self.b.extend(&o.to_le_bytes());
             }
-            return self.emit_path_from_root(path, frame, ctx, aliases);
+            return self.emit_path_from_root(
+                path, &root_ty, frame, ctx, aliases,
+            );
         }
         Err(internal("slot de camino sin asignar"))
     }
@@ -5539,6 +5554,7 @@ impl Asm {
     fn emit_path_from_root(
         &mut self,
         path: &[tino_syntax::parser::TargetStep],
+        root_ty: &Ty,
         frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
@@ -5594,8 +5610,15 @@ impl Asm {
                         self.pop_rcx(); // clave
                         self.pop_rax(); // mapa
                         // valor o none (0): el paso siguiente del
-                        // camino dispara su guarda si la clave falta
-                        let kt = idx.ty();
+                        // camino dispara su guarda si la clave falta.
+                        // La clave es la del mapa contenedor en este
+                        // paso (idx.ty() miente en literales).
+                        let cont_ty =
+                            path_leaf_ty(root_ty, &path[..i], aliases);
+                        let kt = match resolve(&cont_ty, aliases) {
+                            Ty::Map(k2, ..) => (*k2).clone(),
+                            _ => idx.ty(),
+                        };
                         self.emit_map_get(
                             idx,
                             &kt,
@@ -5844,12 +5867,22 @@ impl Asm {
                 // listas, con paso de 16 por par (24 si el valor va
                 // pareado) y capacidad = largo.
                 let src_paired_v = elem_paired(vty.as_ref(), aliases);
-                let (dst_kty, dst_vty, dst_paired_v) = dst_map_elems(
+                let (dst_kty, dst_vty, dst_pk, dst_paired_v) = dst_map_elems(
                     dst_ty,
                     kty.as_ref(),
                     vty.as_ref(),
                     aliases,
                 );
+                let src_pk = map_key_paired(kty.as_ref(), aliases);
+                let dst_pk = map_key_paired(&dst_kty, aliases)
+                    && dst_pk;
+                if src_pk != dst_pk {
+                    return Err(unsupported_plain(
+                        "copying maps whose key pairing differs is not compiled yet",
+                    ));
+                }
+                let stride_src = map_stride(src_paired_v, src_pk);
+                let stride_dst = map_stride(dst_paired_v, dst_pk);
                 if src_paired_v
                     && !dst_paired_v
                     && ty_admits_none(vty.as_ref(), aliases)
@@ -5881,13 +5914,8 @@ impl Asm {
                 self.b.extend(&[0x50]); // push origen
                 self.b.extend(&[0x48, 0x8B, 0x40, 0x10]); // mov rax,[rax+16] = n
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
-                // bytes = 24 + paso*n
-                self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
-                if dst_paired_v {
-                    self.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (8*n)
-                    self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax (24*n)
-                }
+                // bytes = 24 + paso_dst*n
+                emit_stride_i(self, Reg::Rdx, Reg::Rax, stride_dst);
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
@@ -5914,9 +5942,11 @@ impl Asm {
                              dir_reg: &[u8],
                              base: &[u8],
                              disp: u8,
-                             paired: bool| {
+                             stride: i64| {
                     a.b.extend(dir_reg); // mov r?, r12
-                    if paired {
+                    if stride == 32 {
+                        a.b.extend(&[0x49, 0xC1, 0xE0 | (dir_reg[2] & 0x07), 0x05]); // shl r?, 5
+                    } else if stride == 24 {
                         // r? = 24*i (16i + 8i, rax de scratch)
                         a.b.extend(&[0x4C, 0x89, 0xC0 | ((dir_reg[2] & 0x07) << 3)]); // mov rax, r?
                         a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
@@ -5941,7 +5971,7 @@ impl Asm {
                         &[0x4D, 0x89, 0xE0], // mov r8, r12
                         &[0x4D, 0x01, 0xF0], // add r8, r14
                         disp,
-                        src_paired_v,
+                        stride_src,
                     );
                     self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
                     if is_aggregate(cty, aliases) {
@@ -5955,34 +5985,44 @@ impl Asm {
                         &[0x4D, 0x89, 0xE1], // mov r9, r12
                         &[0x4D, 0x01, 0xF9], // add r9, r15
                         disp,
-                        dst_paired_v,
+                        stride_dst,
                     );
                     self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 }
-                if src_paired_v || dst_paired_v {
-                    // tag del valor: [origen+40+paso_src*i] ->
-                    // [dst+40+paso_dst*i] (origen plano: tag entero)
-                    if src_paired_v {
-                        celda(
-                            self,
-                            &[0x4D, 0x89, 0xE0], // mov r8, r12
-                            &[0x4D, 0x01, 0xF0], // add r8, r14
-                            40,
-                            src_paired_v,
-                        );
-                        self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
-                    } else {
-                        self.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8
-                    }
-                    if dst_paired_v {
-                        celda(
-                            self,
-                            &[0x4D, 0x89, 0xE1], // mov r9, r12
-                            &[0x4D, 0x01, 0xF9], // add r9, r15
-                            40,
-                            dst_paired_v,
-                        );
-                        self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                for (src_dp, dst_dp, src_off, dst_off) in [
+                    (src_paired_v, dst_paired_v, 40u8, 40u8),
+                    (
+                        src_pk,
+                        dst_pk,
+                        if src_paired_v { 48u8 } else { 40u8 },
+                        if dst_paired_v { 48u8 } else { 40u8 },
+                    ),
+                ] {
+                    if src_dp || dst_dp {
+                        // tag: [origen+off+paso_src*i] ->
+                        // [dst+off+paso_dst*i] (origen plano: tag entero)
+                        if src_dp {
+                            celda(
+                                self,
+                                &[0x4D, 0x89, 0xE0], // mov r8, r12
+                                &[0x4D, 0x01, 0xF0], // add r8, r14
+                                src_off,
+                                stride_src,
+                            );
+                            self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
+                        } else {
+                            self.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8
+                        }
+                        if dst_dp {
+                            celda(
+                                self,
+                                &[0x4D, 0x89, 0xE1], // mov r9, r12
+                                &[0x4D, 0x01, 0xF9], // add r9, r15
+                                dst_off,
+                                stride_dst,
+                            );
+                            self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                        }
                     }
                 }
                 self.b.extend(&[0x49, 0xFF, 0xC4]); // inc r12
@@ -6131,6 +6171,21 @@ impl Asm {
                             ..
                         } if paired.get()
                     );
+                    let cont_ty = path_leaf_ty(
+                        &assign_dst_ty(st, frame),
+                        &path[..path.len() - 1],
+                        aliases,
+                    );
+                    let ckt: Ty = match resolve(&cont_ty, aliases) {
+                        Ty::Map(k2, ..) => (*k2).clone(),
+                        _ => match &path[path.len() - 1] {
+                            tino_syntax::parser::TargetStep::Index {
+                                idx, ..
+                            } => idx.ty(),
+                            _ => Ty::Base("Int".into()),
+                        },
+                    };
+                    let paired_k_step = map_key_paired(&ckt, aliases);
                     if !paired_step {
                         let dst_ty0 = path_leaf_ty(
                             &assign_dst_ty(st, frame),
@@ -6178,29 +6233,37 @@ impl Asm {
                     )?;
                     let (idx_node, kt) = match &path[np - 1] {
                         tino_syntax::parser::TargetStep::Index { idx, .. } => {
-                            ((**idx).clone(), idx.ty())
+                            ((**idx).clone(), ckt.clone())
                         }
                         _ => unreachable!(),
                     };
                     let setter = self.register_map_setter(
                         &kt,
                         paired_step,
+                        paired_k_step,
                         &idx_node,
                         aliases,
                     )?;
                     self.b.extend(&[0x50]); // push mapa: [mapa][valor]
                     self.emit(&idx_node, frame, ctx, aliases)?; // [clave][mapa][valor]
+                    if paired_k_step {
+                        // tag de la clave tras emitirla: rcx, empujar
+                        // sobre la pila: [ktag][clave][mapa][valor]
+                        self.emit_tag_for(&idx_node, frame, aliases);
+                        self.b.extend(&[0x51]); // push ktag
+                    }
                     let dst_ty = path_leaf_ty(
                         &assign_dst_ty(st, frame),
                         path,
                         aliases,
                     );
+                    let koff: u8 = if paired_k_step { 8 } else { 0 };
                     if is_aggregate(&init.ty(), aliases)
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
                         && !guard_always_fails(init, frame, aliases)
                     {
-                        self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x10]); // rax=[rsp+16]
+                        self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 16 + koff]); // rax=[rsp+16|24]
                         self.emit_copy_to(
                             &init.ty(),
                             &dst_ty,
@@ -6208,22 +6271,41 @@ impl Asm {
                             ctx,
                             aliases,
                         )?;
-                        self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x10]); // [rsp+16]=rax
+                        self.b.extend(&[0x48, 0x89, 0x44, 0x24, 16 + koff]); // [rsp+16|24]=rax
                     }
+                    // offsets de pila segun (vtag, ktag):
+                    // base sin ktag: clave[+0] mapa[+8] valor[+16]
+                    // vtag[+24]; con ktag todo se desplaza 8.
+                    let (vo_off, vt_off) = if paired_k_step {
+                        (0x18u8, 0x20u8)
+                    } else {
+                        (0x10u8, 0x18u8)
+                    };
                     // rdi = mapa, rsi = clave, rdx = valor (, rcx = tag)
-                    self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x08]); // rdi,[rsp+8]
-                    self.b.extend(&[0x48, 0x8B, 0x34, 0x24]); // mov rsi,[rsp]
-                    self.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x10]); // rdx,[rsp+16]
+                    self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 8 + koff]); // rdi,[rsp+8|16]
+                    if paired_k_step {
+                        self.b.extend(&[0x4C, 0x8B, 0x44, 0x24, 0x00]); // r8,[rsp] = ktag
+                        self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x08]); // rsi,[rsp+8] = clave
+                    } else {
+                        self.b.extend(&[0x48, 0x8B, 0x34, 0x24]); // mov rsi,[rsp]
+                    }
+                    self.b.extend(&[0x48, 0x8B, 0x54, 0x24, vo_off]); // rdx,[rsp+vo]
                     if paired_step {
-                        self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // rcx,[rsp+24]
+                        self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, vt_off]); // rcx,[rsp+vt]
                     }
                     self.call(&setter);
                     self.b.extend(&[
                         0x48,
                         0x83,
                         0xC4,
-                        if paired_step { 0x20 } else { 0x18 },
-                    ]); // add rsp, 24|32
+                        if paired_step && paired_k_step {
+                            0x28
+                        } else if paired_step || paired_k_step {
+                            0x20
+                        } else {
+                            0x18
+                        },
+                    ]); // add rsp, 24|32|40
                     if want_value {
                         self.mov_rax_imm32(0);
                         self.push_rax();
@@ -6354,17 +6436,15 @@ impl Asm {
                 let es_mapa =
                     matches!(resolve(&seq_eff, aliases), Ty::Map(..));
                 let paired_map = map_paired(&seq_eff, aliases);
+                let paired_mapk = match resolve(&seq_eff, aliases) {
+                    Ty::Map(k2, ..) => map_key_paired(&k2, aliases),
+                    _ => false,
+                };
+                let map_stride_sz = map_stride(paired_map, paired_mapk);
                 if es_mapa {
                     self.emit_resolve_map(Reg::Rax);
                     self.b.extend(&[0x48, 0x8B, 0x50, 0x10]); // mov rdx,[rax+16]
-                    if paired_map {
-                        self.b.extend(&[0x48, 0x89, 0xD1]); // mov rcx, rdx (= n)
-                        self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3 (8*n)
-                        self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
-                        self.b.extend(&[0x48, 0x01, 0xCA]); // add rdx, rcx (24*n)
-                    } else {
-                        self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
-                    }
+                    emit_stride_i(self, Reg::Rdx, Reg::Rcx, map_stride_sz);
                     self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax
                     self.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
                     self.store_rbp(frame.lp2, Reg::Rdx);
@@ -6400,7 +6480,7 @@ impl Asm {
                 self.b.extend(&[0x48, 0x83, 0x45]); // add qword [rbp+d8], paso
                 self.b.push(frame.lp1 as u8);
                 self.b.push(if es_mapa {
-                    if paired_map { 0x18 } else { 0x10 }
+                    map_stride_sz as u8
                 } else if paired_each {
                     0x10
                 } else {
@@ -7208,7 +7288,7 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
-            (EqShape::Map(ka, va, pva), EqShape::Map(kb, vb, pvb)) => {
+            (EqShape::Map(ka, va, pva, pka), EqShape::Map(kb, vb, pvb, pkb)) => {
                 let (ka, kb, va, vb) = (
                     ka.as_ref(),
                     kb.as_ref(),
@@ -7216,6 +7296,8 @@ impl Asm {
                     vb.as_ref(),
                 );
                 let (pva, pvb) = (*pva, *pvb);
+                let stride_a = map_stride(pva, *pka);
+                let stride_b = map_stride(pvb, *pkb);
                 // a y b en (rax, rcx): se resuelven los reenvios y se
                 // comparan largos y, para cada clave de a, el valor en
                 // b. Pila: [b][a], luego [i][b][a] y [j][ka][i][b][a].
@@ -7250,14 +7332,7 @@ impl Asm {
                 self.jcc(3, &true3_l); // jae: i == n (todos casaron)
                 // ka = [a + 24 + paso*i] -> rax; push ka
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-                if pva {
-                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
-                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
-                } else {
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                }
+                emit_stride_i(self, Reg::Rax, Reg::R8, stride_a); // rax = paso*indice
                 self.load_mem(Reg::Rcx, Reg::Rsp, 16); // a
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -7273,14 +7348,7 @@ impl Asm {
                 self.jcc(3, &false5_l); // jae: clave no encontrada
                 // kb = [b + 24 + paso*j] en rax; rcx = ka ([rsp+8])
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // j
-                if pvb {
-                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
-                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
-                } else {
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                }
+                emit_stride_i(self, Reg::Rax, Reg::R8, stride_b); // rax = paso*indice
                 self.load_mem(Reg::Rcx, Reg::Rsp, 24); // b
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -7294,14 +7362,7 @@ impl Asm {
                 self.mark(&found_j);
                 // vb -> rcx: [b + 32 + paso*j]
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // j
-                if pvb {
-                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
-                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
-                } else {
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                }
+                emit_stride_i(self, Reg::Rax, Reg::R8, stride_b); // rax = paso*indice
                 self.load_mem(Reg::Rcx, Reg::Rsp, 24); // b
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
@@ -7309,14 +7370,7 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = vb
                 // va -> rax: [a + 32 + paso*i]; a en [rsp+32], i en [rsp+16]
                 self.load_mem(Reg::Rax, Reg::Rsp, 16); // i
-                if pva {
-                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
-                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
-                } else {
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                }
+                emit_stride_i(self, Reg::Rax, Reg::R8, stride_a); // rax = paso*indice
                 self.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x20]); // mov rdx,[rsp+32]
                 self.b.extend(&[0x48, 0x01, 0xD0]); // add rax, rdx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
@@ -8718,10 +8772,19 @@ impl Asm {
                 self.mark(&nz_l);
                 // pertenencia par a par: clave contra k, valor
                 // contra v (como List, con paso de 16 por par, o 24
-                // si el valor va pareado segun el layout real).
+                // si el valor va pareado segun el layout real;
+                // la clave pareada llega en r9? no: se lee del
+                // layout).
                 let paired_walk = layout
                     .map(|l| map_paired(l, aliases))
                     .unwrap_or(false);
+                let paired_walk_k = layout
+                    .map(|l| match resolve(l, aliases) {
+                        Ty::Map(k2, ..) => map_key_paired(&k2, aliases),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                let stride_walk = map_stride(paired_walk, paired_walk_k);
                 let key_layout = layout.and_then(|l| {
                     match resolve(l, aliases) {
                         Ty::Map(k2, _, ..) => Some((*k2).clone()),
@@ -8753,14 +8816,7 @@ impl Asm {
                 ] {
                     // [ptr + disp + paso*i] -> rax
                     self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-                    if paired_walk {
-                        self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-                        self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
-                        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                        self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
-                    } else {
-                        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
-                    }
+                    emit_stride_i(self, Reg::Rax, Reg::Rcx, stride_walk);
                     self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ptr
                     self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                     self.b.extend(&[0x48, 0x83, 0xC0, disp as u8]);
@@ -8772,11 +8828,22 @@ impl Asm {
                         self.b.extend(&[0x48, 0x83, 0x78, 0x08, 0x00]); // cmp qword [rax+8], 0
                         self.jcc(5, &false_l); // jne: forma flotante
                     }
-                    if paired_walk && disp == 32 {
+                    if disp == 24 && paired_walk_k {
+                        // ktag a +16|24 desde el slot de la clave
+                        let kt_off: i32 = if paired_walk { 24 } else { 16 };
+                        if is_int_target(ct, aliases) {
+                            // clave con tag flotante no es Int
+                            self.b.extend(&[0x48, 0x83, 0x78, kt_off as u8, 0x00]); // cmp qword [rax+kt], 0
+                            self.jcc(5, &false_l); // jne: forma flotante
+                        }
+                        self.b.extend(&[0x48, 0x8B, 0x48, kt_off as u8]); // mov rcx,[rax+kt]
+                    } else if paired_walk && disp == 32 {
                         self.load_mem(Reg::Rcx, Reg::Rax, 8); // tag del valor
                     }
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
-                    if !(paired_walk && disp == 32) {
+                    if !(paired_walk && disp == 32)
+                        && !(disp == 24 && paired_walk_k)
+                    {
                         self.emit_range_tag_rcx();
                     }
                     let ct: &Ty = ct;
@@ -8970,8 +9037,8 @@ enum EqShape {
     Never,
     /// (elemento, lista pareada [Real] exacta)
     List(Box<EqShape>, bool),
-    /// (clave, valor, valor pareado [Real] exacto)
-    Map(Box<EqShape>, Box<EqShape>, bool),
+    /// (clave, valor, valor pareado [Real] exacto, clave pareada)
+    Map(Box<EqShape>, Box<EqShape>, bool, bool),
     /// (nombre, forma, campo pareado [Real exacto])
     Struct(String, Vec<(String, EqShape, bool)>),
     Dyn,
@@ -9042,6 +9109,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
             Box::new(eq_shape(&k, aliases, depth + 1)),
             Box::new(eq_shape(&v, aliases, depth + 1)),
             elem_paired(&v, aliases),
+            map_key_paired(&k, aliases),
         ),
         Ty::Struct(fields) => {
             // El nombre canonico forma parte de la forma: structs
@@ -9918,8 +9986,10 @@ fn layout_differs(a: &Ty, b: &Ty, aliases: &Aliases) -> bool {
             elem_paired(&e1, aliases) != elem_paired(&e2, aliases)
                 || layout_differs(&e1, &e2, aliases)
         }
-        (Ty::Map(_, v1, ..), Ty::Map(_, v2, ..)) => {
-            elem_paired(&v1, aliases) != elem_paired(&v2, aliases)
+        (Ty::Map(k1, v1, ..), Ty::Map(k2, v2, ..)) => {
+            map_key_paired(&k1, aliases) != map_key_paired(&k2, aliases)
+                || layout_differs(&k1, &k2, aliases)
+                || elem_paired(&v1, aliases) != elem_paired(&v2, aliases)
                 || layout_differs(&v1, &v2, aliases)
         }
         (Ty::Struct(f1), Ty::Struct(f2)) => {
@@ -9962,13 +10032,19 @@ fn dst_map_elems(
     src_k: &Ty,
     src_v: &Ty,
     aliases: &Aliases,
-) -> (Ty, Ty, bool) {
+) -> (Ty, Ty, bool, bool) {
     match resolve(dst, aliases) {
         Ty::Map(k, v, ..) => {
             let p = elem_paired(&v, aliases);
-            ((*k).clone(), (*v).clone(), p)
+            let pk = map_key_paired(&k, aliases);
+            ((*k).clone(), (*v).clone(), pk, p)
         }
-        _ => (src_k.clone(), src_v.clone(), elem_paired(src_v, aliases)),
+        _ => (
+            src_k.clone(),
+            src_v.clone(),
+            map_key_paired(src_k, aliases),
+            elem_paired(src_v, aliases),
+        ),
     }
 }
 
@@ -10342,6 +10418,37 @@ fn map_paired(t: &Ty, aliases: &Aliases) -> bool {
     }
 }
 
+/// Clave de mapa pareada: Real exacto o union numerica con Real
+/// sin `none` (la presencia en claves sigue rc 2: residual 9).
+/// Entrada: [clave][valor]([tag_valor])([tag_clave]).
+fn map_key_paired(kt: &Ty, aliases: &Aliases) -> bool {
+    (is_exact_real(kt, aliases) || numeric_union_real(kt, aliases))
+        && !ty_admits_none(kt, aliases)
+}
+
+/// Paso de entrada de mapa segun pareados (16/24/32).
+fn map_stride(paired_v: bool, paired_k: bool) -> i64 {
+    16 + if paired_v { 8 } else { 0 } + if paired_k { 8 } else { 0 }
+}
+
+/// reg = reg * stride (16/24/32), con tmp de scratch.
+fn emit_stride_i(a: &mut Asm, reg: Reg, tmp: Reg, stride: i64) {
+    fn shl(a: &mut Asm, reg: Reg, imm: u8) {
+        a.b.push(rex(reg, reg));
+        a.b.extend(&[0xC1, 0xE0 | code(reg), imm]);
+    }
+    match stride {
+        32 => shl(a, reg, 5),
+        24 => {
+            a.mov_rr(tmp, reg);
+            shl(a, tmp, 3);
+            shl(a, reg, 4);
+            a.add_rr(reg, tmp);
+        }
+        _ => shl(a, reg, 4),
+    }
+}
+
 fn is_real_ty(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) if b == "Real" => true,
@@ -10604,11 +10711,12 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
             merge_numeric_shapes(a, b)
                 .map(|m| EqShape::List(Box::new(m), *pa && *pb))
         }
-        (EqShape::Map(ka, va, pva), EqShape::Map(kb, vb, pvb)) => {
+        (EqShape::Map(ka, va, pva, pka), EqShape::Map(kb, vb, pvb, pkb)) => {
             Some(EqShape::Map(
                 Box::new(merge_numeric_shapes(ka, kb)?),
                 Box::new(merge_numeric_shapes(va, vb)?),
                 *pva && *pvb,
+                *pka && *pkb,
             ))
         }
         (EqShape::Struct(na, fa), EqShape::Struct(_, fb))

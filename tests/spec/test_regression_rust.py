@@ -2476,8 +2476,11 @@ class TestExactCompareT0026(RustBase):
     float. El writeback de `change` lleva el tag de vuelta. Lo
     Los payloads de canal viajan con tag (cola de tags del canal;
     el recv de presencia recupera el tipo del elemento del canal).
-    Lo que aun no viaja con tag (claves de mapa con forma Real)
-    es rc 2 honesto."""
+    Las claves de mapa numericas (Real exacta o union numerica
+    con Real sin none) tambien viajan con tag en la entrada
+    (paso 16/24/32 segun pareados de valor y clave): la igualdad
+    es entre formas y el reemplazo conserva la forma de la
+    primera insercion. La presencia en claves sigue rc 2."""
 
     PARITY = {
         "orden_var_entero": (
@@ -2900,9 +2903,6 @@ class TestExactCompareT0026(RustBase):
             "    print(x)\n"
             "    print(x == none)\n"
         ),
-    }
-
-    HONEST = {
         "mapa_clave_real": (
             "main(): none\n"
             "    m: [Real: Int] = [0.0: 1, 1.5: 2]\n"
@@ -2911,6 +2911,75 @@ class TestExactCompareT0026(RustBase):
         "mapa_clave_union": (
             "main(): none\n"
             "    m: [Int | Real: Text] = [0.0: \"a\"]\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_bigint": (
+            "main(): none\n"
+            "    m: [Real: Int] = [9007199254740993: 1, 3: 2]\n"
+            "    print(m)\n"
+            "    print(m[0.0])\n"
+        ),
+        "mapa_clave_reemplazo": (
+            "main(): none\n"
+            "    m: [Real: Int] = [0.0: 1, 0: 2, 3: 4]\n"
+            "    print(m)\n"
+            "    n: [Int | Real: Text] = [0: \"entero\"]\n"
+            "    n[0.0] = \"flotante\"\n"
+            "    print(n)\n"
+            "    print(n[0])\n"
+            "    print(n[0.0])\n"
+        ),
+        "mapa_clave_ambos_pareados": (
+            "main(): none\n"
+            "    m: [Real: Real] = [0.0: 1.5, 2: 3]\n"
+            "    print(m)\n"
+            "    m[2.0] = 9.5\n"
+            "    m[7] = 0.5\n"
+            "    print(m)\n"
+            "    print(m[0])\n"
+            "    print(m[2.5])\n"
+        ),
+        "mapa_clave_copia": (
+            "main(): none\n"
+            "    a: [Int | Real: Int] = [0.0: 1, 3: 2]\n"
+            "    b: [Real: Int] = a\n"
+            "    print(b)\n"
+            "    b[0] = 9\n"
+            "    print(b)\n"
+            "    print(a)\n"
+        ),
+        "mapa_clave_each": (
+            "main(): none\n"
+            "    m: [Real: Int] = [0.0: 1, 3: 2, 2.5: 10]\n"
+            "    s: Int = 0\n"
+            "    each k in m\n"
+            "        s = s + m[k]\n"
+            "    print(s)\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_anidado": (
+            "main(): none\n"
+            "    m: [Real: [Int]] = [0.0: [1, 2], 3: [30]]\n"
+            "    m[3][0] = 99\n"
+            "    print(m)\n"
+            "    m[0.0][1] = 22\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_igualdad": (
+            "main(): none\n"
+            "    a: [Real: Int] = [0.0: 1, 3: 2]\n"
+            "    b: [Real: Int] = [0: 1, 3.0: 2]\n"
+            "    c: [Real: Int] = [0.0: 9, 3: 2]\n"
+            "    print(a == b)\n"
+            "    print(a == c)\n"
+            "    print(a == a)\n"
+        ),
+    }
+
+    HONEST = {
+        "mapa_clave_real_none": (
+            "main(): none\n"
+            "    m: [Real | none: Int] = [none: 1, 0.0: 2]\n"
             "    print(m)\n"
         ),
     }

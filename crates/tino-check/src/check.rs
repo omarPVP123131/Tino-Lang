@@ -566,12 +566,12 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
         Ty::None_ => true,
         Ty::List(e, ..) => printable_arg(&e, aliases),
         Ty::Map(k, v, ..) => {
-            // clave Real exacta o union numerica con Real: viaja
-            // plana y el impresor de claves la discrimina por
-            // rango (0.0 saldria como 0); espejo de codegen
+            // clave Real exacta o union numerica con Real sin
+            // none: va pareada e imprimible; con none sigue
+            // rc 2 (residual 9); espejo de codegen
             printable_arg(&k, aliases)
                 && printable_arg(&v, aliases)
-                && !numeric_real_c(&k, aliases)
+                && !(numeric_real_c(&k, aliases) && has_none(&k, aliases))
         }
         Ty::Where { base, .. } => printable_arg(&base, aliases),
         // Espejo del brazo Union de `printable` en codegen (T-0029):

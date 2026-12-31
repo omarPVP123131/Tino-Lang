@@ -246,8 +246,10 @@ Residuos que mantienen el ticket abierto:
    pasan el tag del elemento/campo/valor.
 2. ~~Payloads de canal etiquetados~~ CERRADO (ver avance al
    final).
-3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
-   punto 3).
+3. ~~Impresion de mapas con clave de forma `Real`~~ CERRADO
+   (ver avance al final): la entrada lleva tag de clave cuando
+   la clave es `Real` exacto o union numerica con `Real` sin
+   `none`.
 4. ~~`change` sobre capturas etiquetadas~~ CERRADO (ver
    avance al final): par temporal [tag][payload] en el
    sitio de llamada y copia de vuelta a la captura.
@@ -483,3 +485,49 @@ cuando se levante). Hueco adyacente preexistente (verificado
 identico en el HEAD previo): asignar el retorno guardado de
 una llamada de presencia a una variable (`g: Int | none = f()`)
 no guarda el tag y la variable imprime `0`.
+
+### Avance: claves de mapa etiquetadas (2026-12-31)
+
+Cerrado el residual 3. La entrada de mapa generaliza el
+pareado unico a dos flags independientes: `[clave][valor]
+([tag_valor])([tag_clave])`, con paso 16/24/24/32 segun
+(`elem_paired` del valor, `map_key_paired` de la clave).
+`map_key_paired` = `Real` exacto o union numerica con `Real`
+**sin** `none` (la presencia en claves sigue rc 2: residual 9).
+
+- El setter `q_mapset_<k>rp?kp?` recibe el ktag en `r8` y lo
+  guarda al anadir (camino de append y de realojo); el camino
+  "encontrada" no lo toca, como en el espec la primera forma
+  insertada gana (`[0.0: 1, 0: 2]` imprime `[0.0: 2]`; una
+  clave entera reemplazada por `0.0` conserva la forma entera).
+- La impresora despacha la clave por el ktag guardado
+  (`q_int` / `q_real_f`), no por rango: `0.0` ya no sale `0` y
+  un entero grande en un mapa `[Real: …]` sale como entero.
+- `emit_map_get`, la igualdad `EqShape::Map` (ahora con
+  `pka/pkb`), `each`, la guarda de mapas y `emit_copy_to`
+  usan el paso generalizado (`map_stride`/`emit_stride_i`).
+  Copiar entre mapas cuyo pareado de clave difiere es rc 2
+  honesto (`layout_differs` ya lo detecta): la copia plana de
+  una clave flotante imprimiria `0` por `0.0` (el espec
+  conserva la forma-objeto al copiar). En ambos sentidos.
+- En la asignacion por indice y en caminos (`emit_place`)
+  la clave y su pareado salen del tipo del mapa contenedor
+  (`path_leaf_ty` sobre el prefijo del camino), no de
+  `idx.ty()`: un literal `1` como indice de un mapa
+  `[Real: …]` tenia forma `Int` y registraba el setter
+  equivocado.
+- Compuertas (`printable_arg`/`printable`): un mapa con clave
+  numerica con `Real` es imprimible salvo que la clave admita
+  `none`.
+
+Verificado contra el espec: sondas de claves (forma exacta y
+union, reemplazos en ambos sentidos, bigint como clave,
+ambos pareados `[Real: Real]`, copia entre `[Real: …]` e
+`[Int | Real: …]`, `each`, igualdad, camino anidado
+`m[k][i] = v`, campo de struct, captura de clausura, retorno
+de funcion) en paridad byte a byte. `mapa_clave_real` y
+`mapa_clave_union` pasan de honesto a paridad en
+`TestExactCompareT0026`, mas siete casos nuevos (`bigint`,
+`reemplazo`, `ambos_pareados`, `copia`, `each`, `anidado`,
+`igualdad`); `mapa_clave_real_none` queda honesto (residual
+9). Suite 385 / 442 subtests y oracle 89/89 en verde.
