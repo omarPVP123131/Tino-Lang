@@ -765,7 +765,9 @@ class TestNumericFormT0026(RustBase):
     consumidor no discrimina por rango (los bits 0 son el flotante
     +0.0 y 9007199254740993 es un entero, no un f64 subnormal). Los
     flujos de forma desconocida conservan la discriminacion por
-    rango heredada hasta que lleguen los tags por tipo."""
+    rango heredada hasta que lleguen los tags por tipo.
+    La fase 1 etiqueta los locales Real (tag junto al payload):
+    las asignaciones mixtas en bucles ya no dependen del rango."""
 
     CASES = {
         "var_flotante_cero": (
@@ -816,6 +818,19 @@ class TestNumericFormT0026(RustBase):
         "lista_literal_con_formas": (
             "main(): none\n"
             "    print([0.0, 2, 2.5])\n"
+        ),
+        "bucle_asignacion_mixta": (
+            "main(): none\n"
+            "    w: Real = 0.0\n"
+            "    each n in [1]\n"
+            "        print(w)\n"
+            "        w = 2\n"
+            "    print(w)\n"
+            "    x: Real = 9007199254740993\n"
+            "    print(x)\n"
+            "    y: Real = 0.0\n"
+            "    print(y - x)\n"
+            "    print(-y)\n"
         ),
     }
 
