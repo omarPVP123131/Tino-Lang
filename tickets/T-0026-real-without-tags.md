@@ -250,7 +250,9 @@ Residuos que mantienen el ticket abierto:
 2. Payloads de canal etiquetados (rc 2 honesto, punto 4).
 3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
    punto 3).
-4. `change` sobre capturas etiquetadas (rc 2 honesto, punto 2).
+4. ~~`change` sobre capturas etiquetadas~~ CERRADO (ver
+   avance al final): par temporal [tag][payload] en el
+   sitio de llamada y copia de vuelta a la captura.
 5. ~~Literal `-9223372036854775808`~~ CERRADO (ver avance al
    final): el espec lo acepta (es el unico literal fuera del
    rango simetrico que cabe en Int64).
@@ -415,3 +417,26 @@ hacia). Verificado byte a byte contra el espec en
 `xs[0]`, `p.x`, `3` y un nombre largo. Regresion:
 `TestLiteralsAndDepth::test_caret_change_no_variable`
 (stderr exacto, rc 2 en ambos).
+
+### Avance: `change` sobre capturas etiquetadas (2026-12-31)
+
+Cerrado el residual 4. El regreso de `change` escribe el tag
+en `[ptr-8]`, asi que el puntero pasado a una captura etiquetada
+apunta a un par temporal `[tag][payload]` reservado en la pila
+del llamador DEBAJO de la region de punteros `change` (el
+`disp` que el callee usa para sus punteros no cuenta ese hueco)
+y, tras la llamada, payload y tag se copian de vuelta a la
+captura (payload siempre; tag solo si la captura lleva region
+de tags). La copia de vuelta salva `rax` (el valor de retorno)
+y `rcx` (su tag, que el consumidor lee despues de la llamada:
+`print(lee(change y))` conserva la forma del retorno). La foto
+del espec se respeta: adentro del closure se ve el valor
+escrito y afuera no. Vale para almacen de captura anidada
+(captura de captura), presencia (`Int | none` -> `none`,
+tag 2 de vuelta) y mixtas con `Real`. Sigue rc 2 la variable
+local etiquetada por el parametro pero SIN slot de tag
+adyacente (sin sitio donde el regreso deje el tag).
+Regresiones: `change_captura` pasa de honesto a paridad en
+`TestExactCompareT0026`, mas cinco paridades nuevas
+(presencia, mixta, doble argumento en orden cruzado, tag de
+retorno y captura anidada).

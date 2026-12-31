@@ -2475,7 +2475,7 @@ class TestExactCompareT0026(RustBase):
     es true); la igualdad con alguna forma float promociona a
     float. El writeback de `change` lleva el tag de vuelta. Lo
     que aun no viaja con tag (payloads de canal, claves de mapa
-    con forma Real, change sobre capturas) es rc 2 honesto."""
+    con forma Real) es rc 2 honesto."""
 
     PARITY = {
         "orden_var_entero": (
@@ -2764,6 +2764,80 @@ class TestExactCompareT0026(RustBase):
             "    y = 9007199254740991\n"
             "    print(y)\n"
         ),
+        "change_captura": (
+            "inc(change x: Real): none\n"
+            "    x = 0.0\n"
+            "main(): none\n"
+            "    v: Real = 9007199254740993\n"
+            "    g = (): none\n"
+            "        inc(change v)\n"
+            "    g()\n"
+            "    print(v)\n"
+        ),
+        "change_captura_presencia": (
+            "h(change v: Int | none): none\n"
+            "    v = none\n"
+            "main(): none\n"
+            "    y: Int | none = 5\n"
+            "    g = (): none\n"
+            "        h(change y)\n"
+            "        print(y)\n"
+            "    g()\n"
+            "    print(y)\n"
+        ),
+        "change_captura_mixta": (
+            "h(change v: Real | Text): none\n"
+            "    v = 9007199254740993\n"
+            "main(): none\n"
+            "    y: Real | Text = \"a\"\n"
+            "    g = (): none\n"
+            "        h(change y)\n"
+            "        print(y)\n"
+            "    g()\n"
+            "    print(y)\n"
+        ),
+        "change_captura_doble": (
+            "h(change a: Real, change b: Real): none\n"
+            "    a = 1.5\n"
+            "    b = 9007199254740993\n"
+            "main(): none\n"
+            "    x: Real = 3\n"
+            "    y: Real = 0.0\n"
+            "    g = (): none\n"
+            "        h(change y, change x)\n"
+            "        print(x)\n"
+            "        print(y)\n"
+            "    g()\n"
+            "    print(x)\n"
+            "    print(y)\n"
+        ),
+        "change_captura_retorno_tag": (
+            "lee(change v: Real): Real\n"
+            "    r: Real = v\n"
+            "    v = 0.0\n"
+            "    return r\n"
+            "main(): none\n"
+            "    y: Real = 9007199254740993\n"
+            "    g = (): none\n"
+            "        print(lee(change y))\n"
+            "        print(y)\n"
+            "    g()\n"
+            "    print(y)\n"
+        ),
+        "change_captura_anidada": (
+            "h(change v: Real): none\n"
+            "    v = 1.5\n"
+            "main(): none\n"
+            "    y: Real = 3\n"
+            "    g = (): none\n"
+            "        k = (): none\n"
+            "            h(change y)\n"
+            "            print(y)\n"
+            "        k()\n"
+            "        print(y)\n"
+            "    g()\n"
+            "    print(y)\n"
+        ),
     }
 
     HONEST = {
@@ -2798,16 +2872,6 @@ class TestExactCompareT0026(RustBase):
             "main(): none\n"
             "    m: [Int | Real: Text] = [0.0: \"a\"]\n"
             "    print(m)\n"
-        ),
-        "change_captura": (
-            "inc(change x: Real): none\n"
-            "    x = 0.0\n"
-            "main(): none\n"
-            "    v: Real = 9007199254740993\n"
-            "    g = (): none\n"
-            "        inc(change v)\n"
-            "    g()\n"
-            "    print(v)\n"
         ),
     }
 

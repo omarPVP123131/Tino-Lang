@@ -4867,20 +4867,85 @@ impl Asm {
                         .filter(|(_, a)| a.change_sig.get())
                         .map(|(i, a)| (i, a))
                         .collect();
-                    for &(ci, arg) in chg.iter().rev() {
+                    // `change` etiquetado sobre una captura: el
+                    // regreso escribe el tag en [ptr-8] y la region
+                    // de tags de la captura no esta adyacente al
+                    // payload. Se reserva un par temporal
+                    // [tag][payload] en la pila, DEBAJO de la region
+                    // de punteros (el disp del callee no lo cuenta),
+                    // y al regreso se copia de vuelta a la captura
+                    // (foto del espec: el exterior no se entera).
+                    let chg_temps: Vec<usize> = chg
+                        .iter()
+                        .filter(|(ci, a)| {
+                            a.change_arg.get()
+                                && a.cap_idx.get() >= 0
+                                && param_tys.get(*ci).map_or(false, |t| {
+                                    tag_candidate(t, aliases)
+                                })
+                        })
+                        .map(|(ci, _)| *ci)
+                        .collect();
+                    let temp_of = |ci: usize| -> Option<i32> {
+                        chg_temps
+                            .iter()
+                            .position(|c| *c == ci)
+                            .map(|k| k as i32)
+                    };
+                    if !chg_temps.is_empty() {
+                        self.b.extend(&[0x48, 0x81, 0xEC]); // sub rsp, 16*npairs
+                        self.b.extend(
+                            &((16 * chg_temps.len()) as i32).to_le_bytes(),
+                        );
+                        for (k, &ci) in chg_temps.iter().enumerate() {
+                            let arg = &args[ci];
+                            let idx = arg.cap_idx.get() as usize;
+                            let poff = (8 + 8 * idx) as i32;
+                            self.load_rbp(frame.clos, Reg::Rax);
+                            self.load_mem(Reg::Rax, Reg::Rax, poff);
+                            let has_tag =
+                                frame.cap_tags.contains_key(&idx);
+                            if !has_tag {
+                                self.emit_range_tag_rcx();
+                            }
+                            self.store_mem(
+                                Reg::Rsp,
+                                Reg::Rax,
+                                (16 * k + 8) as i32,
+                            );
+                            if has_tag {
+                                self.load_rbp(frame.clos, Reg::Rax);
+                                self.load_mem(
+                                    Reg::Rcx,
+                                    Reg::Rax,
+                                    cap_tag_off(idx, frame.ncap),
+                                );
+                            }
+                            self.store_mem(
+                                Reg::Rsp,
+                                Reg::Rcx,
+                                (16 * k) as i32,
+                            );
+                        }
+                    }
+                    for (rev_i, &(ci, arg)) in
+                        chg.iter().rev().enumerate()
+                    {
                         if arg.change_arg.get() {
                             // el regreso escribe el tag en [ptr-8]:
                             // solo vale con slot de tag adyacente
-                            // (local/parametro); capturas o vars sin
-                            // tag saldrian con la forma vieja (falso)
+                            // (local/parametro); las capturas van por
+                            // el par temporal de arriba y las vars
+                            // sin slot saldrian con la forma vieja
+                            // (falso)
                             let pt_tagged = param_tys
                                 .get(ci)
                                 .map_or(false, |t| {
                                     tag_candidate(t, aliases)
                                 });
                             if pt_tagged
-                                && (arg.cap_idx.get() >= 0
-                                    || var_tag_slot(arg, frame).is_none())
+                                && arg.cap_idx.get() < 0
+                                && var_tag_slot(arg, frame).is_none()
                             {
                                 return Err(unsupported(
                                     arg,
@@ -4897,9 +4962,22 @@ impl Asm {
                                     self.b.extend(&off.to_le_bytes());
                                 }
                             } else if arg.cap_idx.get() >= 0 {
-                                self.load_rbp(frame.clos, Reg::Rax);
-                                let off = (8 + 8 * arg.cap_idx.get()) as u8;
-                                self.b.extend(&[0x48, 0x8D, 0x40, off]); // lea rax,[rax+off]
+                                if let Some(k) = temp_of(ci) {
+                                    // par temporal: el payload vive en
+                                    // [rsp + 16k + 8 + 8*rev_i] (cada
+                                    // puntero ya empujado bajo el par
+                                    // desplaza rsp 8 mas)
+                                    self.lea_mem(
+                                        Reg::Rax,
+                                        Reg::Rsp,
+                                        16 * k + 8 + 8 * (rev_i as i32),
+                                    );
+                                } else {
+                                    self.load_rbp(frame.clos, Reg::Rax);
+                                    let off =
+                                        (8 + 8 * arg.cap_idx.get()) as u8;
+                                    self.b.extend(&[0x48, 0x8D, 0x40, off]); // lea rax,[rax+off]
+                                }
                             } else {
                                 return Err(internal("change sin slot"));
                             }
@@ -4997,6 +5075,43 @@ impl Asm {
                     let ntags =
                         tagged_args.iter().filter(|t| **t).count() as i32;
                     let n = args.len() as i32 + nchg as i32 + ntags;
+                    if !chg_temps.is_empty() {
+                        // copia de vuelta a las capturas: rsp aun
+                        // apunta a la region de valores y los pares
+                        // viven sobre ella (8*n + 16k); los push de
+                        // rax (retorno) y rcx (su tag, que el
+                        // consumidor lee tras la llamada) desplazan
+                        // todo 16 mas
+                        self.push_reg(Reg::Rcx);
+                        self.push_rax();
+                        for (k, &ci) in chg_temps.iter().enumerate() {
+                            let arg = &args[ci];
+                            let idx = arg.cap_idx.get() as usize;
+                            let base = 8 * n + (16 * k) as i32 + 16;
+                            self.load_mem(Reg::Rax, Reg::Rsp, base + 8);
+                            self.load_rbp(frame.clos, Reg::Rcx);
+                            self.store_mem(
+                                Reg::Rcx,
+                                Reg::Rax,
+                                (8 + 8 * idx) as i32,
+                            );
+                            if frame.cap_tags.contains_key(&idx) {
+                                self.load_mem(Reg::Rax, Reg::Rsp, base);
+                                self.load_rbp(frame.clos, Reg::Rcx);
+                                self.store_mem(
+                                    Reg::Rcx,
+                                    Reg::Rax,
+                                    cap_tag_off(idx, frame.ncap),
+                                );
+                            }
+                        }
+                        self.pop_rax();
+                        self.pop_reg(Reg::Rcx);
+                        self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, 16*npairs
+                        self.b.extend(
+                            &((16 * chg_temps.len()) as i32).to_le_bytes(),
+                        );
+                    }
                     if n > 0 {
                         self.b.extend(&[0x48, 0x81, 0xC4]); // add rsp, imm32
                         self.b.extend(&(8 * n).to_le_bytes());
