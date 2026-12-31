@@ -228,12 +228,9 @@ clusters salian falsos en silencio (rc 0) y quedan cerrados:
    salia como f64 subnormal). `printable`/`printable_arg` dejan
    de imprimir esas claves; los lookups y la igualdad ya eran
    correctos.
-4. **Canales de escalares con tag: rc 2 honesto.** `Chan(Real)`,
-   `Chan(Int | Real)` y `Chan(Int | none)` perdian la forma (y la
-   presencia) en el payload de una palabra. `send`/`recv`
-   rechazan esos tipos de elemento en compilacion hasta que el
-   canal lleve canalon de tags. `Chan([Real])` (payload puntero)
-   ya era paridad.
+4. ~~**Canales de escalares con tag**~~ CERRADO (ver avance al
+   final): el bloque de canal crece a 80 bytes con una cola de
+   tags paralela y `send`/`recv` llevan el tag en `rcx`.
 
 Regresiones: `TestExactCompareT0026` (21 paridad + 6 rc 2
 honestos). Suite 377 y oracle 89/89 en verde; barrido de sondas
@@ -247,7 +244,8 @@ Residuos que mantienen el ticket abierto:
    todas las entradas de `emit_fits_h` y las comparaciones del
    predicado discriminan por forma real; los brazos contenedores
    pasan el tag del elemento/campo/valor.
-2. Payloads de canal etiquetados (rc 2 honesto, punto 4).
+2. ~~Payloads de canal etiquetados~~ CERRADO (ver avance al
+   final).
 3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
    punto 3).
 4. ~~`change` sobre capturas etiquetadas~~ CERRADO (ver
@@ -440,3 +438,48 @@ Regresiones: `change_captura` pasa de honesto a paridad en
 `TestExactCompareT0026`, mas cinco paridades nuevas
 (presencia, mixta, doble argumento en orden cruzado, tag de
 retorno y captura anidada).
+
+### Avance: payloads de canal etiquetados (2026-12-31)
+
+Cerrado el residual 2. El bloque de canal crece de 72 a 80 bytes
+con una cola de tags paralela a la de valores (offset 72): el
+enqueue guarda (valor, tag) en slots gemelos, el crecimiento de
+la cola copia ambas, y los caminos de cita directa guardan el
+tag en el offset 104 libre del encabezado de tarea (handoff al
+receptor que espera, pending del emisor bloqueado, y el
+desencolado al despertar a un emisor). `r_chan_new_t` crea el
+canal y reserva la cola de tags; se usa SIEMPRE porque el nodo
+`channel()` tipa `Chan(Any)` y el tipo destino (declarado,
+inferido, parametro o retorno) no se ve en el sitio de creacion:
+el coste es un arreglo de `alloc*8` bytes. `recv` devuelve el
+tag en `rcx`, asi que imprimir o asignar el `recv` conserva la
+forma igual que una llamada etiquetada.
+
+Dos ajustes de soporte: `emit_tag_for` consulta primero el slot
+de tag de la variable origen (un parametro `Int | none` tiene
+forma estatica `Int` pero su tag en runtime es 2: la ausencia se
+perdia al enviar); y `rcx_tagged` recupera la presencia de un
+`recv` desde el tipo elemento del canal (el checker desnuda la
+presencia del nodo `recv`: `ty()` queda `Int`). El escaneo de
+la cola en guardias lee los tags guardados: la conversion
+`Chan(Real) -> Chan(Int)` acepta si los valores encolados caben
+como `Int` y falla con el mensaje del espec si hay forma float.
+
+Verificado byte a byte contra el espec: bufferizado (cap 1 con
+`9007199254740993`, `0.0`, `3`), cita en ambos ordenes (emisor
+bloqueado y receptor bloqueado), crecimiento con wraparound
+(cabeza distinta de cero al crecer), reenvio `recv -> send`,
+presencia por parametro de `spawn` (valores `5` y `none`),
+mixta `Real | Text`, y conversion de canal en ambos sentidos.
+Regresiones: `chan_real`, `chan_union` y `chan_presencia`
+pasan de honesto a paridad en `TestExactCompareT0026`, mas
+cuatro paridades nuevas (`chan_rendez`, `chan_conv_ok`,
+`chan_conv_fallo`, `chan_presencia_var`).
+
+Fuera de alcance, sin cambio: imprimir el `recv` de un canal
+inferido (`x = channel(1)`) sigue rc 2 por la compuerta del
+checker de imprimir `Any` (los tags ya viajan en runtime para
+cuando se levante). Hueco adyacente preexistente (verificado
+identico en el HEAD previo): asignar el retorno guardado de
+una llamada de presencia a una variable (`g: Int | none = f()`)
+no guarda el tag y la variable imprime `0`.

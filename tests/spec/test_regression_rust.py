@@ -2474,8 +2474,10 @@ class TestExactCompareT0026(RustBase):
     redondea el entero (9007199254740993 > 9007199254740992.0
     es true); la igualdad con alguna forma float promociona a
     float. El writeback de `change` lleva el tag de vuelta. Lo
-    que aun no viaja con tag (payloads de canal, claves de mapa
-    con forma Real) es rc 2 honesto."""
+    Los payloads de canal viajan con tag (cola de tags del canal;
+    el recv de presencia recupera el tipo del elemento del canal).
+    Lo que aun no viaja con tag (claves de mapa con forma Real)
+    es rc 2 honesto."""
 
     PARITY = {
         "orden_var_entero": (
@@ -2838,12 +2840,11 @@ class TestExactCompareT0026(RustBase):
             "    g()\n"
             "    print(y)\n"
         ),
-    }
-
-    HONEST = {
         "chan_real": (
             "main(): none\n"
             "    c: Chan(Real) = channel(1)\n"
+            "    send(c, 9007199254740993)\n"
+            "    print(recv(c))\n"
             "    send(c, 0.0)\n"
             "    print(recv(c))\n"
         ),
@@ -2863,6 +2864,45 @@ class TestExactCompareT0026(RustBase):
             "    print(recv(c))\n"
             "    print(recv(c))\n"
         ),
+        "chan_rendez": (
+            "productor(c: Chan(Real)): none\n"
+            "    send(c, 9007199254740993)\n"
+            "    send(c, 0.0)\n"
+            "\n"
+            "main(): none\n"
+            "    c: Chan(Real) = channel(0)\n"
+            "    spawn productor(c)\n"
+            "    print(recv(c))\n"
+            "    print(recv(c))\n"
+        ),
+        "chan_conv_ok": (
+            "main(): none\n"
+            "    c: Chan(Real) = channel(1)\n"
+            "    send(c, 9007199254740993)\n"
+            "    d: Chan(Int) = c\n"
+            "    print(recv(d))\n"
+        ),
+        "chan_conv_fallo": (
+            "main(): none\n"
+            "    c: Chan(Real) = channel(1)\n"
+            "    send(c, 0.0)\n"
+            "    d: Chan(Int) = c\n"
+            "    print(recv(d))\n"
+        ),
+        "chan_presencia_var": (
+            "emisor(c: Chan(Int | none), v: Int | none): none\n"
+            "    send(c, v)\n"
+            "\n"
+            "main(): none\n"
+            "    c: Chan(Int | none) = channel(2)\n"
+            "    spawn emisor(c, none)\n"
+            "    x: Int | none = recv(c)\n"
+            "    print(x)\n"
+            "    print(x == none)\n"
+        ),
+    }
+
+    HONEST = {
         "mapa_clave_real": (
             "main(): none\n"
             "    m: [Real: Int] = [0.0: 1, 1.5: 2]\n"

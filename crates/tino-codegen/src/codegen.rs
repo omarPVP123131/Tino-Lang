@@ -365,6 +365,13 @@ impl Asm {
             self.b.extend(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
             return;
         }
+        // el slot de la variable origen manda sobre la forma
+        // estatica: un parametro `Int | none` tiene forma Int
+        // estatica pero su tag en runtime puede ser 2 (ausencia)
+        if let Some(toff) = var_tag_slot(init, frame) {
+            self.load_rbp(toff, Reg::Rcx);
+            return;
+        }
         match form_of(init, frame) {
             NumForm::Float => {
                 self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
@@ -8193,7 +8200,7 @@ impl Asm {
             {
                 // Elemento disjunto en ambos sentidos: solo pasa con
                 // la cola vacia (canal[0]=cap [8]=len [16]=head
-                // [24]=queue [64]=alloc reservado).
+                // [24]=queue [64]=alloc [72]=tags o 0).
                 self.mov_r9_rax(); // r9 = canal (lo restaura el llamador)
                 self.load_mem(Reg::Rax, Reg::R9, 8); // len
                 let empty_l = self.label();
@@ -8238,7 +8245,20 @@ impl Asm {
             self.load_mem(Reg::Rcx, Reg::Rax, 24); // queue
             self.add_rr(Reg::Rcx, Reg::Rdx);
             self.load_mem(Reg::Rax, Reg::Rcx, 0); // valor encolado
+            // tag real si el canal lleva cola de tags ([72]);
+            // si no, por rango como siempre (rdx = idx*8 aun)
+            let range_l = self.label();
+            let tag_done = self.label();
+            self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+            self.load_mem(Reg::Rcx, Reg::Rcx, 72);
+            self.test_rr(Reg::Rcx, Reg::Rcx);
+            self.jcc(4, &range_l); // je: sin cola de tags
+            self.add_rr(Reg::Rcx, Reg::Rdx);
+            self.load_mem(Reg::Rcx, Reg::Rcx, 0);
+            self.jmp(&tag_done);
+            self.mark(&range_l);
             self.emit_range_tag_rcx();
+            self.mark(&tag_done);
             self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases)?;
             self.test_rax();
             self.jcc(4, &false_l); // je: no pertenece
@@ -10465,8 +10485,19 @@ fn rcx_tagged(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
                     .cap_tags
                     .contains_key(&(n.cap_idx.get() as usize))
         }
-        Kind::Call { .. } => {
-            needs_form_tag(&n.ty(), aliases) && n.guard.borrow().is_none()
+        Kind::Call { f, args } => {
+            // el recv de un canal con presencia lleva el tipo base
+            // (Int) en ty(): la presencia solo se ve en el elemento
+            // del canal; el tag de rcx tambien vale ahi
+            let recv_tagged = matches!(&f.kind, Kind::Var(nm) if nm == "recv")
+                && args.first().map_or(false, |a| {
+                    matches!(
+                        resolve(&eff_ty(a, frame, aliases), aliases),
+                        Ty::Chan(el, ..) if needs_form_tag(&el, aliases)
+                    )
+                });
+            (needs_form_tag(&guard_print_ty(n, aliases), aliases) || recv_tagged)
+                && n.guard.borrow().is_none()
         }
         Kind::Neg { a } => rcx_tagged(a, frame, aliases),
         Kind::Bin { op, .. } => {
@@ -11373,39 +11404,26 @@ impl Asm {
                 self.b.extend(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
                 self.jcc(12, &fail); // jl: capacidad negativa
                 self.mov_rdi_rax();
-                self.call("r_chan_new");
+                // todo canal lleva cola de tags: el tipo del nodo
+                // channel() es Chan(Any) y el destino (declarado,
+                // inferido, parametro o retorno) no siempre se ve
+                // aqui; el coste es un array de alloc*8 bytes.
+                self.call("r_chan_new_t");
             }
             "send" => {
                 arity(2, self)?;
-                if let Ty::Chan(et, ..) =
-                    resolve(&eff_ty(&args[0], frame, aliases), aliases)
-                {
-                    if needs_form_tag(&et, aliases) {
-                        return Err(unsupported(
-                            e,
-                            "channels of Real or presence scalars are not compiled yet",
-                        ));
-                    }
-                }
                 self.emit(&args[0], frame, ctx, aliases)?;
                 self.emit(&args[1], frame, ctx, aliases)?;
                 self.pop_reg(Reg::Rsi); // valor
                 self.pop_reg(Reg::Rdi); // canal
                 self.mov_ri32(Reg::Rdx, e.line as i32);
+                // el tag viaja en rcx (la rutina lo lee solo si el
+                // canal lleva cola de tags)
+                self.emit_tag_for(&args[1], frame, aliases);
                 self.call("r_chan_send");
             }
             "recv" => {
                 arity(1, self)?;
-                if let Ty::Chan(et, ..) =
-                    resolve(&eff_ty(&args[0], frame, aliases), aliases)
-                {
-                    if needs_form_tag(&et, aliases) {
-                        return Err(unsupported(
-                            e,
-                            "channels of Real or presence scalars are not compiled yet",
-                        ));
-                    }
-                }
                 self.emit(&args[0], frame, ctx, aliases)?;
                 self.pop_reg(Reg::Rdi);
                 self.mov_ri32(Reg::Rsi, e.line as i32);
@@ -12198,10 +12216,10 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.movabs_r64(Rcx, HEAP_PTR_ADDR);
     a.load_mem(Rdx, Rcx, 0);
     a.mov_rr(R13, Rdx); // chan
-    a.add_ri32(Rdx, 72);
+    a.add_ri32(Rdx, 80);
     a.store_mem(Rcx, Rdx, 0);
     a.mov_rr(Rcx, R13);
-    a.mov_ri32(Rdx, 72);
+    a.mov_ri32(Rdx, 80);
     a.mov_ri32(Rax, 0);
     let zc_l = a.label();
     a.mark(&zc_l);
@@ -12218,7 +12236,25 @@ fn emit_conc_runtime(a: &mut Asm) {
     }
     a.b.push(0xC3); // ret
 
+    // r_chan_new_t: rdi = cap -> chan con cola de tags ([72]).
+    a.mark("r_chan_new_t");
+    a.push_reg(Rbx);
+    a.call("r_chan_new");
+    a.mov_rr(Rbx, Rax); // chan
+    a.load_mem(Rax, Rbx, 64); // slots reservados
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (bytes de los tags)
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0); // tags
+    a.mov_rr(R8, Rdx);
+    a.add_rr(Rdx, Rax);
+    a.store_mem(Rcx, Rdx, 0);
+    a.store_mem(Rbx, R8, 72); // cola de tags
+    a.mov_rr(Rax, Rbx);
+    a.pop_reg(Rbx);
+    a.b.push(0xC3); // ret
+
     // r_chan_send (espejo de spec): rdi=chan, rsi=valor, rdx=linea.
+    // rcx = tag del valor (solo se lee si el canal lleva cola de tags).
     a.mark("r_chan_send");
     for r in [Rbx, Rbp, R12, R13, R14, R15] {
         a.push_reg(r);
@@ -12226,6 +12262,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_rr(Rbx, Rdi);
     a.mov_rr(R12, Rsi);
     a.mov_rr(R13, Rdx);
+    a.b.push(0x51); // push rcx (tag del valor)
     a.load_mem(Rax, Rbx, 48); // recv_head
     a.test_rr(Rax, Rax);
     let no_recv = a.label();
@@ -12242,6 +12279,13 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_ri32(Rax, 0);
     a.store_mem(R14, Rax, 56);
     a.store_mem(R14, R12, 40); // result del receptor
+    let notag1 = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag1); // je: sin cola de tags
+    a.load_mem(Rcx, Rsp, 0);
+    a.store_mem(R14, Rcx, 104); // tag del handoff
+    a.mark(&notag1);
     a.mov_rr(Rdi, R14);
     a.call("r_wake");
     let ret0 = a.label();
@@ -12254,6 +12298,13 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.jcc(2, &enqueue); // jb: len < cap
     a.load_global(R14, CUR_TASK_ADDR);
     a.store_mem(R14, R12, 48); // pending
+    let notag2 = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag2); // je: sin cola de tags
+    a.load_mem(Rcx, Rsp, 0);
+    a.store_mem(R14, Rcx, 104); // tag del pending
+    a.mark(&notag2);
     a.mov_ri32(Rax, 0);
     a.store_mem(R14, Rax, 56);
     a.load_mem(Rax, Rbx, 40); // send_tail
@@ -12302,6 +12353,26 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_rr(R15, Rdx); // buffer nuevo
     a.add_rr(Rdx, Rax);
     a.store_mem(Rcx, Rdx, 0);
+    // tags nuevo (si el canal lleva): mismo tamano, al par; queda
+    // en [rsp] durante el bucle (0 si el canal no lleva)
+    let no_grow_tags = a.label();
+    let grow_tags_done = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &no_grow_tags); // je: canal sin tags
+    a.mov_rr(Rax, R14);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (bytes de los tags)
+    a.movabs_r64(Rcx, HEAP_PTR_ADDR);
+    a.load_mem(Rdx, Rcx, 0);
+    a.mov_rr(R9, Rdx); // tags nuevo
+    a.add_rr(Rdx, Rax);
+    a.store_mem(Rcx, Rdx, 0);
+    a.push_reg(R9);
+    a.jmp(&grow_tags_done);
+    a.mark(&no_grow_tags);
+    a.mov_ri32(R9, 0);
+    a.push_reg(R9);
+    a.mark(&grow_tags_done);
     a.mov_ri32(Rbp, 0); // i
     let grow_loop = a.label();
     let grow_done = a.label();
@@ -12315,6 +12386,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_ri32(Rdx, 0);
     a.load_mem(Rcx, Rbx, 64); // alloc viejo
     a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx: resto en rdx
+    a.mov_rr(R8, Rdx); // idx (para el tag)
     a.load_mem(Rcx, Rbx, 24); // cola vieja
     a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
     a.add_rr(Rcx, Rdx);
@@ -12324,9 +12396,25 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
     a.add_rr(Rcx, Rax);
     a.store_mem(Rcx, Rdx, 0); // nuevo[i] = valor
+    let no_copy_tag = a.label();
+    a.load_mem(Rcx, Rsp, 0); // tags nuevo
+    a.test_rr(Rcx, Rcx);
+    a.jcc(4, &no_copy_tag); // je: sin tags
+    a.load_mem(Rax, Rbx, 72); // tags viejo
+    a.mov_rr(Rdx, R8);
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+    a.add_rr(Rax, Rdx);
+    a.load_mem(Rdx, Rax, 0); // tag viejo
+    a.mov_rr(Rax, Rbp);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+    a.add_rr(Rcx, Rax);
+    a.store_mem(Rcx, Rdx, 0);
+    a.mark(&no_copy_tag);
     a.add_ri32(Rbp, 1);
     a.jmp(&grow_loop);
     a.mark(&grow_done);
+    a.pop_reg(Rax); // tags nuevo (o 0)
+    a.store_mem(Rbx, Rax, 72);
     a.store_mem(Rbx, R15, 24); // cola nueva
     a.store_mem(Rbx, R14, 64); // alloc nuevo
     a.mov_ri32(Rax, 0);
@@ -12343,11 +12431,21 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
     a.add_rr(Rcx, Rdx);
     a.store_mem(Rcx, R12, 0);
+    let notag3 = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag3); // je: sin cola de tags (rdx = idx*8 aun)
+    a.load_mem(Rcx, Rbx, 72);
+    a.add_rr(Rcx, Rdx);
+    a.load_mem(Rax, Rsp, 0);
+    a.store_mem(Rcx, Rax, 0);
+    a.mark(&notag3);
     a.load_mem(Rax, Rbx, 8);
     a.add_ri32(Rax, 1);
     a.store_mem(Rbx, Rax, 8);
     a.mark(&ret0);
     a.mov_ri32(Rax, 0);
+    a.pop_reg(Rcx); // pop tag
     for r in [R15, R14, R13, R12, Rbp, Rbx] {
         a.pop_reg(r);
     }
@@ -12361,6 +12459,7 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_rr(Rbx, Rdi);
     a.mov_rr(R12, Rsi);
     a.mov_ri32(R13, 0);
+    a.mov_ri32(Rbp, 0); // tag del valor devuelto (sale en rcx)
     let block_l = a.label();
     let retv = a.label();
     a.load_mem(Rax, Rbx, 8); // len
@@ -12386,6 +12485,12 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_ri32(Rax, 0);
     a.store_mem(R14, Rax, 56);
     a.load_mem(R13, R14, 48); // pending del emisor
+    let notag_r = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag_r); // je: sin cola de tags
+    a.load_mem(Rbp, R14, 104);
+    a.mark(&notag_r);
     a.mov_ri32(Rax, 0);
     a.store_mem(R14, Rax, 48);
     a.mov_rr(Rdi, R14);
@@ -12397,6 +12502,14 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
     a.add_rr(Rcx, Rdx);
     a.load_mem(R13, Rcx, 0); // valor a devolver
+    let notag_d = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag_d); // je: sin cola de tags (rdx = head*8 aun)
+    a.load_mem(Rcx, Rbx, 72);
+    a.add_rr(Rcx, Rdx);
+    a.load_mem(Rbp, Rcx, 0);
+    a.mark(&notag_d);
     a.load_mem(Rax, Rbx, 16);
     a.add_ri32(Rax, 1);
     a.load_mem(Rcx, Rbx, 64); // alloc: el buffer manda, no cap
@@ -12432,6 +12545,15 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
     a.add_rr(Rcx, Rdx);
     a.store_mem(Rcx, R15, 0);
+    let notag_e = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag_e); // je: sin cola de tags (rdx = idx*8 aun)
+    a.load_mem(Rcx, Rbx, 72);
+    a.add_rr(Rcx, Rdx);
+    a.load_mem(Rax, R14, 104); // tag del pending del emisor
+    a.store_mem(Rcx, Rax, 0);
+    a.mark(&notag_e);
     a.load_mem(Rax, Rbx, 8);
     a.add_ri32(Rax, 1);
     a.store_mem(Rbx, Rax, 8);
@@ -12462,8 +12584,15 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_rr(Rsi, R12);
     a.call("r_sched_block");
     a.load_mem(R13, R14, 40); // result que dejo el emisor
+    let notag_b = a.label();
+    a.load_mem(Rax, Rbx, 72);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &notag_b); // je: sin cola de tags
+    a.load_mem(Rbp, R14, 104);
+    a.mark(&notag_b);
     a.mark(&retv);
     a.mov_rr(Rax, R13);
+    a.mov_rr(Rcx, Rbp); // tag del valor
     for r in [R15, R14, R13, R12, Rbp, Rbx] {
         a.pop_reg(r);
     }
