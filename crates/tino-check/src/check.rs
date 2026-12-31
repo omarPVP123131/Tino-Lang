@@ -4109,7 +4109,9 @@ impl<'a> Checker<'a> {
             let base = ty.clone();
             let tares = resolve(&base, self.aliases);
             match step {
-                TargetStep::Field { name, idx, line: fl, col: fc } => {
+                TargetStep::Field {
+                    name, idx, off, paired, line: fl, col: fc,
+                } => {
                     if name == "len" {
                         let mut err = StaticError::new(
                             "invalid assignment target".to_string(),
@@ -4126,6 +4128,23 @@ impl<'a> Checker<'a> {
                         for (i, (f, ft)) in fields.iter().enumerate() {
                             if f == name {
                                 idx.set(i as i32);
+                                // offset en bytes con los campos
+                                // `Real` exactos pareados (payload,
+                                // tag): 16 bytes por campo pareado
+                                let mut o = 0;
+                                for (_, oft) in fields.iter().take(i) {
+                                    o += if Self::is_exact_real_ty(
+                                        oft, self.aliases,
+                                    ) {
+                                        16
+                                    } else {
+                                        8
+                                    };
+                                }
+                                off.set(o);
+                                paired.set(Self::is_exact_real_ty(
+                                    ft, self.aliases,
+                                ));
                                 ty = ft.clone();
                                 prev_col = *fc;
                                 break;

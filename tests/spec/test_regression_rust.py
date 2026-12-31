@@ -1055,6 +1055,85 @@ class TestPairedMapsT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestStructsT0026(RustBase):
+    """T-0026 (contenedores): campo struct `Real` exacto (tambien
+    via alias y `Where`) va pareado (payload, tag) en el layout:
+    el constructor reserva y guarda ambos, la lectura deja el
+    tag en rcx, la asignacion de campo guarda el par, la copia
+    copia el tag y la igualdad de structs convierte por tag."""
+
+    CASES = {
+        "campo_real_basico": (
+            "P = (x: Real)\n"
+            "main(): none\n"
+            "    p = P(x: 0.0)\n"
+            "    print(p)\n"
+            "    print(p.x)\n"
+            "    q = P(x: 9007199254740993)\n"
+            "    print(q)\n"
+            "    print(q.x)\n"
+        ),
+        "mixto_escritura_y_copia": (
+            "P = (x: Real, n: Int, s: Text, y: Real)\n"
+            "main(): none\n"
+            "    p = P(x: 0.0, n: 7, s: \"hi\", y: 9007199254740993)\n"
+            "    print(p)\n"
+            "    print(p.x)\n"
+            "    print(p.y)\n"
+            "    p.x = 2\n"
+            "    p.y = 3.5\n"
+            "    print(p)\n"
+            "    q = p\n"
+            "    q.x = 9007199254740993\n"
+            "    print(q)\n"
+            "    print(p)\n"
+            "    print(p == q)\n"
+            "    r = P(x: 2, n: 7, s: \"hi\", y: 3.5)\n"
+            "    print(p == r)\n"
+            "    print(p.x == 2.0)\n"
+            "    print(p.x == q.x)\n"
+            "    print(p.y == 3.5)\n"
+        ),
+        "anidado_retorno_y_lista": (
+            "P = (x: Real)\n"
+            "Q = (p: P, n: Int)\n"
+            "mk(v: Real): Q\n"
+            "    return Q(p: P(x: v), n: 1)\n"
+            "main(): none\n"
+            "    q = mk(0.0)\n"
+            "    print(q)\n"
+            "    print(q.p.x)\n"
+            "    q.p.x = 9007199254740993\n"
+            "    print(q)\n"
+            "    print(q.p.x == 9007199254740992.0)\n"
+            "    ps = [P(x: 0.0), P(x: 9007199254740993)]\n"
+            "    print(ps)\n"
+            "    print(ps[1])\n"
+            "    print(ps[0] == P(x: 0.0))\n"
+            "    each pt in ps\n"
+            "        print(pt.x)\n"
+        ),
+        "alias_y_where": (
+            "Pos = x: Real where x > 0.0\n"
+            "R = Real\n"
+            "P = (x: Pos, y: R)\n"
+            "main(): none\n"
+            "    a = P(x: 9007199254740993, y: 0.0)\n"
+            "    print(a)\n"
+            "    print(a.x)\n"
+            "    print(a.y)\n"
+            "    print(a == P(x: 9007199254740993, y: 0.0))\n"
+        ),
+    }
+
+    def test_struct_fields_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 

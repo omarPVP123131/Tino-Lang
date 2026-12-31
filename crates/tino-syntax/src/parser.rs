@@ -60,7 +60,17 @@ pub enum Kind {
 /// struct o indice de lista/mapa. `idx` del campo se anota en el chequeo.
 #[derive(Debug, Clone)]
 pub enum TargetStep {
-    Field { name: String, idx: Cell<i32>, line: usize, col: usize },
+    Field {
+        name: String,
+        idx: Cell<i32>,
+        line: usize,
+        col: usize,
+        /// offset en bytes del campo en el struct (check), con
+        /// los campos `Real` exactos pareados (payload, tag)
+        off: Cell<i32>,
+        /// marcado por check: el campo es `Real` exacto (T-0026)
+        paired: Cell<bool>,
+    },
     Index {
         idx: Box<Node>,
         line: usize,
@@ -761,6 +771,8 @@ impl<'a> Parser<'a> {
                                 idx: Cell::new(-1),
                                 line: ft.line,
                                 col: ft.col,
+                                off: Cell::new(0),
+                                paired: Cell::new(false),
                             }),
                             _ => {
                                 walked = false;

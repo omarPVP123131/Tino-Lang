@@ -97,3 +97,16 @@ oracle en verde a la fecha del commit. Sigue abierta: campos
 struct `Real`, capturas de literales funcionales, alcance de las
 uniones `[Int | Real]` (ver T-0029) y `spawn` con `Real` (rc 2
 honesto vigente).
+
+### Avance: structs con campo `Real` pareado
+
+Campo `Real` exacto de struct (también vía alias y `Where`):
+layout `(payload, tag)` de 16 bytes en la región de pila del
+constructor (`struct_layout` en codegen; el checker anota
+`off`/`paired` en `TargetStep::Field`). Constructor, lectura de
+campo (tag en `rcx`, como las lecturas indexadas pareadas),
+asignación de campo, impresora (despacho por tag), copia e
+igualdad de structs (formas con bandera pareada; conversión por
+tag) usan el mismo layout. La igualdad escalar suma las
+lecturas pareadas (indexadas o de campo) a la ruta con tag
+dinámico. Regresiones: `TestStructsT0026`.

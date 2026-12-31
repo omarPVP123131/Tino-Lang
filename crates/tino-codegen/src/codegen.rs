@@ -1997,6 +1997,7 @@ fn emit_struct_printer(
     a.mov_edi(1);
     a.mov_eax(1);
     a.syscall();
+    let (layout, _) = struct_layout(fts, aliases);
     for (i, (fname, ft)) in fts.iter().enumerate() {
         if i > 0 {
             let sep = a.str_blob(b", ".to_vec());
@@ -2015,8 +2016,31 @@ fn emit_struct_printer(
         a.mov_edi(1);
         a.mov_eax(1);
         a.syscall();
-        a.b.extend(&[0x49, 0x8B, 0x7C, 0x24, (8 * i) as u8]); // mov rdi,[r12+8i]
-        a.call(&q_printer_nested(ft, aliases));
+        let (off, paired) = layout[i];
+        a.load_mem(Reg::Rdi, Reg::R12, off); // payload del campo
+        if paired {
+            // tag en [r12+off+8]: entero -> q_int, flotante -> q_real_f
+            a.load_mem(Reg::R8, Reg::R12, off + 8);
+            a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+            let int_l = a.label();
+            let fin_l = a.label();
+            a.jcc(4, &int_l); // je: forma entera
+            a.b.push(0x41);
+            a.b.push(0x54); // push r12
+            a.call("q_real_f");
+            a.b.push(0x41);
+            a.b.push(0x5C); // pop r12
+            a.jmp(&fin_l);
+            a.mark(&int_l);
+            a.b.push(0x41);
+            a.b.push(0x54); // push r12
+            a.call("q_int");
+            a.b.push(0x41);
+            a.b.push(0x5C); // pop r12
+            a.mark(&fin_l);
+        } else {
+            a.call(&q_printer_nested(ft, aliases));
+        }
     }
     let cb = a.str_blob(b")".to_vec());
     a.movabs_rax_label(&cb);
@@ -2983,7 +3007,15 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             for a in args {
                 bind_expr(&a.v, b);
             }
-            b.n += 8 * args.len() as i32;
+            // region en la pila segun el layout: campo Real
+            // exacto (payload, tag) ocupa dos slots (T-0026)
+            let (_, total) = layout_of_ty(&e.ty(), &b.aliases);
+            let total = if total == 0 {
+                8 * args.len() as i32
+            } else {
+                total
+            };
+            b.n += total;
             e.slot.set(-b.n);
         }
         Kind::List { elems } => {
@@ -3156,7 +3188,9 @@ impl Asm {
                 }
                 if (op == "==" || op == "<>")
                     && (is_real_or_none_ty(&a.ty(), aliases)
-                        || is_real_or_none_ty(&b.ty(), aliases))
+                        || is_real_or_none_ty(&b.ty(), aliases)
+                        || paired_tag_read(a, frame, aliases)
+                        || paired_tag_read(b, frame, aliases))
                 {
                     // sin return: el envoltorio empuja el rax final
                     self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
@@ -3386,7 +3420,21 @@ impl Asm {
                     }
                 } else {
                     let idx = struct_field_index(&a.ty(), name, aliases);
-                    let off = (idx as i32) * 8;
+                    let (layout, _) = layout_of_ty(&a.ty(), aliases);
+                    let (off, paired) = layout
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((idx as i32 * 8, false));
+                    if paired {
+                        // el tag queda en rcx (rcx_tagged); se lee
+                        // antes que el payload pise rax
+                        if (-128..=127).contains(&(off + 8)) {
+                            self.b.extend(&[0x48, 0x8B, 0x48, (off + 8) as u8]); // mov rcx,[rax+off+8]
+                        } else {
+                            self.b.extend(&[0x48, 0x8B, 0x88]);
+                            self.b.extend(&(off + 8).to_le_bytes());
+                        }
+                    }
                     if (-128..=127).contains(&off) {
                         self.b.extend(&[0x48, 0x8B, 0x40, off as u8]);
                     } else {
@@ -3402,11 +3450,19 @@ impl Asm {
                 if base == -1 {
                     return Err(internal("slot de ctor sin asignar"));
                 }
+                let (layout, _) = layout_of_ty(&e.ty(), aliases);
                 for (i, arg) in args.iter().enumerate() {
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
-                    let off = base + 8 * i as i32;
-                    self.store_rbp(off, Reg::Rax);
+                    let (off, paired) = layout
+                        .get(i)
+                        .copied()
+                        .unwrap_or((8 * i as i32, false));
+                    self.store_rbp(base + off, Reg::Rax);
+                    if paired {
+                        self.emit_tag_for(&arg.v, frame, aliases);
+                        self.store_rbp(base + off + 8, Reg::Rcx);
+                    }
                 }
                 self.lea_rbp(base, Reg::Rax);
             }
@@ -3938,14 +3994,14 @@ impl Asm {
         for (i, step) in path.iter().enumerate() {
             let leaf = i + 1 == n;
             match step {
-                TargetStep::Field { idx, line, .. } => {
+                TargetStep::Field { off: offs, line, .. } => {
                     // base none (clave ausente en un paso de mapa):
                     // "field access needs a struct (line L)"
                     self.b.extend(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
                     let failf = self.label();
                     let endf = self.label();
                     self.jcc(4, &failf); // je
-                    let off = idx.get() * 8;
+                    let off = offs.get();
                     if leaf {
                         if (-128..=127).contains(&off) {
                             self.b.extend(&[0x48, 0x8D, 0x40, off as u8]);
@@ -4133,15 +4189,15 @@ impl Asm {
                 Ok(())
             }
             Ty::Struct(fields) => {
-                let n = fields.len() as i64;
-                if n == 0 {
+                let (layout, total) = struct_layout(&fields, aliases);
+                if total == 0 {
                     return Ok(());
                 }
                 self.b.extend(&[0x50]); // push origen
-                heap_alloc(self, 8 * n); // rax = dst
+                heap_alloc(self, total as i64); // rax = dst
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 for (i, (_, ft)) in fields.iter().enumerate() {
-                    let off = (8 * i) as i32;
+                    let (off, paired) = layout[i];
                     // valor = [origen + off]
                     self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax,[rsp+8]
                     if (-128..=127).contains(&off) {
@@ -4160,6 +4216,13 @@ impl Asm {
                     } else {
                         self.b.extend(&[0x48, 0x89, 0x81]);
                         self.b.extend(&off.to_le_bytes());
+                    }
+                    if paired {
+                        // tag: [dst+off+8] = [origen+off+8]
+                        self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                        self.load_mem(Reg::Rax, Reg::Rax, off + 8);
+                        self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                        self.store_mem(Reg::Rcx, Reg::Rax, off + 8);
                     }
                 }
                 self.b.extend(&[0x58]); // pop rax = dst
@@ -4405,14 +4468,11 @@ impl Asm {
                         self.mov_rax_imm32(0);
                         self.push_rax();
                     }
-                } else if matches!(
-                    path.last(),
-                    Some(tino_syntax::parser::TargetStep::Index { paired, .. })
-                        if paired.get()
-                ) {
-                    // xs[i] = v sobre lista pareada: payload en [dir]
-                    // y tag en [dir+8]; el tag se captura antes del
-                    // camino (emit_place no conserva rcx)
+                } else if leaf_step_paired(path) {
+                    // xs[i] = v sobre lista pareada, o p.x = v sobre
+                    // campo `Real` exacto de struct: payload en
+                    // [dir] y tag en [dir+8]; el tag se captura
+                    // antes del camino (emit_place no conserva rcx)
                     self.emit(init, frame, ctx, aliases)?;
                     self.pop_rax(); // valor
                     self.emit_tag_for(init, frame, aliases); // rcx = tag
@@ -4773,11 +4833,12 @@ impl Asm {
         // pareada, su forma manda por tag (r9/r8), no por rango:
         // la heuristica de rango confundiria el entero crudo
         // 9007199254740993 con bits f64. El resto delega.
-        let a_idx = presence_tagged_reg(a, frame, aliases)
-            && matches!(&a.kind, Kind::Index { .. });
-        let b_idx = presence_tagged_reg(b, frame, aliases)
-            && matches!(&b.kind, Kind::Index { .. });
-        if a_idx || b_idx {
+        let a_idx = paired_tag_read(a, frame, aliases);
+        let b_idx = paired_tag_read(b, frame, aliases);
+        let (na, nb) =
+            (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
+        let numeric = (na == 1 || nb == 1) && na != 2 && nb != 2;
+        if (a_idx || b_idx) && numeric {
             if a_idx {
                 let int_l = self.label();
                 let done_l = self.label();
@@ -4819,14 +4880,10 @@ impl Asm {
             // ausente); binop daria rc2 en compilacion (p. ej.
             // `z == none`), asi que no se delega
             self.jmp(&done);
+        } else if numeric {
+            self.emit_float_cmp(op, a, b, frame, aliases);
         } else {
-            let (na, nb) =
-                (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
-            if (na == 1 || nb == 1) && na != 2 && nb != 2 {
-                self.emit_float_cmp(op, a, b, frame, aliases);
-            } else {
-                self.binop(e, op, a, b, frame, ctx, aliases)?;
-            }
+            self.binop(e, op, a, b, frame, ctx, aliases)?;
         }
         self.mark(&done);
         Ok(())
@@ -4939,14 +4996,54 @@ impl Asm {
                 let end_l = self.label();
                 self.push_rax(); // a
                 self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
-                for (i, ((_, fsa), (_, fsb))) in
-                    fa.iter().zip(fb.iter()).enumerate()
+                let mut offa: i32 = 0;
+                let mut offb: i32 = 0;
+                for ((_, fsa, pa), (_, fsb, pb)) in
+                    fa.iter().zip(fb.iter())
                 {
-                    self.load_mem(Reg::Rax, Reg::Rsp, 8);
-                    self.load_mem(Reg::Rax, Reg::Rax, (i * 8) as i32);
-                    self.load_mem(Reg::Rcx, Reg::Rsp, 0);
-                    self.load_mem(Reg::Rcx, Reg::Rcx, (i * 8) as i32);
-                    self.emit_eq_shape(e, fsa, fsb)?;
+                    let (oa, ob) = (offa, offb);
+                    offa += if *pa { 16 } else { 8 };
+                    offb += if *pb { 16 } else { 8 };
+                    if *pa && *pb {
+                        // tags primero: r8 = tag a, r9 = tag b; la
+                        // conversion numerica va por tag, no por rango
+                        self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                        self.load_mem(Reg::R8, Reg::Rax, oa + 8);
+                        self.load_mem(Reg::Rax, Reg::Rsp, 0);
+                        self.load_mem(Reg::R9, Reg::Rax, ob + 8);
+                        self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                        self.load_mem(Reg::Rax, Reg::Rax, oa);
+                        self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                        self.load_mem(Reg::Rcx, Reg::Rcx, ob);
+                        let ia = self.label();
+                        let da = self.label();
+                        self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                        self.jcc(4, &ia); // je: forma entera
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                        self.jmp(&da);
+                        self.mark(&ia);
+                        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                        self.mark(&da);
+                        let ib = self.label();
+                        let db = self.label();
+                        self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                        self.jcc(4, &ib); // je: forma entera
+                        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                        self.jmp(&db);
+                        self.mark(&ib);
+                        self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+                        self.mark(&db);
+                        self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+                        self.jcc(10, &false_l); // jp: NaN no es igual
+                        self.setcc_al(4); // sete
+                        self.movzx_rax_al();
+                    } else {
+                        self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                        self.load_mem(Reg::Rax, Reg::Rax, oa);
+                        self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                        self.load_mem(Reg::Rcx, Reg::Rcx, ob);
+                        self.emit_eq_shape(e, fsa, fsb)?;
+                    }
                     self.test_rax();
                     self.jcc(4, &false_l); // je: campo distinto
                 }
@@ -6148,7 +6245,8 @@ enum EqShape {
     List(Box<EqShape>, bool),
     /// (clave, valor, valor pareado [Real] exacto)
     Map(Box<EqShape>, Box<EqShape>, bool),
-    Struct(String, Vec<(String, EqShape)>),
+    /// (nombre, forma, campo pareado [Real exacto])
+    Struct(String, Vec<(String, EqShape, bool)>),
     Dyn,
 }
 
@@ -6189,7 +6287,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                     fields
                         .into_iter()
                         .map(|(n, ft)| {
-                            (n, eq_shape(&ft, aliases, depth + 1))
+                            (n, eq_shape(&ft, aliases, depth + 1), is_exact_real(&ft, aliases))
                         })
                         .collect(),
                 );
@@ -6231,7 +6329,7 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                 name,
                 fields
                     .into_iter()
-                    .map(|(n, ft)| (n, eq_shape(&ft, aliases, depth + 1)))
+                    .map(|(n, ft)| (n, eq_shape(&ft, aliases, depth + 1), is_exact_real(&ft, aliases)))
                     .collect(),
             )
         }
@@ -6775,6 +6873,18 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
 
 /// ¿El tipo (desplegado) es Real? `T or none` cuenta como T.
 /// `Real` exacto (sin uniones): el elemento de una lista pareada.
+/// ¿El ultimo paso del camino escribe un valor pareado
+/// (elemento de lista `[Real]` exacta o campo `Real` exacto de
+/// struct)? (T-0026)
+fn leaf_step_paired(path: &[tino_syntax::parser::TargetStep]) -> bool {
+    use tino_syntax::parser::TargetStep;
+    match path.last() {
+        Some(TargetStep::Index { paired, .. }) => paired.get(),
+        Some(TargetStep::Field { paired, .. }) => paired.get(),
+        _ => false,
+    }
+}
+
 /// ¿El layout estatico `l` es definitivamente de otra clase que
 /// el contenedor buscado (lista si `want_list`, mapa si no)?
 /// Solo clases definidas deciden: uniones, inter, any y never
@@ -6815,8 +6925,24 @@ fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
         Kind::Index { a, .. } => {
             list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
         }
+        Kind::Field { a, name } => match resolve(&a.ty(), aliases) {
+            Ty::Struct(fields) => fields
+                .iter()
+                .find(|(f, _)| f == name)
+                .map(|(_, ft)| is_exact_real(ft, aliases))
+                .unwrap_or(false),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+/// Lectura pareada (indexada o campo de struct) con el tag en
+/// rcx tras emitirla, sin slot de variable detras: en igualdad
+/// manda el tag dinamico, no la heuristica por rango.
+fn paired_tag_read(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
+    matches!(n.kind, Kind::Index { .. } | Kind::Field { .. })
+        && presence_tagged_reg(n, frame, aliases)
 }
 
 fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
@@ -6980,6 +7106,14 @@ fn rcx_tagged(n: &Node, aliases: &Aliases) -> bool {
         Kind::Index { a, .. } => {
             list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
         }
+        Kind::Field { a, name } => match resolve(&a.ty(), aliases) {
+            Ty::Struct(fields) => fields
+                .iter()
+                .find(|(f, _)| f == name)
+                .map(|(_, ft)| is_exact_real(ft, aliases))
+                .unwrap_or(false),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -7047,11 +7181,15 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
             if na == nb && fa.len() == fb.len() =>
         {
             let mut out = Vec::new();
-            for ((na, ta), (nb, tb)) in fa.iter().zip(fb.iter()) {
+            for ((na, ta, pa), (nb, tb, _)) in fa.iter().zip(fb.iter()) {
                 if na != nb {
                     return None;
                 }
-                out.push((na.clone(), merge_numeric_shapes(ta, tb)?));
+                out.push((
+                    na.clone(),
+                    merge_numeric_shapes(ta, tb)?,
+                    *pa,
+                ));
             }
             Some(EqShape::Struct(na.clone(), out))
         }
@@ -7077,6 +7215,31 @@ fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
         Ty::Name(..) => 2,
         Ty::None_ => 4,
         _ => 3,
+    }
+}
+
+/// Layout de un struct en memoria: (offset, pareado) por campo y
+/// total en bytes. Campo `Real` exacto: (payload, tag), 16 bytes;
+/// el resto, 8 (T-0026 fase 1, contenedores).
+fn struct_layout(
+    fields: &[(String, Ty)],
+    aliases: &Aliases,
+) -> (Vec<(i32, bool)>, i32) {
+    let mut out = Vec::with_capacity(fields.len());
+    let mut off = 0;
+    for (_, ft) in fields {
+        let paired = is_exact_real(ft, aliases);
+        out.push((off, paired));
+        off += if paired { 16 } else { 8 };
+    }
+    (out, off)
+}
+
+/// Layout del struct de `t` (vacio si no es struct).
+fn layout_of_ty(t: &Ty, aliases: &Aliases) -> (Vec<(i32, bool)>, i32) {
+    match resolve(t, aliases) {
+        Ty::Struct(fields) => struct_layout(&fields, aliases),
+        _ => (Vec::new(), 0),
     }
 }
 
