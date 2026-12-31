@@ -1,0 +1,958 @@
+"""Pruebas de regresion de la caza de bugs, lado compilador (Rust).
+
+Tickets: T-0002 (impresion de listas), T-0005 (.len Unicode),
+T-0006 (literal entero fuera de rango), T-0009 (diagnosticos),
+T-0010 (--help), T-0008 (profundidad del parser).
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_0008_rust import RustBase, SPEC, run  # noqa: E402
+
+
+LISTAS = [
+    ("lista_var_int", {"main.tino":
+     "main(): none\n    xs: [Int] = [1, 2, 3]\n    print(xs)\n"}),
+    ("lista_var_text", {"main.tino":
+     "main(): none\n    xs: [Text] = [\"a\", \"b\"]\n    print(xs)\n"}),
+    ("lista_var_anidada", {"main.tino":
+     "main(): none\n    xs: [[Int]] = [[1, 2], [3]]\n    print(xs)\n"}),
+    ("lista_push", {"main.tino":
+     "main(): none\n    xs: [Int] = []\n    xs = push(xs, 7)\n"
+     "    xs = push(xs, 8)\n    print(xs)\n"}),
+    ("lista_param", {"main.tino":
+     "f(v: [Int]): none\n    print(v)\nmain(): none\n    f([4, 5])\n"}),
+    ("lista_structs", {"main.tino":
+     "Punto = (x: Int, y: Int)\nmain(): none\n"
+     "    print([Punto(x: 1, y: 2), Punto(x: 3, y: 4)])\n"}),
+    ("struct_campo_lista", {"main.tino":
+     "Punto = (cs: [Int], tag: Text)\nmain(): none\n"
+     "    p: Punto = Punto(cs: [1, 2], tag: \"t\")\n    print(p)\n"}),
+    ("struct_campo_texto", {"main.tino":
+     "Punto = (nombre: Text, x: Int)\nmain(): none\n"
+     "    p: Punto = Punto(nombre: \"casa\", x: 3)\n    print(p)\n"}),
+    ("lista_vacia_var", {"main.tino":
+     "main(): none\n    xs: [Int] = []\n    print(xs)\n"}),
+    ("lista_bytes_var", {"main.tino":
+     "main(): none\n    xs: [Bytes] = [b\"a\", b\"b\"]\n    print(xs)\n"}),
+    ("lista_bool_var", {"main.tino":
+     "main(): none\n    xs: [Bool] = [true, false]\n    print(xs)\n"}),
+    ("lista_literal_mixta", {"main.tino":
+     "main(): none\n    print([1, \"a\", true, b\"z\"])\n"}),
+    ("lista_literal_anidada", {"main.tino":
+     "main(): none\n    print([[1, 2], [3]])\n"}),
+]
+
+
+class TestListasYLen(RustBase):
+    def test_listas_imprimen_igual(self):
+        for nombre, archivos in LISTAS:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos(archivos)
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_len_texto_cuenta_puntos_de_codigo(self):
+        _src, _exe, _cert, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n"
+            "    print(\"áéí\".len)\n"
+            "    print(\"😀xy\".len)\n"
+            "    s: Text = \"á😀z\"\n"
+            "    print(s.len)\n"
+            "    print(text(b\"\\xc3\\xa9\").len)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[1], "3\n3\n3\n1\n")
+
+
+class TestDiagnosticosCompletos(RustBase):
+    """El stderr completo (no solo la primera linea) coincide."""
+
+    def _ambos_err(self, archivos):
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    def test_escape_invalido(self):
+        rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
+            "main(): none\n    b: Bytes = b\"\\xZZ\"\n    print(b)\n"})
+        self.assertEqual((rc_c, rc_s), (2, 2))
+        self.assertEqual(err_c, err_s)
+
+    def test_print_fn_lleva_help(self):
+        rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
+            "doble(x: Int): Int\n    return x * 2\n"
+            "main(): none\n    print(doble)\n"})
+        self.assertEqual((rc_c, rc_s), (2, 2))
+        self.assertEqual(err_c, err_s)
+        self.assertIn("= help: call it first or pass a value", err_c)
+
+    def test_permit_sobre_permit_sin_espacios_extra(self):
+        """T-0020: el help de `permit` no trae una racha de espacios."""
+        rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
+            "main(): none\n    s: Shared(Int) = shared(1)\n"
+            "    p: Permit(Int) = permit(s)\n"
+            "    q: Permit(Int) = permit(p)\n    print(get(q))\n"})
+        self.assertEqual((rc_c, rc_s), (2, 2))
+        self.assertEqual(err_c, err_s)
+        self.assertIn("= note: 'permit' needs the owner handle "
+                      "(Shared); a Permit is already a capability", err_c)
+
+    def test_captura_lineal(self):
+        rc_c, err_c, rc_s, err_s = self._ambos_err({"main.tino":
+            "main(): none\n    s: Shared(Int) = shared(1)\n"
+            "    f = (n: Int): none\n        print(get(s) + n)\n    f(2)\n"})
+        self.assertEqual((rc_c, rc_s), (2, 2))
+        self.assertEqual(err_c, err_s)
+
+
+class TestRechazosHonestos(RustBase):
+    """Sin tags en runtime, imprimir uniones/Any/funciones en listas es
+    un error estatico declarado (nunca un puntero impreso). El espec
+    si los imprime: brecha registrada en T-0002."""
+
+    def _rechaza(self, archivos, primera):
+        src, exe, _cert, rc, err = self.compilar(archivos)
+        self.assertEqual(rc, 2, err)
+        self.assertFalse(os.path.exists(exe))
+        self.assertTrue(err.splitlines()[0].startswith(primera), err[:300])
+        rc_s, _o, _e = run([sys.executable, SPEC, src])
+        self.assertEqual(rc_s, 0)  # el espec si lo ejecuta hoy
+
+    def test_any_lista(self):
+        self._rechaza({"main.tino":
+            "main(): none\n    xs: [Any] = [1, \"a\"]\n    print(xs)\n"},
+            "error: the compiler cannot print a value of type")
+
+    def test_fn_en_lista(self):
+        self._rechaza({"main.tino":
+            "doble(n: Int): Int\n    return n * 2\n"
+            "main(): none\n    print([doble])\n"},
+            "error: the compiler cannot print a value of type")
+
+
+class TestLiteralesYProfundidad(RustBase):
+    def test_literal_fuera_de_rango(self):
+        for lit in ["999999999999999999999999999999999999999999",
+                    "9223372036854775808", "-9223372036854775808"]:
+            with self.subTest(literal=lit[:20]):
+                _src, _exe, _c, rc, err = self.compilar({"main.tino":
+                    "main(): none\n    print(%s)\n" % lit})
+                self.assertEqual(rc, 2, err)
+                self.assertTrue(err.startswith(
+                    "error: integer literal out of range"), err[:300])
+
+    def test_literal_en_rango_sigue(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    print(9223372036854775806)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+    def test_profundidad_ambos_error_limpio(self):
+        for nombre, src_text in [
+                ("parens", "main(): none\n    x: Int = " + "("*10000 +
+                 "1" + ")"*10000 + "\n    print(x)\n"),
+                ("lista", "main(): none\n    print(" + "["*5000 + "1" +
+                 "]"*5000 + ")\n")]:
+            with self.subTest(caso=nombre):
+                src, _exe, _c, rc_c, err_c = self.compilar(
+                    {"main.tino": src_text})
+                self.assertEqual(rc_c, 2, err_c[:300])
+                rc_s, _o, err_s = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 2)
+                self.assertEqual(err_c.splitlines()[0],
+                                 err_s.splitlines()[0])
+
+    def test_300_niveles_paridad(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    x: Int = " + "("*300 + "1" + ")"*300 +
+            "\n    print(x)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+
+class TestAyuda(RustBase):
+    def test_help(self):
+        for flag in ["--help", "-h", "help"]:
+            with self.subTest(flag=flag):
+                rc, out, _err = run([self.tino, flag])
+                self.assertEqual(rc, 0)
+                self.assertTrue(out.startswith("usage: tino"), out[:200])
+
+    def test_sin_argumentos(self):
+        rc, _out, err = run([self.tino])
+        self.assertEqual(rc, 2)
+        self.assertTrue(err.startswith("usage: tino"), err[:200])
+
+
+class TestNegOverflowIdentico(RustBase):
+    """T-0012: -INT64_MIN es overflow de runtime en ambos."""
+
+    def test_neg_intmin(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    m: Int = -9223372036854775807 - 1\n"
+            "    print(-m)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[0], 1)
+
+
+class TestStructAnidado(RustBase):
+    """T-0015: imprimir un struct via variable, dos structs con los
+    mismos campos, y un campo tipeado por alias."""
+
+    CASOS = {
+        "var_campo_struct1": "Q=(v: Int)\nP=(q: Q, nombre: Text)\n"
+        "main(): none\n    p: P = P(q: Q(v: 9), nombre: \"n\")\n"
+        "    print(p)\n",
+        "var_campo_struct2": "Q=(v: Int, w: Int)\nP=(q: Q)\n"
+        "main(): none\n    p: P = P(q: Q(v: 9, w: 2))\n    print(p)\n",
+        "lista_de_struct_var": "Q=(v: Int)\nP=(q: Q)\n"
+        "main(): none\n    ps: [P] = [P(q: Q(v: 9))]\n    print(ps)\n",
+        "structs_gemelos": "P=(x: Int, y: Int)\nO=(x: Int, y: Int)\n"
+        "main(): none\n    print(P(x: 1, y: 2))\n    print(O(x: 3, y: 4))\n"
+        "    a: P = P(x: 5, y: 6)\n    b: O = O(x: 7, y: 8)\n"
+        "    print(a)\n    print(b)\n",
+        "campo_por_alias": "Q=(v: Int)\nR = Q\nP=(q: R)\n"
+        "main(): none\n    print(P(q: Q(v: 3)))\n"
+        "    p: P = P(q: Q(v: 4))\n    print(p)\n",
+    }
+
+    def test_estructuras_imprimen_igual(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestSharedGuardas(RustBase):
+    """T-0014: un Shared/Permit mal tipeado falla en runtime con el
+    mensaje del espec; nunca imprime basura ni segfaulta."""
+
+    CASOS = {
+        "decl_text_a_int": "main(): none\n"
+        "    s: Shared(Text) = shared(\"a\")\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+        "decl_int_a_text": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Text) = s\n    print(get(t))\n",
+        "asignacion": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Text) = shared(\"x\")\n    t = s\n    print(get(t))\n",
+        "argumento": "f(x: Shared(Text)): none\n    print(get(x))\n"
+        "main(): none\n    f(shared(1))\n",
+        "retorno": "f(): Shared(Text)\n    return shared(1)\n"
+        "main(): none\n    print(get(f()))\n",
+        "permit_mal": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    p: Permit(Text) = permit(s)\n    print(get(p))\n",
+        "rango_fuera": "main(): none\n"
+        "    s: Shared(0..10) = shared(20)\n    print(get(s))\n",
+        "int_a_rango": "main(): none\n"
+        "    s: Shared(Int) = shared(20)\n"
+        "    t: Shared(0..10) = s\n    print(get(t))\n",
+        "rango_a_int_ok": "main(): none\n"
+        "    s: Shared(0..10) = shared(5)\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+        "mismo_tipo_ok": "main(): none\n"
+        "    s: Shared(Int) = shared(1)\n"
+        "    t: Shared(Int) = s\n    print(get(t))\n",
+    }
+
+    def test_guardas_identicas(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestCanalEnorme(RustBase):
+    """T-0013: la capacidad no asigna de golpe; la cola crece."""
+
+    def test_capacidad_enorme_solo_imprime(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    print(channel(999999999))\n"
+            "    c = channel(9223372036854775807)\n    print(c)\n"})
+        self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[1], "<channel>\n<channel>\n")
+
+    def test_cola_crece_y_envuelve(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "main(): none\n    c: Chan(Int) = channel(100)\n"
+            "    i: Int = 0\n    while i < 40\n"
+            "        send(c, i + 0)\n        i = i + 1\n"
+            "    print(recv(c))\n    print(recv(c))\n"
+            "    send(c, 99)\n    print(recv(c))\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+    def test_emisor_bloqueado_al_despertar(self):
+        _src, _exe, _c, tupla_c, tupla_s = self.correr_ambos({"main.tino":
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 1)\n    send(c, 2)\n    send(c, 3)\n"
+            "main(): none\n    c: Chan(Int) = channel(2)\n"
+            "    spawn emisor(c)\n"
+            "    print(recv(c))\n    print(recv(c))\n    print(recv(c))\n"})
+        self.assertEqual(tupla_c, tupla_s)
+
+
+class TestCliEscritura(RustBase):
+    """T-0019: flags desconocidos son uso, no rutas; la salida que
+    se nombra es la que falla, sin dejar artefactos huerfanos."""
+
+    def test_flags_desconocidos(self):
+        for flag in ["--version", "-V", "--nope"]:
+            with self.subTest(flag=flag):
+                rc, out, err = run([self.tino, flag])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("usage: tino"), err[:200])
+
+    def test_ayuda_subcomandos(self):
+        for sub in ["run", "verify", "install"]:
+            with self.subTest(subcomando=sub):
+                rc, out, _err = run([self.tino, sub, "--help"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(out.startswith("usage: tino"), out[:200])
+
+    def test_padre_ausente_nombra_al_ejecutable(self):
+        src = self.escribir("ok.tino", "main(): none\n    print(1)\n")
+        exe = os.path.join(self.tmp, "no-existe", "prog")
+        rc, _out, err = run([self.tino, src, "-o", exe])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write " + exe, err)
+        self.assertFalse(os.path.exists(exe + ".tinocert"))
+
+    def test_certificado_imposible_no_deja_ejecutable(self):
+        src = self.escribir("ok.tino", "main(): none\n    print(1)\n")
+        exe = os.path.join(self.tmp, "prog")
+        os.mkdir(exe + ".tinocert")
+        rc, _out, err = run([self.tino, src, "-o", exe])
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot write " + exe + ".tinocert", err)
+        self.assertFalse(os.path.exists(exe))
+
+
+class TestGuardasChan(RustBase):
+    """T-0025: reetiquetar un Chan valida lo ya encolado contra el
+    nuevo elemento (con la cola vacia el reetiquetado sigue legal)."""
+
+    CASOS = {
+        "texto_a_entero_con_cola": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    send(c, \"a\")\n"
+        "    d: Chan(Int) = c\n    print(recv(d))\n",
+        "texto_a_entero_vacio_ok": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    d: Chan(Int) = c\n"
+        "    send(d, 3)\n    print(recv(d))\n",
+        "rango_a_entero_ok": "main(): none\n"
+        "    c: Chan(0..10) = channel(2)\n    send(c, 5)\n"
+        "    d: Chan(Int) = c\n    print(recv(d))\n",
+        "entero_a_rango_mal": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 20)\n"
+        "    d: Chan(0..10) = c\n    print(recv(d))\n",
+        "asignacion_mala": "main(): none\n"
+        "    c: Chan(Text) = channel(2)\n    send(c, \"a\")\n"
+        "    d: Chan(Int) = channel(2)\n    d = c\n    print(recv(d))\n",
+        "argumento_malo": "f(x: Chan(Int)): none\n    print(recv(x))\n"
+        "main(): none\n    c: Chan(Text) = channel(2)\n"
+        "    send(c, \"a\")\n    f(c)\n",
+        "cola_envolta_mala_al_final": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 1)\n    send(c, 2)\n"
+        "    print(recv(c))\n    send(c, 30)\n"
+        "    d: Chan(0..10) = c\n    print(recv(d))\n",
+        "mismo_tipo_ok": "main(): none\n"
+        "    c: Chan(Int) = channel(2)\n    send(c, 7)\n"
+        "    print(recv(c))\n",
+    }
+
+    def test_guardas_identicas(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestNoneImprimible(RustBase):
+    """T-0022: none es un escalar imprimible (directo, en listas
+    literales y tipadas, en campos de struct y en retorno)."""
+
+    CASOS = {
+        "directo": "main(): none\n    print(none)\n",
+        "lista_literal": "main(): none\n    print([none, none])\n",
+        "literal_mixta": "main(): none\n    print([1, none, true])\n",
+        "variable_anotada": "main(): none\n"
+        "    x: none = none\n    print(x)\n",
+        "variable_inferida": "main(): none\n    x = none\n    print(x)\n",
+        "lista_anotada": "main(): none\n"
+        "    xs: [none] = [none, none]\n    print(xs)\n",
+        "lista_inferida": "main(): none\n    xs = [none]\n    print(xs)\n",
+        "campo_struct": "P=(x: none, y: Int)\nmain(): none\n"
+        "    print(P(x: none, y: 2))\n    p: P = P(x: none, y: 3)\n"
+        "    print(p)\n",
+        "multi_argumento": "main(): none\n    print(1, none, true)\n",
+        "retorno": "f(): none\n    return none\nmain(): none\n"
+        "    print(f())\n",
+        "parametro": "f(a: none): none\n    print(a)\nmain(): none\n"
+        "    f(none)\n",
+        "igualdad": "main(): none\n    print(none == none)\n"
+        "    print(none <> none)\n    print(1 == none)\n"
+        "    print([none] == [none])\n",
+    }
+
+    def test_none_en_todas_partes(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestIgualdadContenido(RustBase):
+    """T-0021: ==/<> por contenido en Text, Bytes, structs y listas."""
+
+    CASOS = {
+        "bytes": "main(): none\n    b: Bytes = b\"ab\"\n"
+        "    print(b == b\"ab\")\n    print(b == b\"ac\")\n"
+        "    print(b <> b\"ab\")\n",
+        "texto": "main(): none\n    a: Text = \"hola\"\n"
+        "    print(a == \"hola\")\n    print(a == \"holaa\")\n"
+        "    print(\"x\" == a)\n",
+        "texto_copia": "main(): none\n    a: Text = \"xy\"\n"
+        "    b: Text = a\n    print(a == b)\n    print(a <> b)\n",
+        "struct_directo": "P=(x: Int, y: Int)\nmain(): none\n"
+        "    print(P(x: 1, y: 2) == P(x: 1, y: 2))\n"
+        "    print(P(x: 1, y: 2) == P(x: 1, y: 3))\n"
+        "    print(P(x: 1, y: 2) <> P(x: 9, y: 2))\n",
+        "struct_variables": "P=(x: Int)\nmain(): none\n"
+        "    p: P = P(x: 5)\n    q: P = P(x: 5)\n"
+        "    print(p == q)\n    print(p == P(x: 6))\n",
+        "struct_con_texto": "P=(s: Text, n: Int)\nmain(): none\n"
+        "    print(P(s: \"a\", n: 1) == P(s: \"a\", n: 1))\n"
+        "    print(P(s: \"a\", n: 1) == P(s: \"b\", n: 1))\n",
+        "struct_anidado": "Q=(v: Int)\nP=(q: Q)\nmain(): none\n"
+        "    print(P(q: Q(v: 9)) == P(q: Q(v: 9)))\n"
+        "    print(P(q: Q(v: 9)) == P(q: Q(v: 8)))\n",
+        "lista": "main(): none\n    a: [Int] = [1, 2, 3]\n"
+        "    print(a == [1, 2, 3])\n    print(a == [1, 2])\n"
+        "    print(a == [1, 2, 4])\n    print([1] == [1])\n"
+        "    print([] == [])\n    print([1, 2] <> [1, 3])\n",
+        "lista_de_structs": "P=(x: Int)\nmain(): none\n"
+        "    print([P(x: 1)] == [P(x: 1)])\n"
+        "    print([P(x: 1)] == [P(x: 2)])\n"
+        "    ps: [P] = [P(x: 3), P(x: 4)]\n"
+        "    print(ps == [P(x: 3), P(x: 4)])\n",
+        "struct_con_lista": "P=(xs: [Int])\nmain(): none\n"
+        "    print(P(xs: [1, 2]) == P(xs: [1, 2]))\n"
+        "    print(P(xs: [1, 2]) == P(xs: [1, 3]))\n",
+        "listas_anidadas": "main(): none\n"
+        "    print([[1, 2], [3]] == [[1, 2], [3]])\n"
+        "    print([[1, 2]] == [[1, 3]])\n"
+        "    print([[1], [2, 3]] == [[1], [2, 3]])\n",
+        "listas_de_texto": "main(): none\n"
+        "    print([\"a\", \"b\"] == [\"a\", \"b\"])\n"
+        "    print([\"a\"] == [\"b\"])\n",
+        "tipos_cruzados": "main(): none\n    print(1 == \"1\")\n"
+        "    print(\"1\" == b\"1\")\n    print(true == 1)\n"
+        "    print([1] == 1)\n",
+        "en_condicion": "main(): none\n    s: Text = \"si\"\n"
+        "    if s == \"si\"\n        print(1)\n    if s <> \"no\"\n"
+        "        print(2)\n",
+    }
+
+    def test_igualdad_por_contenido(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestPrintTextoTopLevel(RustBase):
+    """T-0001: print(Text) usa render (RFC 0003 §7): entrecomillado."""
+
+    CASOS = {
+        "directo": "main(): none\n    print(\"casa\")\n",
+        "multi_argumento": "main(): none\n    print(\"a\", 1, \"b\")\n",
+        "variable": "main(): none\n    s: Text = \"hola\"\n    print(s)\n",
+        "escapes": "main(): none\n    print(\"a\\\"b\\\\c\\nd\")\n",
+        "vacio": "main(): none\n    print(\"\")\n",
+        "retorno": "f(): Text\n    return \"hi\"\nmain(): none\n"
+        "    print(f())\n",
+        "fragmento": "\"casa\"\n",
+        "fragmento_escape": "\"a\\\"b\"\n",
+    }
+
+    def test_texto_entrecomillado(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+        self.assertEqual(tupla_c[1], '"a\\"b"\n')
+
+
+class TestAnclasPosicion(RustBase):
+    """T-0011: el ancla canonica es el nodo culpable (stderr completo)."""
+
+    def _ambos_err(self, archivos):
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    CASOS = {
+        "sentencia_expresion": "main(): none\n    1 + 2\n",
+        "fin_fn_lit": "main(): none\n    f = (): Text\n        1\n"
+        "    print(f())\n",
+        "lineal_en_lista": "main(): none\n"
+        "    xs: [Shared(Int)] = [shared(1)]\n",
+        "lineal_en_shared": "main(): none\n"
+        "    s: Shared(Shared(Int)) = shared(1)\n",
+        "lineal_en_mapa": "main(): none\n"
+        "    m: [Text: Permit(Int)] = [\"a\": permit(shared(1))]\n",
+        "lineal_en_campo": "P = (s: Shared(Int))\nmain(): none\n"
+        "    print(1)\n",
+        "lineal_en_parametro": "f(x: [Shared(Int)]): none\n"
+        "    print(1)\nmain(): none\n    f([shared(1)])\n",
+    }
+
+    def test_anclas_iguales(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                rc_c, err_c, rc_s, err_s = \
+                    self._ambos_err({"main.tino": texto})
+                self.assertEqual((rc_c, err_c), (rc_s, err_s))
+
+
+class TestGuardasLista(RustBase):
+    """T-0023: guardas de pertenencia de lista y mensajes no constantes."""
+
+    CASOS = {
+        "push_mal": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, \"a\")\n    print(ys)\n",
+        "push_ok": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, 2)\n    print(ys)\n",
+        "push_entero_en_textos": "main(): none\n    xs: [Text] = [\"a\"]\n"
+        "    ys: [Text] = push(xs, 1)\n    print(ys)\n",
+        "push_variable_mal": "f(s: Text): none\n    xs: [Int] = [1]\n"
+        "    ys: [Int] = push(xs, s)\n    print(ys)\nmain(): none\n"
+        "    f(\"a\")\n",
+        "retorno_literal_mal": "f(b: Bool): [Int]\n    if b\n"
+        "        return [1]\n    return [\"neg\"]\nmain(): none\n"
+        "    print(f(false))\n",
+        "retorno_variable_mal": "f(xs: [Text]): [Int]\n    return xs\n"
+        "main(): none\n    print(f([\"a\"]))\n",
+        "retorno_variable_ok": "f(xs: [Int]): [Int]\n    return xs\n"
+        "main(): none\n    print(f([1]))\n",
+        "anidada_mal": "main(): none\n    xs: [Int] = [1]\n"
+        "    ys: [[Int]] = [xs, push(xs, \"a\")]\n    print(ys)\n",
+        "rango_mal": "main(): none\n    xs: [1..5] = [1]\n"
+        "    ys: [1..5] = push(xs, 9)\n    print(ys)\n",
+        "bytes_literal_mal": "f(b: Bool): [Int]\n    if b\n"
+        "        return [1]\n    return [b\"\\xff\"]\nmain(): none\n"
+        "    print(f(false))\n",
+    }
+
+    def test_guardas_de_lista(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _c, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_struct_literal_rechazo_par(self):
+        """El ctor con campo disjunto es estatico en ambos (rc 2 par)."""
+        texto = ("P = (x: Int)\nf(b: Bool): [Int]\n    if b\n"
+                 "        return [1]\n    return [P(x: \"a\")]\n"
+                 "main(): none\n    print(f(false))\n")
+        src, _exe, _cert, rc_c, err_c = self.compilar({"main.tino": texto})
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        self.assertEqual((rc_c, err_c), (rc_s, err_s))
+
+
+
+class TestMapasT0003(RustBase):
+    """T-0003: mapas en el compilador (paridad con el interprete)."""
+
+    def test_print_y_acceso(self):
+        src = self.escribir("m1.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1, "b": 2]\n'
+            '    print(m)\n'
+            '    print(m["a"])\n'
+            '    print(m["z"])\n'
+            '    print(m.len)\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '["a": 1, "b": 2]\n1\nnone\n2\n'), err)
+
+    def test_copia_y_reubicacion(self):
+        src = self.escribir("m2.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1]\n'
+            '    n = m\n'
+            '    m["b"] = 2\n'
+            '    m["c"] = 3\n'
+            '    print(m)\n'
+            '    print(n)\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '["a": 1, "b": 2, "c": 3]\n["a": 1]\n'), err)
+
+    def test_each_e_igualdad(self):
+        src = self.escribir("m3.tino", (
+            'main(): none\n'
+            '    m: [Text: Int] = ["a": 1, "b": 2]\n'
+            '    each k in m\n'
+            '        print(k)\n'
+            '    print(m == ["b": 2, "a": 1])\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual((rc, out), (0, '"a"\n"b"\ntrue\n'), err)
+
+    def test_campo_de_llave_ausente(self):
+        src = self.escribir("m4.tino", (
+            'P = (x: Int)\n'
+            'main(): none\n'
+            '    m: [Text: P] = ["a": P(x: 1)]\n'
+            '    m["z"].x = 9\n'))
+        rc, out, err = run([self.tino, "run", src])
+        self.assertEqual(rc, 1, err)
+        self.assertIn("field access needs a struct (line 4)", err)
+
+    def test_parametro_inmutable_ancla_ultimo_paso(self):
+        archivos = {"main.tino": (
+            'f(m: [Text: Int]): none\n'
+            '    m["b"] = 2\n\n'
+            'main(): none\n'
+            '    f(["a": 1])\n')}
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        self.assertEqual(rc_c, 2, err_c)
+        self.assertEqual(rc_s, 2, err_s)
+        self.assertEqual(err_c, err_s)
+        self.assertIn(":2:6", err_c)
+
+class TestRealT0003(RustBase):
+    """T-0003: Real en el compilador (paridad con el interprete).
+
+    El espec conserva la forma del valor (un Int en contexto Real
+    imprime como entero: `x: Real = 2` -> `2`, pero `2.0` -> `2.0`);
+    el compilado guarda crudo y discrimina la forma en sus
+    consumidores (impresora, aritmetica, negacion, igualdad).
+    """
+
+    CASOS = {
+        "formato_y_especiales": (
+            "main(): none\n"
+            "    print(1.5)\n"
+            "    print(0.1 + 0.2)\n"
+            "    print(1e20)\n"
+            "    print(1.5e-7)\n"
+            "    print(100.0)\n"
+            "    print(2.0)\n"
+            "    print(0.0)\n"
+            "    print(-0.0)\n"
+            "    print(1.0 / 0.0)\n"
+            "    print(-1.0 / 0.0)\n"
+            "    print(0.0 / 0.0)\n"
+        ),
+        "forma_entera": (
+            "main(): none\n"
+            "    x: Real = 2\n"
+            "    print(x)\n"
+            "    print(x + 0)\n"
+            "    print(x + 0.0)\n"
+            "    print(x * 3)\n"
+            "    print(x * 3.0)\n"
+            "    print(-x)\n"
+            "    print(x / 2)\n"
+            "    print(x % 2)\n"
+        ),
+        "aritmetica_y_comparacion": (
+            "main(): none\n"
+            "    print(5.5 % 2.0)\n"
+            "    print(-5.5 % 2.0)\n"
+            "    print(5 % 2.0)\n"
+            "    print(5.5 % -2.0)\n"
+            "    print(100000000000000000000.0 % 3.0)\n"
+            "    print(3.0 / 2)\n"
+            "    print(3 / 2)\n"
+            "    print(1.5 < 2)\n"
+            "    print(2.0 == 2)\n"
+            "    print(2.5 >= 2.5)\n"
+        ),
+        "mod_cero_es_error": (
+            "main(): none\n"
+            "    print(4.0 % 2.0)\n"
+            "    print(1.5 % 0.0)\n"
+        ),
+        "listas_reales_y_mixtas": (
+            "main(): none\n"
+            "    xs: [Real] = [1, 2.5]\n"
+            "    print(xs)\n"
+            "    print(xs[0])\n"
+            "    ys = [1, 1.5]\n"
+            "    print(ys)\n"
+            "    print(ys[1])\n"
+            "    zs = [[1, 2.5], [3]]\n"
+            "    print(zs)\n"
+            "    ws: [Real] = [1.5]\n"
+            "    ws = push(ws, 2)\n"
+            "    print(ws)\n"
+        ),
+        "mapas_reales_y_llaves": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 1, \"b\": 2.5]\n"
+            "    print(m)\n"
+            "    print(m[\"a\"])\n"
+            "    n = [\"a\": 1, \"b\": 1.5]\n"
+            "    print(n)\n"
+            "    k: [Real: Text] = [1: \"a\", 2.5: \"b\"]\n"
+            "    print(k[1])\n"
+            "    print(k[1.0])\n"
+            "    print(k[2.5])\n"
+        ),
+        "funciones_y_retorno": (
+            "f(a: Real): Real\n"
+            "    return a + 1.0\n"
+            "g(): Real\n"
+            "    return 2\n"
+            "h(a: [Real]): Real\n"
+            "    return a[0] + a[1]\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+            "    print(f(2.5))\n"
+            "    print(g())\n"
+            "    print(h([1, 2]))\n"
+        ),
+        "struct_real": (
+            "P = (x: Real, y: Int)\n"
+            "main(): none\n"
+            "    p = P(x: 1, y: 2)\n"
+            "    print(p.x)\n"
+            "    p.x = 2.5\n"
+            "    print(p)\n"
+        ),
+        "igualdad_numerica_profunda": (
+            "P = (x: Int)\n"
+            "Q = (x: Int)\n"
+            "main(): none\n"
+            "    print([1, 1.5] == [1.0, 1.5])\n"
+            "    print([[\"a\": 1]] == [[\"a\": 1.0]])\n"
+            "    print(P(x: 1) == Q(x: 1))\n"
+            "    print(P(x: 1) == P(x: 1))\n"
+            "    x: Real = 0.0 / 0.0\n"
+            "    print([x] == [x])\n"
+        ),
+        "where_sobre_real": (
+            "Pos = x: Real where x > 0.0\n"
+            "main(): none\n"
+            "    y: Pos = 1.5\n"
+            "    print(y)\n"
+            "    ys: [Pos] = [1.5, 2]\n"
+            "    print(ys)\n"
+        ),
+    }
+
+    def test_real_paridad(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+
+class TestMultiplesErrores(RustBase):
+    """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
+
+    def _ambos_err(self, archivos):
+        src, _exe, _cert, rc_c, err_c = self.compilar(archivos)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    CASOS = {
+        "tres_del_ticket": "main(): none\n    print(uno)\n"
+        "    print(dos)\n    x: Int = \"a\"\n    print(x)\n",
+        "asignacion_implicita": "main(): none\n    a = desconocido\n"
+        "    b: Int = \"x\"\n    print(a)\n    print(b)\n",
+        "dos_funciones": "f(): none\n    print(uno)\ng(): none\n"
+        "    print(dos)\nmain(): none\n    print(1)\n",
+        "bloque_anidado": "main(): none\n    if true\n"
+        "        print(uno)\n        print(dos)\n    print(tres)\n",
+        "fragmento": "uno\n1 + true\ndos\n",
+        "error_unico_sin_cascada": "main(): none\n    print(uno)\n"
+        "    print(1)\n",
+    }
+
+    def test_todos_los_errores(self):
+        for nombre, texto in self.CASOS.items():
+            with self.subTest(programa=nombre):
+                rc_c, err_c, rc_s, err_s = \
+                    self._ambos_err({"main.tino": texto})
+                self.assertEqual((rc_c, err_c), (rc_s, err_s))
+
+    def test_tres_mensajes_exactos(self):
+        _rc_c, err_c, _rc_s, _err_s = self._ambos_err(
+            {"main.tino": self.CASOS["tres_del_ticket"]})
+        self.assertEqual(err_c.count("error:"), 3)
+
+
+class TestAuditoriaCola(RustBase):
+    """Cola de la auditoria 2026-12-21 (docs/audit/2026-12-21-qa-audit.md):
+    guardas Bool<->Int, orden Text/Bytes/Bool, igualdad nominal de
+    structs por constructor e impresion de uniones mixtas."""
+
+    def test_guardas_bool_int(self):
+        casos = [
+            ("push_bool_literal",
+             'main(): none\n    xs: [Int] = [1]\n'
+             '    ys: [Int] = push(xs, true)\n    print(ys)\n'),
+            ("push_bool_var",
+             'main(): none\n    xs: [Int] = [1]\n    b: Bool = true\n'
+             '    ys: [Int] = push(xs, b)\n    print(ys)\n'),
+            ("push_int_en_bool",
+             'main(): none\n    xs: [Bool] = [true]\n'
+             '    ys: [Bool] = push(xs, 5)\n    print(ys)\n'),
+            ("decl_literal_mixta",
+             'main(): none\n    xs: [Int] = [1, true]\n    print(xs)\n'),
+            ("var_bool_a_int",
+             'main(): none\n    zs: [Bool] = [true]\n'
+             '    ys: [Int] = zs\n    print(ys)\n'),
+            ("var_int_a_bool",
+             'main(): none\n    xs: [Int] = [5]\n'
+             '    zs: [Bool] = xs\n    print(zs)\n'),
+            ("retorno_bool_como_int",
+             'f(): [Int]\n    return [true]\n'
+             'main(): none\n    print(f())\n'),
+            ("asignar_bool_a_int",
+             'main(): none\n    ys: [Int] = [1]\n'
+             '    zs: [Bool] = [true]\n    ys = zs\n    print(ys)\n'),
+            ("bool_en_real",
+             'main(): none\n    xs: [Real] = [true]\n    print(xs)\n'),
+            ("real_en_int",
+             'main(): none\n    xs: [Int] = [1.5]\n    print(xs)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_orden_text_bytes_bool(self):
+        casos = [
+            ("unicode",
+             'main(): none\n    print("é" < "z")\n'
+             '    print("á" < "é")\n    print("á" <= "á")\n'),
+            ("bytes_extremos",
+             'main(): none\n    print(b"\\xff" > b"a")\n'
+             '    print(b"\\x00" < b"a")\n    print(b"ab" <= b"ab")\n'),
+            ("vacio_y_prefijos",
+             'main(): none\n    print("" < "a")\n'
+             '    print("ab" < "abc")\n    print("abc" > "ab")\n'),
+            ("bool_ops",
+             'main(): none\n    print(false <= false)\n'
+             '    print(true >= false)\n    print(true < false)\n'),
+            ("texto_vars",
+             'main(): none\n    a: Text = "x"\n    print(a <= "x")\n'
+             '    print(a < "y")\n    print(a > "w")\n'),
+            ("bytes_vars",
+             'main(): none\n    a: Bytes = b"k"\n    b: Bytes = b"ka"\n'
+             '    print(a < b)\n    print(b > a)\n'),
+            ("bucle_con_orden",
+             'main(): none\n    s: Text = "a"\n    n: Int = 0\n'
+             '    while n < 3\n        if s < "b"\n            s = "b"\n'
+             '        else\n            s = s + "a"\n        n = n + 1\n'
+             '    print(n)\n    print(s)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_igualdad_struct_alias(self):
+        casos = [
+            ("decl_alias_ctor_definicion",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    print(r == P(x: 1))\n'),
+            ("alias_intermedio",
+             'P = (x: Int)\nR = P\nS = R\nmain(): none\n'
+             '    r: S = P(x: 1)\n    print(r == P(x: 1))\n'),
+            ("ctor_alias_distinto",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    print(P(x: 1) == R(x: 1))\n'),
+            ("homonimos_distintos",
+             'P = (x: Int)\nQ = (x: Int)\nmain(): none\n'
+             '    print(P(x: 1) == Q(x: 1))\n'),
+            ("reasignar_ctor_alias",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    r = R(x: 1)\n'
+             '    print(r == P(x: 1))\n    print(r == R(x: 1))\n'),
+            ("reasignar_desde_var",
+             'P = (x: Int)\nR = P\nmain(): none\n'
+             '    r: R = P(x: 1)\n    q: P = P(x: 1)\n    r = q\n'
+             '    print(r == P(x: 1))\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_impresion_mixta(self):
+        casos = [
+            ("escalar_union",
+             'main(): none\n    x: Int | Text = "a"\n    print(x)\n'),
+            ("var_lista_union",
+             'main(): none\n    xs: [Int | Text] = [1, "a"]\n'
+             '    print(xs)\n'),
+            ("literal_mixta",
+             'main(): none\n    print([1, "a", 2, "b"])\n'),
+            ("elemento_union",
+             'main(): none\n    xs: [Int | Text] = [1, "a"]\n'
+             '    print(xs[0])\n    print(xs[1])\n'),
+            ("bool_texto",
+             'main(): none\n    xs: [Bool | Text] = [true, "a", false]\n'
+             '    print(xs)\n'),
+            ("anidada",
+             'main(): none\n    xs: [[Int | Text]] = [[1, "a"], ["b"]]\n'
+             '    print(xs)\n'),
+            ("struct_campo_mixto",
+             'P = (xs: [Int | Text])\nmain(): none\n'
+             '    p: P = P(xs: [1, "a"])\n    print(p)\n'),
+            ("mapa_valor_union",
+             'main(): none\n'
+             '    m: [Text: Int | Text] = ["a": 1, "b": "x"]\n    print(m)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                _src, _exe, _cert, tupla_c, tupla_s = \
+                    self.correr_ambos({"main.tino": texto})
+                self.assertEqual(tupla_c, tupla_s)
+
+    def test_rechazos_restantes(self):
+        # Brechas vivas (sin tags no hay despacho por clase): rc 2
+        # honesto hoy; ver T-0029 en tickets/.
+        casos = [
+            ("int_o_bool_escalar_escalar",
+             'main(): none\n    xs: [Int | Bool] = [1, true]\n'
+             '    print(xs)\n'),
+            ("real_o_texto",
+             'main(): none\n    xs: [Real | Text] = [1.5, "a"]\n'
+             '    print(xs)\n'),
+            ("dos_ramas_puntero",
+             'P = (x: Int)\nmain(): none\n'
+             '    xs: [P | Text] = [P(x: 1), "a"]\n    print(xs)\n'),
+        ]
+        for nombre, texto in casos:
+            with self.subTest(programa=nombre):
+                src, exe, _cert, rc, err = self.compilar({"main.tino": texto})
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                self.assertTrue(
+                    err.splitlines()[0].startswith(
+                        "error: the compiler cannot print a value of type"),
+                    err[:300])
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,6 @@
 # ROADMAP — hacia dónde va Tino desde 2026-12-21
 
-Auditoría completa con detalle en `auditoria-2026-12-21.md`. Esta página es
+Auditoría completa con detalle en `docs/audit/2026-12-21-qa-audit.md`. Esta página es
 el plan vivo: cada prioridad se ataca con pruebas de regresión antes de
 cerrarse (reglas en `tickets/README.md`).
 

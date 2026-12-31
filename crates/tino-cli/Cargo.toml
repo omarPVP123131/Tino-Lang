@@ -1,0 +1,14 @@
+[package]
+name = "tino-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Tino compiler — RFC 0002 fragment, x86-64 Linux, zero dependencies"
+
+[[bin]]
+name = "tino"
+path = "src/main.rs"
+
+[dependencies]
+tino-syntax = { path = "../tino-syntax" }
+tino-check = { path = "../tino-check" }
+tino-codegen = { path = "../tino-codegen" }

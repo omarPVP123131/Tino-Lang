@@ -1,0 +1,20 @@
+# Workspace del compilador Tino (cinco crates, sin dependencias
+# externas): fundacion `tino-syntax`, chequeo+contratos
+# `tino-check`, generador `tino-codegen`, el binario `tino`
+# (`tino-cli`) y el verificador independiente (`tino-verify`).
+# El verificador independiente (crates/tino-verify/, RFC 0006) depende
+# solo de la fundacion, para no compartir la confianza con el
+# productor.
+
+[workspace]
+members = [
+    "crates/tino-syntax",
+    "crates/tino-check",
+    "crates/tino-codegen",
+    "crates/tino-cli",
+    "crates/tino-verify",
+]
+resolver = "2"
+
+[profile.dev]
+debug = false

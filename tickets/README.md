@@ -15,12 +15,12 @@ el repo: la hoja se actualiza desde aquí.
 - **Corrección inequívoca** (contradice una promesa vigente: la spec es
   el oráculo, paridad byte a byte, ningún error de usuario es crash ni
   traceback): arreglo directo + prueba de regresión en
-  `pruebas/spec/test_regresion*.py`, y el ticket se cierra citando el
+  `tests/spec/test_regression*.py`, y el ticket se cierra citando el
   commit.
 - **Decisión de diseño o lenguaje** (cambiar un comportamiento histórico
   compartido, elegir entre dos lecturas razonables): no se toca código;
   el ticket queda `abierto` con prioridad y se discute vía RFC (ver
-  `../rfc/`).
+  `../docs/rfc/`).
 - Ningún «not compiled yet» silencioso: toda brecha de cobertura es
   ticket, aunque el compilador rechace honestamente con rc 2.
 

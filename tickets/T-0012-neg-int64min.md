@@ -26,5 +26,5 @@ mensaje de overflow que la operación binaria, y el compilado emite la
 comparación contra `INT64_MIN` antes de `neg rax`. Ambos: rc 1,
 `error: overflow: -(-9223372036854775808) does not fit Int64 (line 3)`.
 
-Pruebas: `test_regresion.py::TestNegacionOverflow` y
-`test_regresion_rust.py::TestNegOverflowIdentico`.
+Pruebas: `test_regression.py::TestNegacionOverflow` y
+`test_regression_rust.py::TestNegOverflowIdentico`.
