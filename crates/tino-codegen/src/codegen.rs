@@ -4643,7 +4643,7 @@ impl Asm {
                     a.b.extend(dir_reg); // mov r?, r12
                     if paired {
                         // r? = 24*i (16i + 8i, rax de scratch)
-                        a.b.extend(&[0x4C, 0x89, 0xC0 | (dir_reg[2] & 0x07)]); // mov rax, r?
+                        a.b.extend(&[0x4C, 0x89, 0xC0 | ((dir_reg[2] & 0x07) << 3)]); // mov rax, r?
                         a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
                         a.b.extend(&[0x49, 0xC1, 0xE0 | (dir_reg[2] & 0x07), 0x04]); // shl r?, 4
                         a.b.extend(&[0x49, 0x01, 0xC0 | (dir_reg[2] & 0x07)]); // add r?, rax
@@ -8678,37 +8678,65 @@ impl Asm {
         ctx: &mut Ctx,
         aliases: &Aliases,
     ) -> Result<(), StaticError> {
-        if self
-            .call_param_tys(f, aliases)
-            .iter()
-            .any(|t| is_real_ty(t, aliases))
-        {
-            // el arreglo de argumentos de la tarea es plano (un slot
-            // por argumento); etiquetarlo queda para otra tajada y
-            // mientras tanto se responde honesto, nunca falso
-            return Err(unsupported(
-                call,
-                "spawn with Real arguments is not compiled yet",
-            ));
+        // El arreglo de argumentos de la tarea lleva una mascara de
+        // tags y una region de tags tras los payloads
+        // ([tag_mask][payload0..][tag0..]), como el cierre fnlit:
+        // el trampolin empuja payload+tag por parametro etiquetado
+        // (T-0026: spawn con Real ya no es rc 2).
+        let param_tys = self.call_param_tys(f, aliases);
+        let n = args.len();
+        let mut tag_mask: u64 = 0;
+        for (i, t) in param_tys.iter().enumerate() {
+            if needs_form_tag(t, aliases) && i < 64 {
+                tag_mask |= 1u64 << i;
+            }
         }
         self.emit(f, frame, ctx, aliases)?; // cierre en la pila
-        let n = args.len();
-        heap_alloc(self, (8 * n.max(1)) as i64);
+        heap_alloc(self, (8 * (2 * n + 1)) as i64);
         self.push_rax(); // arreglo de argumentos; pila: [array, clos]
+        self.load_mem(Reg::Rcx, Reg::Rsp, 0); // array
+        self.movabs_r64(Reg::Rax, tag_mask);
+        self.store_mem(Reg::Rcx, Reg::Rax, 0); // [array] = tag_mask
         for (i, arg) in args.iter().enumerate() {
+            let tagged = param_tys
+                .get(i)
+                .map_or(false, |t| needs_form_tag(t, aliases));
             self.emit(arg, frame, ctx, aliases)?;
-            self.pop_rax();
-            if arg.change_sig.get() && is_aggregate(&arg.ty(), aliases) {
-                // firma change sin concesion en spawn: copia (spec cpy)
-                self.emit_copy(&arg.ty(), frame, ctx, aliases)?;
+            let pty = param_tys.get(i).cloned();
+            if is_aggregate(&arg.ty(), aliases)
+                && (arg.change_sig.get()
+                    || pty.as_ref().map_or(false, |pt| {
+                        layout_differs(&arg.ty(), pt, aliases)
+                    }))
+            {
+                // firma change sin concesion en spawn: copia (spec
+                // cpy); y conversion de layout al tipo del parametro
+                self.pop_rax();
+                let dst = pty.unwrap_or_else(|| arg.ty());
+                self.emit_copy_to(&arg.ty(), &dst, frame, ctx, aliases)?;
+                self.load_mem(Reg::Rcx, Reg::Rsp, 0); // array
+                self.store_mem(
+                    Reg::Rcx,
+                    Reg::Rax,
+                    (8 + 8 * i) as i32,
+                ); // [array+8+8i] = copia/convertida
+                continue;
             }
-            self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]=array
-            let off = (8 * i) as i32;
-            if (-128..=127).contains(&off) {
-                self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
-            } else {
-                self.b.extend(&[0x48, 0x89, 0x81]);
-                self.b.extend(&off.to_le_bytes());
+            self.pop_rax(); // val (rcx conserva el tag de emit)
+            if tagged {
+                self.emit_tag_for(arg, frame, aliases);
+                self.push_reg(Reg::Rcx); // [tag][array][clos]
+            }
+            let arr_off = if tagged { 8 } else { 0 };
+            self.load_mem(Reg::Rdx, Reg::Rsp, arr_off); // array
+            self.store_mem(Reg::Rdx, Reg::Rax, (8 + 8 * i) as i32);
+            if tagged {
+                self.pop_reg(Reg::Rcx); // tag
+                self.store_mem(
+                    Reg::Rdx,
+                    Reg::Rcx,
+                    (8 + 8 * n + 8 * i) as i32,
+                );
             }
         }
         self.load_mem(Reg::Rdi, Reg::Rsp, 8); // clos
@@ -9175,8 +9203,10 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.mov_rr(R13, Rdx);
     a.mov_rr(R14, Rcx);
     a.mov_rr(R15, R8);
-    // bytes del objeto tarea: 120 + 8*n, alineado a 16
+    // bytes del objeto tarea: 120 + 8*(2n+1) ([tag_mask][args][tags]), alineado a 16
     a.mov_rr(Rax, R13);
+    a.add_rr(Rax, R13); // 2n
+    a.add_ri32(Rax, 1); // 2n+1 qwords
     a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
     a.add_ri32(Rax, 120);
     a.add_ri32(Rax, 15);
@@ -9237,6 +9267,8 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.lea_mem(Rdi, Rbx, 120);
     a.mov_rr(Rsi, R12);
     a.mov_rr(Rcx, R13);
+    a.add_rr(Rcx, R13); // 2n
+    a.add_ri32(Rcx, 1); // 2n+1 qwords ([tag_mask][args][tags])
     let copy_l = a.label();
     a.mark(&copy_l);
     a.load_mem(Rax, Rsi, 0);
@@ -9290,14 +9322,28 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.jmp(&mask_l);
     a.mark(&mask_done);
     a.load_mem(Rcx, R12, 88); // nargs
-    a.lea_mem(Rsi, R12, 120);
+    a.load_mem(R15, R12, 120); // mascara de tags (en linea)
+    a.lea_mem(Rsi, R12, 128); // payloads en linea
+    // r14 = rsi + 8*nargs (region de tags)
+    a.mov_rr(Rax, Rcx);
+    a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+    a.mov_rr(R14, Rsi);
+    a.add_rr(R14, Rax);
     let args_l = a.label();
     let call_user = a.label();
+    let no_tag = a.label();
     a.mark(&args_l);
     a.test_rr(Rcx, Rcx);
     a.jcc(4, &call_user); // je
-    a.b.extend(&[0xFF, 0x36]); // push [rsi]
+    a.b.extend(&[0xFF, 0x36]); // push [rsi] (payload)
     a.add_ri32(Rsi, 8);
+    a.mov_rr(Rax, R15);
+    a.and_ri32(Rax, 1);
+    a.jcc(4, &no_tag); // je: sin tag
+    a.b.extend(&[0x41, 0xFF, 0x36]); // push [r14] (tag)
+    a.mark(&no_tag);
+    a.add_ri32(R14, 8); // la region de tags avanza por argumento, etiquetado o no
+    a.b.extend(&[0x49, 0xD1, 0xEF]); // shr r15, 1
     a.add_ri32(Rcx, -1);
     a.jmp(&args_l);
     a.mark(&call_user);
