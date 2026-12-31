@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **373 tests** (sin warnings en los crates de Rust);
+- Suite verde: **375 tests** (sin warnings en los crates de Rust);
   corpus oracle 89/89.
 - Cerrados: T-0001 a T-0025 y T-0027/T-0029/T-0030. Abiertos:
   T-0026 (tags de `Real`, ver abajo) y T-0028 (igualdad dinámica).
@@ -58,6 +58,11 @@ limitación declarada y el cambio de semántica numérica.
   fondo que la impresión de contenedores heterogéneos planos
   (`[Int | Bool]`, `[P | Text]`, mapas de firmas distintas): sin
   tags por elemento, dos clases son indistinguibles en crudo.
+  Matiz (`1d7bf3b`): las uniones de contenedores con la **misma
+  clase de layout** ya imprimen y guardan en paridad con el tipo
+  fusionado (`TestMergedContainerSigs`); quedan rc 2 honesto las
+  de clase distinta (mapas de 16 y 24 bytes) y los fusionados
+  con dos clases escalares (`Int | Bool`).
 - **T-0029** (cerrado en `0db8831`): lo despachable despacha
   (firmas idénticas, escalar+puntero con una sola clase escalar,
   uniones solo-struct por id nominal); lo demás, rc 2 honesto.
