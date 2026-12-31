@@ -1,6 +1,6 @@
 # T-0011 — Anclas de posición distintas en diagnósticos de sentencia
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: baja
 - Tipo: paridad de diagnósticos
 - RFC relacionado: —
@@ -32,8 +32,7 @@ main(): none
 
 ## Resolución
 
-Pendiente. Decidir el ancla canónica por clase de error (¿inicio de
-sentencia, inicio de expresión, nodo culpable?) y alinear ambas
-implementaciones. Solo cosmético de diagnóstico: no cambia rc ni
-mensaje, pero un dev debe poder confiar en que el subrayado señala lo
-mismo en ambos mundos.
+Cerrado en `286a870`: spans en tipos contenedores y ancla canónica en la
+expresión culpable en ambas implementaciones. Las dos reproducciones del
+ticket (valor lineal en lista; expresión-sentencia no-`none`) verificadas
+MATCH con stderr completo en la auditoría 2026-12-21.

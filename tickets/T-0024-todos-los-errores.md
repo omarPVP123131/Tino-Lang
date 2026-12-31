@@ -1,6 +1,6 @@
 # T-0024 — «Todos los errores de una corrida» no se cumple en ninguna implementación
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: paridad de diagnósticos / decisión
 - RFC relacionado: RFC 0002 §8 y criterio «programa con 3 errores → 3 mensajes»
@@ -27,7 +27,7 @@ propaga `Err` y se detiene.
 
 ## Resolución
 
-Pendiente. Es trabajo de arquitectura en ambos chequeadores
-(recuperación tras error por sentencia, con entornos deteriorados
-pero seguros) o una decisión de bajar la promesa del RFC 0002 a «el
-primer error por función/bloque». Sin esa decisión, no tocar código.
+Cerrado en `2a118c5`: recuperación por sentencia en ambos chequeadores;
+la reproducción del ticket produce los tres errores con stderr idéntico
+en espec y compilado (verificado en la auditoría 2026-12-21).
+Pruebas: `test_todos_los_errores` / `test_tres_mensajes_exactos`.

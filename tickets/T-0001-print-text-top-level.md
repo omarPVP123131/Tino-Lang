@@ -1,6 +1,6 @@
 # T-0001 — `print(Text)` top-level: crudo en el compilado, entrecomillado en el espec
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: paridad / decisión de lenguaje
 - RFC relacionado: pendiente (no tocar sin discusión)
@@ -27,7 +27,8 @@ main(): none
 
 ## Resolución
 
-Pendiente de decisión: qué debe prometer el lenguaje. Cambiar el
-compilado altera la salida histórica de todo programa que ya imprima
-texto; cambiar el espec redefine el oráculo. Abrir RFC con la decisión
-antes de tocar código.
+Cerrado en `5f95672`: el compilado entrecomilla el `Text` top-level igual
+que el espec (render del RFC 0003 §7), también en `print` de varios
+argumentos. La decisión tomada fue alinear el compilado con el oráculo.
+Verificado en la auditoría 2026-12-21 (reproducción literal MATCH).
+Pruebas: `test_regresion_rust.py` (T-0001 en la caza de bugs).

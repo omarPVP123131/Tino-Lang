@@ -118,3 +118,12 @@ lookup del valor `0`, clase A).
    estática; dejar para el final o rediseñar con forma.
 6. **RFC 0009:** elegir dirección (FFI/C, plataformas, biblioteca mayor)
    con discusión; es trabajo de diseño, no de código.
+
+## Actualización (misma jornada)
+
+Ejecutado según §6: cierre documental de T-0001/T-0004/T-0011/T-0023/
+T-0024; guardas `Bool`<->`Int` y `push` disjunto (`cb12810`), orden
+`Text`/`Bytes`/`Bool` (`2d64666`), igualdad nominal por flujo
+(`cd0473b`), impresión mixta (`b2ebe7f`), warnings a cero (`e9cd0c0`) y
+regresión (`e2c9c0a`). Residuales vivos: tickets T-0026 a T-0030 y
+`ROADMAP.md`. Suite tras la cola: 358 passed, 223 subtests.

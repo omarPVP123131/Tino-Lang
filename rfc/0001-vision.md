@@ -56,7 +56,7 @@ Nada más. Un programa no puede "caerse sin decir nada", ni escribir basura, ni 
 
 **Dieciséis palabras para todo el núcleo** (más `requires`/`ensures` cuando lleguen los contratos). Para comparar: Python tiene 35 y Rust pasa de 50.
 
-> **Corrección histórica (T-0004, auditoría QA):** el conjunto reservado actual tiene **30 palabras**: las 16 de esta sección, más el preludio no sombreable del RFC 0002 (`true`, `false`, `none`, `Int`, `Real`, `Bool`, `Text`, `Bytes`, `Never`, `Any`) y las de contratos del RFC 0005 (`requires`, `ensures`, `result`, `old`). La cifra vive en `RESERVED` (`spec/tino_spec.py` y `compilador/src/check.rs`) y la vigila una prueba de regresión.
+> **Corrección histórica (T-0004, auditoría QA):** el conjunto reservado actual tiene **30 palabras**: las 16 de esta sección, más el preludio no sombreable del RFC 0002 (`true`, `false`, `none`, `Int`, `Real`, `Bool`, `Text`, `Bytes`, `Never`, `Any`) y las de contratos del RFC 0005 (`requires`, `ensures`, `result`, `old`). La cifra vive en `RESERVED` (`spec/tino_spec.py` y `compilador/crates/tino-syntax/src/diag.rs`) y la vigila una prueba de regresión.
 
 **Lo que todavía no se decide aquí** (se cierra en sus RFC): las palabras de los contratos (`requires`/`ensures` son las candidatas, 0005), los nombres de la biblioteca (`print`, `push`…, 0008) y la confirmación de los tipos base `Int`, `Real`, `Bool`, `Text` (0002).
 
@@ -216,13 +216,14 @@ El programa de investigación (tesis) acompaña al proyecto en `investigacion/te
 |---|---|---|
 | 0000 | Principios y metodología | aprobado |
 | 0001 | Este: visión | aprobado |
-| 0002 | Valores, tipos y expresiones: reglas | por escribir |
-| 0003 | Funciones, control y errores: reglas | por escribir |
-| 0004 | Memoria: dueño único por bloque: reglas | por escribir |
-| 0005 | Contratos en las firmas | por escribir |
-| 0006 | Certificado de compilación | por escribir |
-| 0007 | Concurrencia sin carreras | por escribir |
-| 0008… | Biblioteca, C, plataformas, red | por escribir |
+| 0002 | Valores, tipos y expresiones: reglas | implementado |
+| 0003 | Funciones, control y errores: reglas | implementado |
+| 0004 | Memoria: dueño único por bloque: reglas | implementado |
+| 0005 | Contratos en las firmas | implementado |
+| 0006 | Certificado de compilación | implementado |
+| 0007 | Concurrencia sin carreras | implementado |
+| 0008 | Biblioteca y módulos | implementado |
+| 0009… | Bibliotecas de C / FFI, plataformas (ver `../ROADMAP.md`) | por diseñar |
 
 ## 11. Defectos de Tino que hay que corregir (catálogo)
 

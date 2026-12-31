@@ -1,6 +1,6 @@
 # T-0004 — La tesis afirma «16 palabras reservadas»; el lenguaje define 30
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: baja
 - Tipo: documentación
 - RFC relacionado: RFC 0001 (su texto también dice 16)
@@ -18,7 +18,8 @@ conjunto creció.
 
 ## Resolución
 
-Pendiente: corregir la cifra en ambos idiomas (.tex) y en el RFC 0001
-(anotación histórica, marcando la corrección), o listar el conjunto
-completo en la tesis. Es el tipo de detalle que un revisor externo
-detecta y que erosiona la credibilidad del resto.
+Cerrado en `5f95672`: `tesis.tex` y `tesis-en.tex` dicen 30 palabras
+reservadas y el RFC 0001 lleva la corrección histórica con el conjunto
+completo. `RESERVED` tiene 30 en el espec y en
+`compilador/crates/tino-syntax/src/diag.rs`, vigilado por una prueba de
+regresión.

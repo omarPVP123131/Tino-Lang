@@ -1,6 +1,6 @@
 # T-0023 — Guardas de pertenencia de lista sin comprobar (rc 2 en 1:1)
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: media
 - Tipo: cobertura / paridad de diagnósticos
 - RFC relacionado: RFC 0002 §6 (guarda Check), RFC 0008 §2 (`push`)
@@ -29,9 +29,13 @@ formateado (`if_else_cadenas`: `return ["neg"]` en una función
 
 ## Resolución
 
-Pendiente. Dos piezas: (a) `emit_fits` para `[T]` recorriendo la
-lista y probando cada elemento; (b) mensajes de guarda para valores
-no constantes de los tipos ya soportados (formatear el valor en
-runtime o evaluar el literal compuesto en tiempo de compilación
-cuando sea literal). Hasta entonces, ambos casos son rc 2 limpio,
-nunca salida falsa — pero el ancla `1:1` del primero es mala UX.
+Cerrado en `e7e7388` + `489212c` (guardas de lista en runtime y mensajes
+para valores no constantes) y `cb12810` (cola clase A: elementos
+`Bool`/`Int` disjuntos y `push` con valor disjunto fallan rc 1 con el
+mensaje exacto del espec — forzado por tipo estático en `emit_fits_h`,
+por valor constante en `emit_guard` e impresora dedicada para el
+`push`). La reproducción del ticket es MATCH. Queda como precio conocido
+sin tags que un entero con valor de dirección de heap finja puntero ante
+el despacho por clase (comentado en `emit_fits_h`); no se reprodujo
+salida incorrecta con literales ordinarios.
+Pruebas: `TestAuditoriaCola::test_guardas_bool_int`.
