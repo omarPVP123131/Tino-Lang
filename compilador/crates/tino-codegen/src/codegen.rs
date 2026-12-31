@@ -4024,11 +4024,35 @@ impl Asm {
                     self.emit_float_cmp(op, a, b, aliases);
                     return Ok(());
                 }
+                let base_de = |t: &Ty| match resolve(t, aliases) {
+                    Ty::Base(b) => Some(b),
+                    _ => None,
+                };
+                let (ba, bb) = (base_de(&a.ty()), base_de(&b.ty()));
+                if (ba.as_deref() == Some("Text") && bb.as_deref() == Some("Text"))
+                    || (ba.as_deref() == Some("Bytes") && bb.as_deref() == Some("Bytes"))
+                {
+                    // rax = a, rcx = b: contraste lexicografico
+                    self.mov_rr(Reg::Rdi, Reg::Rax);
+                    self.mov_rr(Reg::Rsi, Reg::Rcx);
+                    self.call("q_text_cmp");
+                    self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                    let cc = match op {
+                        "<" => 12,
+                        "<=" => 14,
+                        ">" => 15,
+                        _ => 13,
+                    };
+                    self.setcc_al(cc);
+                    self.movzx_rax_al();
+                    return Ok(());
+                }
                 let ka = cmp_kind(&a.ty(), aliases);
-                if ka != 0 {
+                let kb = cmp_kind(&b.ty(), aliases);
+                if !((ka == 0 && kb == 0) || (ka == 1 && kb == 1)) {
                     return Err(unsupported(
                         e,
-                        "ordering comparison of Bool/Text is not compiled yet",
+                        "ordering comparison of Bool/Text/Bytes is not compiled yet",
                     ));
                 }
                 self.cmp_rax_rcx();
@@ -6950,6 +6974,64 @@ fn emit_eq_bytes(a: &mut Asm) {
     a.b.push(0xC3); // ret
 }
 
+
+/// q_text_cmp: rdi = a, rsi = b ([len][bytes] en ambos) -> rax =
+/// -1/0/1 lexicografico sin signo. El orden por bytes de un UTF-8
+/// valido es el de puntos de codigo del espec; Bytes ordena por
+/// byte. Preserva rbx y r13; [rsp] guarda len_b durante el bucle.
+fn emit_text_cmp(a: &mut Asm) {
+    use Reg::*;
+    a.mark("q_text_cmp");
+    a.push_reg(Rbx);
+    a.push_reg(R13);
+    a.mov_rr(Rbx, Rdi); // a
+    a.load_mem(R13, Rbx, 0); // len_a
+    a.load_mem(Rax, Rsi, 0); // len_b
+    a.push_reg(Rax); // [rsp] = len_b
+    let lok_l = a.label();
+    a.cmp_rr(R13, Rax);
+    a.jcc(3, &lok_l); // jae: restante = len_b (ya en rax)
+    a.mov_rr(Rax, R13); // restante = len_a
+    a.mark(&lok_l);
+    a.add_ri32(Rbx, 8);
+    a.add_ri32(Rsi, 8);
+    let loop_l = a.label();
+    let eq_l = a.label();
+    let less_l = a.label();
+    let greater_l = a.label();
+    let done_l = a.label();
+    a.mark(&loop_l);
+    a.test_rr(Rax, Rax);
+    a.jcc(4, &eq_l); // je: prefijo igual -> manda el largo
+    a.b.extend(&[0x0F, 0xB6, 0x0B]); // movzx ecx, byte [rbx]
+    a.b.extend(&[0x0F, 0xB6, 0x16]); // movzx edx, byte [rsi]
+    a.cmp_rr(Rcx, Rdx);
+    a.jcc(2, &less_l); // jb: byte_a < byte_b (sin signo)
+    a.jcc(7, &greater_l); // ja: byte_a > byte_b
+    a.b.extend(&[0x48, 0xFF, 0xC3]); // inc rbx
+    a.b.extend(&[0x48, 0xFF, 0xC6]); // inc rsi
+    a.b.extend(&[0x48, 0xFF, 0xC8]); // dec rax (restante)
+    a.jmp(&loop_l);
+    a.mark(&eq_l);
+    a.load_mem(Rax, Rsp, 0); // len_b
+    a.cmp_rr(R13, Rax);
+    a.jcc(2, &less_l); // jb: len_a < len_b
+    a.jcc(7, &greater_l); // ja: len_a > len_b
+    a.mov_rax_imm32(0);
+    a.jmp(&done_l);
+    a.mark(&less_l);
+    // mov rax, -1 (signo extendido; imm32 a secas dejaria 0xFFFFFFFF)
+    a.b.extend(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    a.jmp(&done_l);
+    a.mark(&greater_l);
+    a.mov_rax_imm32(1);
+    a.mark(&done_l);
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8 (len_b)
+    a.pop_reg(R13);
+    a.pop_reg(Rbx);
+    a.b.push(0xC3); // ret
+}
+
 /// Codigo de la impresora de Real (repr estilo Python), compilado
 /// desde compilador/realfmt.c (freestanding, sin referencias
 /// externas) y enlazado como blob plano; la entrada fmt_real
@@ -7181,6 +7263,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     emit_text_cat(a);
     emit_text_len(a);
     emit_eq_bytes(a);
+    emit_text_cmp(a);
     // p_int: rdi = entero; escribe decimal + "\n"
     a.mark("p_int");
     a.mov_rax_rdi();
