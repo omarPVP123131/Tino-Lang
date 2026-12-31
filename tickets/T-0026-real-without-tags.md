@@ -251,8 +251,9 @@ Residuos que mantienen el ticket abierto:
 3. Impresion de mapas con clave de forma `Real` (rc 2 honesto,
    punto 3).
 4. `change` sobre capturas etiquetadas (rc 2 honesto, punto 2).
-5. Literal `-9223372036854775808`: rc 2 honesto por el rango del
-   parser (+-(2^63-1)); el espec lo acepta. Ajeno a los tags.
+5. ~~Literal `-9223372036854775808`~~ CERRADO (ver avance al
+   final): el espec lo acepta (es el unico literal fuera del
+   rango simetrico que cabe en Int64).
 6. Cosmetico: el diagnostico de `change xs[0]` subraya 2
    caracteres donde el espec subraya 1.
 
@@ -380,3 +381,25 @@ conversion (`[Real] -> [Real | Text]` pierde los tags);
 etiquetados (rc 2). Regresiones: `TestMixedRealUnionT0026`
 (3 rc 1 exactos, 10 paridad rc 0, 9 rc 2 honestos); el
 barrido runner42 queda 21/21.
+
+### Avance: literal Int64 min (2026-12-31)
+
+Cerrado el residual 5. El lexer emite la magnitud 2^63 como
+`Tok::Int(i64::MIN)` (marcador; el `as` desde i128 envuelve) y
+el parser la pliega bajo un menos unario, con parentesis
+opcionales pero sin contenido extra (`-9223372036854775808`,
+`-(9223372036854775808)`): el nodo resultante es el literal
+`Int(i64::MIN)`, indistinguible de uno escrito por aritmetica,
+asi que tipado, guardas, mensajes y la plegada de rangos lo
+ven igual. En cualquier otro sitio (primario pelon `922337...`,
+cotas de tipo `lo..hi`) el marcador se rechaza con el mismo
+error `integer literal out of range` (rc 2) de antes. La doble
+negacion no pliega dos veces: `--9223372036854775808` es
+`Neg(Int64 min)` y desborda en runtime con el mensaje exacto
+del espec, igual que `x - 1` y `5 - -9223372036854775808`.
+Quedan fuera (bigint del espec, sin representacion en 64
+bits): el positivo pelon y magnitudes mayores, rc 2.
+Regresiones en `TestLiteralsAndDepth::test_int64_min_literal`
+(7 casos en paridad exacta de tupla, incluidos los dos
+errores de desborde) y el positivo sale de la lista de fuera
+de rango. Suite 384 / 425 subtests y oracle 89/89 en verde.

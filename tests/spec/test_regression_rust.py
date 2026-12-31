@@ -135,7 +135,7 @@ class TestRejectionsHonest(RustBase):
 class TestLiteralsAndDepth(RustBase):
     def test_literal_outside_of_range(self):
         for lit in ["999999999999999999999999999999999999999999",
-                    "9223372036854775808", "-9223372036854775808"]:
+                    "9223372036854775808"]:
             with self.subTest(literal=lit[:20]):
                 _src, _exe, _c, rc, err = self.compile({"main.tino":
                     "main(): none\n    print(%s)\n" % lit})
@@ -147,6 +147,47 @@ class TestLiteralsAndDepth(RustBase):
         _src, _exe, _c, tuple_c, tuple_s = self.run_both({"main.tino":
             "main(): none\n    print(9223372036854775806)\n"})
         self.assertEqual(tuple_c, tuple_s)
+
+    def test_int64_min_literal(self):
+        # T-0026 residuo 5: -9223372036854775808 es el literal
+        # Int64 min (la magnitud 2^63 viaja marcada del lexer y
+        # el parser la pliega bajo el menos); el positivo pelon
+        # sigue fuera de rango (rc 2, test de arriba).
+        casos = {
+            "min_directo": "main(): none\n    print(-9223372036854775808)\n",
+            "min_asignado": (
+                "main(): none\n"
+                "    x: Int = -9223372036854775808\n"
+                "    print(x)\n"
+                "    print(x + 1)\n"
+            ),
+            "min_parentesis": (
+                "main(): none\n"
+                "    print(-(9223372036854775808))\n"
+            ),
+            "min_en_lista": (
+                "main(): none\n"
+                "    xs: [Int] = [-9223372036854775808]\n"
+                "    print(xs)\n"
+            ),
+            "min_mas_uno": (
+                "main(): none\n"
+                "    print(-9223372036854775808 + 1)\n"
+            ),
+            "doble_negacion_desborda": (
+                "main(): none\n"
+                "    print(--9223372036854775808)\n"
+            ),
+            "resta_desborda": (
+                "main(): none\n"
+                "    print(-9223372036854775808 - 1)\n"
+            ),
+        }
+        for name, text in casos.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = self.run_both(
+                    {"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
 
     def test_depth_both_error_clean(self):
         for name, src_text in [

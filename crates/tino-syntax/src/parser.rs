@@ -1133,10 +1133,42 @@ impl<'a> Parser<'a> {
                 Ok(Ty::List(Box::new(first), t.line, t.col))
             }
             Tok::Int(v) => {
+                if *v == i64::MIN {
+                    return Err(StaticError {
+                                file: None,
+                                msg: "integer literal out of range"
+                                    .to_string(),
+                                line: t.line,
+                                col: t.col,
+                                length: 19,
+                                note: None,
+                                help: Some(
+                                    "Int literals range from \
+                                     -9223372036854775808 to \
+                                     9223372036854775807"
+                                        .to_string()),
+                            });
+                }
                 if self.peek(0).is_op("..") {
                     self.next();
                     let hi_tok = self.next();
                     let hi = match hi_tok.t {
+                        Tok::Int(h) if h == i64::MIN => {
+                            return Err(StaticError {
+                                file: None,
+                                msg: "integer literal out of range"
+                                    .to_string(),
+                                line: hi_tok.line,
+                                col: hi_tok.col,
+                                length: 19,
+                                note: None,
+                                help: Some(
+                                    "Int literals range from \
+                                     -9223372036854775808 to \
+                                     9223372036854775807"
+                                        .to_string()),
+                            });
+                        }
                         Tok::Int(h) => h,
                         _ => {
                             return Err(StaticError {
@@ -1362,6 +1394,33 @@ impl<'a> Parser<'a> {
     fn parse_unary_inner(&mut self) -> Result<Node, StaticError> {
         if self.peek(0).is_op("-") {
             let t = self.next();
+            // `-9223372036854775808` (con parentesis opcionales): el
+            // lexer emite la magnitud 2^63 como Tok::Int(i64::MIN);
+            // plegada bajo el menos es el literal Int64 min. El
+            // escaneo exige que el parentesis contenga solo el
+            // literal (si trae mas, el primario lo rechaza). Una
+            // doble negacion no pliega dos veces: el segundo menos
+            // ve otro '-' y no esta forma.
+            let mut opens = 0usize;
+            while self.peek(opens).is_op("(") {
+                opens += 1;
+            }
+            if matches!(self.peek(opens).t, Tok::Int(i64::MIN))
+                && (0..opens).all(|k| self.peek(opens + 1 + k).is_op(")"))
+            {
+                for _ in 0..opens {
+                    self.next();
+                }
+                self.next(); // el literal
+                for _ in 0..opens {
+                    self.next();
+                }
+                return Ok(Node::new(
+                    Kind::Lit(Lit::Int(i64::MIN)),
+                    t.line,
+                    t.col,
+                ));
+            }
             let e = self.parse_unary()?;
             return Ok(Node::new(Kind::Neg { a: Box::new(e) }, t.line, t.col));
         }
@@ -1457,7 +1516,28 @@ impl<'a> Parser<'a> {
         }
         let t = self.next();
         match &t.t {
-            Tok::Int(v) => Ok(Node::new(Kind::Lit(Lit::Int(*v)), t.line, t.col)),
+            Tok::Int(v) => {
+                if *v == i64::MIN {
+                    // magnitud 2^63 del lexer: sin un menos delante
+                    // (que la pliega en parse_unary) esta fuera de
+                    // rango, como el error del lexer
+                    return Err(StaticError {
+                                file: None,
+                                msg: "integer literal out of range"
+                                    .to_string(),
+                                line: t.line,
+                                col: t.col,
+                                length: 19,
+                                note: None,
+                                help: Some(
+                                    "Int literals range from \
+                                     -9223372036854775808 to \
+                                     9223372036854775807"
+                                        .to_string()),
+                            });
+                }
+                Ok(Node::new(Kind::Lit(Lit::Int(*v)), t.line, t.col))
+            }
             Tok::Float(v) => Ok(Node::new(Kind::Lit(Lit::Float(*v)), t.line, t.col)),
             Tok::Text(s) => Ok(Node::new(Kind::Lit(Lit::Text(s.clone())), t.line, t.col)),
             Tok::Bytes(b) => Ok(Node::new(Kind::Lit(Lit::Bytes(b.clone())), t.line, t.col)),
