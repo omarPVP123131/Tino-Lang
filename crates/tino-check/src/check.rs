@@ -1573,7 +1573,15 @@ impl<'a> Checker<'a> {
                 }
                 Ok(Ty::None_)
             }
-            _ => unreachable!(),
+            "spawn" => Err(StaticError::new(
+                "'spawn' is a statement, not a call: use 'spawn f(args)'"
+                    .to_string(),
+                e.line, e.col, 5,
+            )),
+            _ => Err(StaticError::new(
+                format!("'{name}' is not a concurrency builtin"),
+                e.line, e.col, name.len(),
+            )),
         }
     }
 
@@ -1706,7 +1714,10 @@ impl<'a> Checker<'a> {
                 }
                 Ok(textt)
             }
-            _ => unreachable!(),
+            _ => Err(StaticError::new(
+                format!("'{name}' is not a library builtin"),
+                e.line, e.col, name.len(),
+            )),
         }
     }
 

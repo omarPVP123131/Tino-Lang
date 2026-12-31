@@ -2647,7 +2647,13 @@ def check_conc_call(name, e, aliases, statics):
         if rr == "unknown":
             args[1]["guard"] = r["elem"]
         return t_none()
-    raise AssertionError(name)
+    if name == "spawn":
+        raise StaticError(
+            "'spawn' is a statement, not a call: use 'spawn f(args)'",
+            e.get("line", 1), e.get("col", 1), 5)
+    raise StaticError(
+        f"'{name}' is not a concurrency builtin",
+        e.get("line", 1), e.get("col", 1), len(name))
 
 
 def check_lib_call(name, e, aliases, statics):
@@ -2721,7 +2727,9 @@ def check_lib_call(name, e, aliases, statics):
         if rr == "unknown":
             args[0]["guard"] = bytest
         return textt
-    raise AssertionError(name)
+    raise StaticError(
+        f"'{name}' is not a library builtin",
+        e.get("line", 1), e.get("col", 1), len(name))
 
 
 def check_call(e, aliases, statics, site_kind="call"):

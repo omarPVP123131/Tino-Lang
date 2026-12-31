@@ -921,19 +921,44 @@ class TestNumericFormT0026(RustBase):
                     self.run_both({"main.tino": text})
                 self.assertEqual(tuple_c, tuple_s)
 
-    def test_spawn_real_rc2_honesto(self):
-        # el arreglo de argumentos de la tarea es plano (sin tags):
-        # spawn con parametros Real se rechaza hasta etiquetarlo
-        files = {"main.tino":
-                 "worker(a: Real): none\n"
-                 "    print(a)\n"
-                 "main(): none\n"
-                 "    spawn worker(9007199254740993)\n"
-                 "    print(\"ok\")\n"}
-        _src, _exe, _cert, rc, err = self.compile(files)
-        self.assertEqual(rc, 2)
-        self.assertIn(
-            "spawn with Real arguments is not compiled yet", err)
+    def test_spawn_real_parity(self):
+        # el arreglo de argumentos de la tarea lleva tags
+        # ([tag_mask][payloads][tags]): spawn con parametros Real
+        # conserva la forma (entera grande y 0.0 flotante), mezcla
+        # parametros etiquetados y planos, y convierte layouts
+        cases = {
+            "real_entero_y_flotante": (
+                "worker(a: Real): none\n"
+                "    print(a)\n"
+                "main(): none\n"
+                "    spawn worker(9007199254740993)\n"
+                "    spawn worker(0.0)\n"
+                "    print(\"ok\")\n"
+            ),
+            "mixto_y_lista": (
+                "f(a: Int, b: Real, c: Text): none\n"
+                "    print(a)\n"
+                "    print(b)\n"
+                "    print(c)\n"
+                "g(xs: [Real]): none\n"
+                "    print(xs)\n"
+                "main(): none\n"
+                "    spawn f(3, 0.0, \"hola\")\n"
+                "    v: [Int] = [1, 2]\n"
+                "    spawn g(v)\n"
+            ),
+            "fnlit_real": (
+                "main(): none\n"
+                "    f = (x: Real): none\n"
+                "        print(x)\n"
+                "    spawn f(1.5)\n"
+            ),
+        }
+        for name, text in cases.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
 
 
 
