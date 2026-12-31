@@ -749,6 +749,53 @@ class TestRealT0003(RustBase):
             "    ys: [Pos] = [1.5, 2]\n"
             "    print(ys)\n"
         ),
+        # T-0026 fase 1 (contenedores): [Real] exacto va pareado
+        # (payload, tag) en el heap; el literal adopta el layout del
+        # destino y las guardas deciden con el tipo inferido.
+        "listas_pareadas_contenedores": (
+            "main(): none\n"
+            "    xs: [Real] = [0.0, 9007199254740993, 2.5]\n"
+            "    print(xs)\n"
+            "    print(xs[0])\n"
+            "    print(xs[1])\n"
+            "    print(-xs[1])\n"
+            "    each v in xs\n"
+            "        print(v)\n"
+            "    ys: [Real] = []\n"
+            "    ys = push(ys, 0.0)\n"
+            "    ys = push(ys, 9007199254740993)\n"
+            "    print(ys)\n"
+            "    ys[0] = 9007199254740993\n"
+            "    print(ys[0])\n"
+            "    print(ys)\n"
+        ),
+        "igualdad_literal_contra_real": (
+            "main(): none\n"
+            "    xs: [Real] = [0.0, 2]\n"
+            "    print(xs == [0.0, 2])\n"
+            "    print([0.0, 2] == xs)\n"
+            "    print(xs == [0.0])\n"
+        ),
+        "push_disjunto_lista_real": (
+            "main(): none\n"
+            "    ys: [Real] = [2.5]\n"
+            "    ys = push(ys, \"x\")\n"
+            "    print(ys)\n"
+        ),
+        "argumento_y_retorno_real": (
+            "f(x: [Real]): none\n"
+            "    print(x)\n"
+            "g(): [Real]\n"
+            "    return [0.0, 2]\n"
+            "main(): none\n"
+            "    f([0.0, 2])\n"
+            "    print(g())\n"
+        ),
+        "guarda_bool_en_lista_real": (
+            "main(): none\n"
+            "    xs: [Real] = [true]\n"
+            "    print(xs)\n"
+        ),
     }
 
     def test_real_parity(self):
