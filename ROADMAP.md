@@ -8,10 +8,10 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **360 tests, 231 subtests** (sin warnings en los crates
-  de Rust).
-- Cerrados: T-0001 a T-0025. Los residuales conocidos están registrados
-  como T-0026 a T-0030.
+- Suite verde: **373 tests** (sin warnings en los crates de Rust);
+  corpus oracle 89/89.
+- Cerrados: T-0001 a T-0025 y T-0027/T-0029/T-0030. Abiertos:
+  T-0026 (tags de `Real`, ver abajo) y T-0028 (igualdad dinámica).
 
 ## Prioridad 0 — hecho (2026-12-21)
 
@@ -40,24 +40,31 @@ limitación declarada y el cambio de semántica numérica.
 - [x] *Fase honesta* sin cambio de representación: forma numérica
   estática por variable y retorno (`1fe51bf`, T-0026 demostrable) y
   `print(m[k])` directo con presencia explícita (`43e2abc`, T-0027
-  directo). Suite: 360 tests, 231 subtests.
-- [ ] *Fase 1 — tags de `Real`*: valor etiquetado en registros,
-  parámetros, retornos y contenedores; impresoras, aritmética e
-  igualdad dejan de discriminar por rango. Cierra T-0026.
-- [ ] *Fase 2 — presencia en `T or none` escalar*: el bit viaja con el
+  directo).
+- [x] *Fase 1 — tags de `Real`*: valor etiquetado en contenedores,
+  parámetros, retornos y structs (fat `d91a952`..`cf99e05`); la
+  igualdad numérica discrimina por tag. Quedan residuos de T-0026
+  abiertos en su ticket (sin salida falsa: rc 2 honesto). 
+- [x] *Fase 2 — presencia en `T or none` escalar*: el bit viaja con el
   valor (variables, parámetros, contenedores, `or` de respaldo).
-  Cierra T-0027.
-- [ ] Cierre de tickets T-0026/T-0027 con regresión por flujo
-  (contenedores, parámetros, bucles) y respaldo en Drive.
+  Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
+- [ ] Cierre de T-0026 con regresión por flujo (contenedores,
+  parámetros, bucles) y respaldo en Drive.
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 
-- **T-0028**: igualdad de uniones dinámicas sin forma estática (`rc 2`
-  honesto, sin salida falsa).
-- **T-0029**: impresión de `[Int | Bool]`, `[Real | Text]`, `[P | Text]`
-  (rc 2 honesto; el caso dos-puntero admite despacho por segmento).
-- **T-0030**: identidad nominal de structs a través de parámetros,
-  ramas y contenedores (salida falsa `false` vs `true` del espec).
+- **T-0028** (abierto): igualdad de uniones dinámicas sin forma
+  estática (`rc 2` honesto, sin salida falsa). Es el mismo hueco de
+  fondo que la impresión de contenedores heterogéneos planos
+  (`[Int | Bool]`, `[P | Text]`, mapas de firmas distintas): sin
+  tags por elemento, dos clases son indistinguibles en crudo.
+- **T-0029** (cerrado en `0db8831`): lo despachable despacha
+  (firmas idénticas, escalar+puntero con una sola clase escalar,
+  uniones solo-struct por id nominal); lo demás, rc 2 honesto.
+  Nunca más punteros crudos en silencio.
+- **T-0030** (cerrado en `23d5904`): la identidad nominal viaja en
+  la palabra 0 del struct (id del constructor); la igualdad y la
+  impresión nominal la siguen por cualquier flujo.
 
 ## Prioridad 3 — escribir el RFC 0009 (dirección)
 
