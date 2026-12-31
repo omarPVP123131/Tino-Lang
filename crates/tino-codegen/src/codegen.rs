@@ -1305,6 +1305,7 @@ impl Asm {
         e: &Node,
         kt: &Ty,
         aliases: &Aliases,
+        track_present: bool,
     ) -> Result<(), StaticError> {
         let sk = eq_shape(kt, aliases, 0);
         if matches!(sk, EqShape::Dyn) {
@@ -1350,9 +1351,18 @@ impl Asm {
         self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
         self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax] = valor
+        if track_present {
+            // T-0027: la presencia viaja en rcx para el consumidor
+            // directo (print(m[k])); el centinela 0 solo no distingue
+            // "valor 0 presente" de "clave ausente"
+            self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+        }
         self.jmp(&done_l);
         self.mark(&miss_l);
         self.b.extend(&[0x31, 0xC0]); // xor eax, eax = none
+        if track_present {
+            self.b.extend(&[0xB9, 0x00, 0x00, 0x00, 0x00]); // mov ecx, 0
+        }
         self.mark(&done_l);
         self.b.extend(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
         Ok(())
@@ -2772,7 +2782,7 @@ impl Asm {
                         Ty::Map(k, ..) => (*k).clone(),
                         _ => unreachable!(),
                     };
-                    self.emit_map_get(e, &kt, aliases)?;
+                    self.emit_map_get(e, &kt, aliases, false)?;
                 } else {
                 // el fallo: mensaje estatico si la lista es un literal
                 // (largo conocido); si no, helper con el largo real.
@@ -2951,7 +2961,42 @@ impl Asm {
                         if i > 0 {
                             self.call("sp");
                         }
-                        if matches!(arg.kind, Kind::List { .. }) {
+                        let map_get: Option<(&Node, &Node, Ty, Ty)> =
+                            match &arg.kind {
+                                Kind::Index { a, idx } => {
+                                    match resolve(&a.ty(), aliases) {
+                                        Ty::Map(k, v, ..) => Some((
+                                            a,
+                                            idx,
+                                            (*k).clone(),
+                                            (*v).clone(),
+                                        )),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                        if let Some((a, idx, kt, vt)) = map_get {
+                            // T-0027: print(m[k]) directo conoce la
+                            // presencia (rcx) y no pasa por el centinela
+                            self.emit(a, frame, ctx, aliases)?;
+                            self.emit(idx, frame, ctx, aliases)?;
+                            self.pop_rcx(); // clave
+                            self.pop_rax(); // mapa
+                            self.emit_map_get(arg, &kt, aliases, true)?;
+                            let absent_l = self.label();
+                            let done_l = self.label();
+                            self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                            self.jcc(4, &absent_l); // je: clave ausente
+                            self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                            register_print_ty(self, &vt, aliases);
+                            let pr = q_printer_for(&vt, aliases);
+                            self.call(&pr);
+                            self.jmp(&done_l);
+                            self.mark(&absent_l);
+                            self.call("q_none");
+                            self.mark(&done_l);
+                        } else if matches!(arg.kind, Kind::List { .. }) {
                             emit_print_literal(
                                 self, arg, frame, ctx, aliases)?;
                         } else {
@@ -3296,7 +3341,7 @@ impl Asm {
                         // valor o none (0): el paso siguiente del
                         // camino dispara su guarda si la clave falta
                         let kt = idx.ty();
-                        self.emit_map_get(idx, &kt, aliases)?;
+                        self.emit_map_get(idx, &kt, aliases, false)?;
                     } else {
                         self.push_rax(); // contenedor
                         self.emit(idx, frame, ctx, aliases)?;

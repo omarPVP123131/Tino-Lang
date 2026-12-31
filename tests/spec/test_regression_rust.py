@@ -827,6 +827,38 @@ class TestNumericFormT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+
+class TestMapPresenceT0027(RustBase):
+    """T-0027 (fase honesta): print(m[k]) directo distingue el valor
+    0 presente de la clave ausente porque la lectura lleva la
+    presencia explicita; el valor guardado en una variable opcional
+    sigue pendiente de los tags por tipo."""
+
+    CASES = {
+        "cero_presente_y_ausente": (
+            "main(): none\n"
+            "    m: [Text: Int] = [\"a\": 0, \"b\": 2]\n"
+            "    print(m[\"a\"])\n"
+            "    print(m[\"b\"])\n"
+            "    print(m[\"zz\"])\n"
+            "    print(m)\n"
+        ),
+        "falso_presente": (
+            "main(): none\n"
+            "    b: [Text: Bool] = [\"a\": false]\n"
+            "    print(b[\"a\"])\n"
+            "    print(b[\"zz\"])\n"
+        ),
+    }
+
+    def test_map_presence_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 
