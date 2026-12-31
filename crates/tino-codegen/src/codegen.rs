@@ -214,8 +214,8 @@ struct Asm {
     mixscalar_printers: Vec<(String, String, Ty)>,
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
-    /// setters de mapas: (etiqueta, tipo clave, nodo de referencia)
-    map_setters: Vec<(String, Ty, *const tino_syntax::parser::Node)>,
+    /// setters de mapas: (etiqueta, tipo clave, valor pareado, nodo)
+    map_setters: Vec<(String, Ty, bool, *const tino_syntax::parser::Node)>,
     /// impresoras de `T or none`: (etiqueta, tipo no-none)
     opt_printers: Vec<(String, Ty)>,
 }
@@ -1443,6 +1443,7 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
 fn register_map_setter(
     a: &mut Asm,
     kt: &Ty,
+    paired_v: bool,
     e: &Node,
     aliases: &Aliases,
 ) -> Result<String, StaticError> {
@@ -1453,9 +1454,14 @@ fn register_map_setter(
             "map keys without a static shape are not compiled yet",
         ));
     }
-    let name = format!("q_mapset_{}", list_tag(kt, aliases));
-    if !a.map_setters.iter().any(|(n, _, _)| *n == name) {
-        a.map_setters.push((name.clone(), kt.clone(), e as *const Node));
+    let name = if paired_v {
+        format!("q_mapset_{}rp", list_tag(kt, aliases))
+    } else {
+        format!("q_mapset_{}", list_tag(kt, aliases))
+    };
+    if !a.map_setters.iter().any(|(n, _, _, _)| *n == name) {
+        a.map_setters
+            .push((name.clone(), kt.clone(), paired_v, e as *const Node));
     }
     Ok(name)
 }
@@ -1490,6 +1496,7 @@ impl Asm {
         &mut self,
         e: &Node,
         kt: &Ty,
+        paired_v: bool,
         aliases: &Aliases,
         track_present: bool,
     ) -> Result<(), StaticError> {
@@ -1516,9 +1523,16 @@ impl Asm {
         self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
         self.b.extend(&[0x48, 0x3B, 0x44, 0x24, 0x08]); // cmp rax, [rsp+8] = n
         self.jcc(3, &miss_l); // jae: clave ausente
-        // clave_i = [mapa + 24 + 16*i] en rax; rcx = clave buscada
+        // clave_i = [mapa + 24 + paso*i] en rax; rcx = clave buscada
         self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        if paired_v {
+            self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+            self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+            self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+        } else {
+            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        }
         self.load_mem(Reg::Rcx, Reg::Rsp, 24); // mapa
         self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -1530,12 +1544,28 @@ impl Asm {
         self.b.extend(&[0x48, 0xFF, 0x04, 0x24]); // inc qword [rsp]
         self.jmp(&loop_l);
         self.mark(&found_l);
-        // rax = [mapa + 32 + 16*i]
+        // rax = [mapa + 32 + paso*i]
         self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        if paired_v {
+            self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+            self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+            self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+        } else {
+            self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        }
         self.load_mem(Reg::Rcx, Reg::Rsp, 24); // mapa
         self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
         self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
+        if paired_v {
+            // tag de forma del valor en [rax+8]: rcx (o r8 si rcx
+            // lleva la presencia para el consumidor directo)
+            if track_present {
+                self.b.extend(&[0x4C, 0x8B, 0x40, 0x08]); // mov r8,[rax+8]
+            } else {
+                self.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx,[rax+8]
+            }
+        }
         self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax] = valor
         if track_present {
             // T-0027: la presencia viaja en rcx para el consumidor
@@ -1547,7 +1577,14 @@ impl Asm {
         self.mark(&miss_l);
         self.b.extend(&[0x31, 0xC0]); // xor eax, eax = none
         if track_present {
-            self.b.extend(&[0xB9, 0x00, 0x00, 0x00, 0x00]); // mov ecx, 0
+            self.b.extend(&[0xB9, 0x00, 0x00, 0x00, 0x00]); // mov ecx, 0 (presencia)
+            if paired_v {
+                self.b.extend(&[0x41, 0xB8, 0x02, 0x00, 0x00, 0x00]); // mov r8d, 2 (ausente)
+            }
+        } else if paired_v {
+            // ausente: tag 2 (la fase 2 de T-0027 separara la
+            // presencia; hoy el consumidor Real-or-none lo lee none)
+            self.b.extend(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
         }
         self.mark(&done_l);
         self.b.extend(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
@@ -1558,10 +1595,11 @@ impl Asm {
     fn register_map_setter(
         &mut self,
         kt: &Ty,
+        paired_v: bool,
         e: &Node,
         aliases: &Aliases,
     ) -> Result<String, StaticError> {
-        register_map_setter(self, kt, e, aliases)
+        register_map_setter(self, kt, paired_v, e, aliases)
     }
 }
 
@@ -1584,6 +1622,8 @@ fn emit_opt_printer(a: &mut Asm, name: &str, t: &Ty, aliases: &Aliases) {
 }
 
 fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases) {
+    // valor Real exacto: entradas pareadas (clave, payload, tag)
+    let paired_v = is_exact_real(vt, aliases);
     a.mark(name);
     a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
     a.b.push(0x53); // push rbx
@@ -1610,7 +1650,14 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
     a.mark(&sin_sep);
     // rdi = [rbx + 24 + 16*i] (clave)
     a.b.extend(&[0x4C, 0x89, 0xE8]); // mov rax, r13
-    a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    }
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
     a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
@@ -1622,12 +1669,34 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
     emit_write_byte(a);
     // rdi = [rbx + 32 + 16*i] (valor)
     a.b.extend(&[0x4C, 0x89, 0xE8]); // mov rax, r13
-    a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    }
     a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
-    a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
-    let pv = q_printer_nested(vt, aliases);
-    a.call(&pv);
+    if paired_v {
+        // tag en [rax+8]: entero -> q_int, flotante -> q_real_f
+        a.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, [rax+8] = tag
+        a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax] = payload
+        a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        let lp_int = a.label();
+        let lp_fin = a.label();
+        a.jcc(4, &lp_int); // je: forma entera
+        a.call("q_real_f");
+        a.jmp(&lp_fin);
+        a.mark(&lp_int);
+        a.call("q_int");
+        a.mark(&lp_fin);
+    } else {
+        a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+        let pv = q_printer_nested(vt, aliases);
+        a.call(&pv);
+    }
     a.b.extend(&[0x49, 0xFF, 0xC5]); // inc r13
     a.b.extend(&[0x49, 0xFF, 0xCC]); // dec r12
     a.jmp(&loop_l);
@@ -1647,7 +1716,18 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
 /// ([0] = nuevo) para que cualquier puntero guardado siga vigente.
 /// El estado vive en slots de pila: [rsp]=mapa [rsp+8]=clave
 /// [rsp+16]=valor [rsp+24]=n [rsp+32]=i (luego: capacidad nueva).
-fn emit_map_setter(a: &mut Asm, name: &str, kt: &Ty, e: &Node, aliases: &Aliases) {
+fn emit_map_setter(
+    a: &mut Asm,
+    name: &str,
+    kt: &Ty,
+    paired_v: bool,
+    e: &Node,
+    aliases: &Aliases,
+) {
+    // Entrada pareada (valor Real exacto): (clave, payload, tag),
+    // paso 24; el tag llega en rcx. Pila (48 B): [rsp]=mapa
+    // [rsp+8]=clave [rsp+16]=valor [rsp+24]=tag [rsp+32]=n
+    // [rsp+40]=i (luego: capacidad nueva).
     let sk = eq_shape(kt, aliases, 0);
     let loop_l = a.label();
     let found_l = a.label();
@@ -1659,22 +1739,32 @@ fn emit_map_setter(a: &mut Asm, name: &str, kt: &Ty, e: &Node, aliases: &Aliases
     let done_l = a.label();
     a.mark(name);
     a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
-    a.b.extend(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
+    a.b.extend(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48
     a.b.extend(&[0x48, 0x89, 0x3C, 0x24]); // mov [rsp], rdi
     a.b.extend(&[0x48, 0x89, 0x74, 0x24, 0x08]); // mov [rsp+8], rsi
     a.b.extend(&[0x48, 0x89, 0x54, 0x24, 0x10]); // mov [rsp+16], rdx
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0x4C, 0x24, 0x18]); // mov [rsp+24], rcx = tag
+    }
     a.b.extend(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] = mapa
     a.b.extend(&[0x48, 0x8B, 0x40, 0x10]); // mov rax, [rax+16] = n
-    a.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x18]); // mov [rsp+24], rax = n
+    a.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+32], rax = n
     a.b.extend(&[0x48, 0x31, 0xC0]); // xor eax, eax
-    a.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x20]); // mov [rsp+32], rax = i=0
+    a.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x28]); // mov [rsp+40], rax = i=0
     a.mark(&loop_l);
-    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32] = i
-    a.b.extend(&[0x48, 0x3B, 0x44, 0x24, 0x18]); // cmp rax, [rsp+24] = n
+    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x28]); // mov rax, [rsp+40] = i
+    a.b.extend(&[0x48, 0x3B, 0x44, 0x24, 0x20]); // cmp rax, [rsp+32] = n
     a.jcc(3, &grow_l); // jae
-    // rax = [mapa + 24 + 16*i] (clave existente)
-    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32]
-    a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    // rax = [mapa + 24 + paso*i] (clave existente)
+    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x28]); // mov rax, [rsp+40]
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    }
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp] = mapa
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -1683,44 +1773,66 @@ fn emit_map_setter(a: &mut Asm, name: &str, kt: &Ty, e: &Node, aliases: &Aliases
     let _ = a.emit_eq_shape(e, &sk, &sk);
     a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
     a.jcc(5, &found_l); // jne
-    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x20]); // inc qword [rsp+32]
+    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x28]); // inc qword [rsp+40]
     a.jmp(&loop_l);
     a.mark(&found_l);
-    // [mapa + 32 + 16*i] = valor
-    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32]
-    a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    // [mapa + 32 + paso*i] = valor (, [..+40] = tag)
+    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x28]); // mov rax, [rsp+40]
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    }
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp]
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x10]); // mov rcx, [rsp+16] = valor
     a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+    if paired_v {
+        a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = tag
+        a.b.extend(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
+    }
     a.b.extend(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] = mapa
     a.jmp(&done_l);
     a.mark(&grow_l);
     // capacidad = [mapa+8]; si capacidad > n, cabe
     a.b.extend(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] = mapa
     a.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, [rax+8] = cap
-    a.b.extend(&[0x48, 0x3B, 0x4C, 0x24, 0x18]); // cmp rcx, [rsp+24] = n
+    a.b.extend(&[0x48, 0x3B, 0x4C, 0x24, 0x20]); // cmp rcx, [rsp+32] = n
     a.jcc(5, &append_l); // jne: cap > n cabe (append)
     a.jmp(&realloc_l);
     a.mark(&append_l);
-    // dir = mapa + 16*n; [dir+24] = clave; [dir+32] = valor; n++
-    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x18]); // mov rax, [rsp+24] = n
-    a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    // dir = mapa + paso*n; [dir+24] = clave; [dir+32] = valor; n++
+    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32] = n
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+        a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+    }
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp]
     a.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // mov rcx, [rsp+8] = clave
     a.b.extend(&[0x48, 0x89, 0x48, 0x18]); // mov [rax+24], rcx
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x10]); // mov rcx, [rsp+16] = valor
     a.b.extend(&[0x48, 0x89, 0x48, 0x20]); // mov [rax+32], rcx
-    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x18]); // inc qword [rsp+24]
-    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x18]); // mov rax, [rsp+24] = n+1
+    if paired_v {
+        a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = tag
+        a.b.extend(&[0x48, 0x89, 0x48, 0x28]); // mov [rax+40], rcx
+    }
+    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x20]); // inc qword [rsp+32]
+    a.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32] = n+1
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp] = mapa
     a.b.extend(&[0x48, 0x89, 0x41, 0x10]); // mov [rcx+16], rax
     a.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx = mapa
     a.jmp(&done_l);
     a.mark(&realloc_l);
-    // newcap = max(1, 2*cap) -> [rsp+32]
+    // newcap = max(1, 2*cap) -> [rsp+40]
     a.b.extend(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp] = mapa
     a.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, [rax+8] = cap
     a.b.extend(&[0x48, 0x01, 0xC9]); // add rcx, rcx
@@ -1730,10 +1842,15 @@ fn emit_map_setter(a: &mut Asm, name: &str, kt: &Ty, e: &Node, aliases: &Aliases
     a.mark(&set1_l);
     a.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
     a.mark(&nc_ok);
-    a.b.extend(&[0x48, 0x89, 0x4C, 0x24, 0x20]); // mov [rsp+32], rcx = newcap
-    // bytes = 24 + 16*newcap -> rdx; alloc dinamico (rax = ndst)
+    a.b.extend(&[0x48, 0x89, 0x4C, 0x24, 0x28]); // mov [rsp+40], rcx = newcap
+    // bytes = 24 + paso*newcap -> rdx; alloc dinamico (rax = ndst)
     a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
-    a.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*newcap)
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (8*newcap)
+        a.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax (24*newcap)
+    }
     a.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
     a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
     a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
@@ -1745,34 +1862,50 @@ fn emit_map_setter(a: &mut Asm, name: &str, kt: &Ty, e: &Node, aliases: &Aliases
     // [rax] = rax (vigente); [rax+8] = newcap; [rax+16] = n
     a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
     a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
-    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32]
+    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x28]); // mov rcx, [rsp+40]
     a.b.extend(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
-    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = n
+    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32] = n
     a.b.extend(&[0x48, 0x89, 0x48, 0x10]); // mov [rax+16], rcx
-    // copiar pares: rep movsb (rdi=ndst+24, rsi=mapa+24, rcx=16*n)
+    // copiar pares: rep movsb (rdi=ndst+24, rsi=mapa+24, rcx=paso*n)
     a.b.extend(&[0x48, 0x8D, 0x78, 0x18]); // lea rdi, [rax+24]
     a.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x00]); // mov rsi, [rsp] = mapa
     a.b.extend(&[0x48, 0x83, 0xC6, 0x18]); // add rsi, 24
-    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = n
-    a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32] = n
+    a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4 (16*n)
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+        a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3 (8*n)
+        a.b.extend(&[0x48, 0x01, 0xD1]); // add rcx, rdx (24*n)
+    }
     a.b.extend(&[0xF3, 0xA4]); // rep movsb
-    // append en ndst: rcx = ndst + 16*n; [rcx+24]=clave [rcx+32]=valor
-    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24] = n
-    a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+    // append en ndst: rcx = ndst + paso*n; pares en +24/+32 (+40 tag)
+    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32] = n
+    if paired_v {
+        a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+        a.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        a.b.extend(&[0x48, 0x01, 0xD1]); // add rcx, rdx (24*n)
+    } else {
+        a.b.extend(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+    }
     a.b.extend(&[0x48, 0x01, 0xC1]); // add rcx, rax (ndst)
     a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x08]); // mov rdx, [rsp+8] = clave
     a.b.extend(&[0x48, 0x89, 0x51, 0x18]); // mov [rcx+24], rdx
     a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x10]); // mov rdx, [rsp+16] = valor
     a.b.extend(&[0x48, 0x89, 0x51, 0x20]); // mov [rcx+32], rdx
+    if paired_v {
+        a.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x18]); // mov rdx, [rsp+24] = tag
+        a.b.extend(&[0x48, 0x89, 0x51, 0x28]); // mov [rcx+40], rdx
+    }
     // n++ -> [rax+16] (rax sigue siendo ndst)
-    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x18]); // inc qword [rsp+24]
-    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // mov rcx, [rsp+24]
+    a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x20]); // inc qword [rsp+32]
+    a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+32]
     a.b.extend(&[0x48, 0x89, 0x48, 0x10]); // mov [rax+16], rcx
     // reenvio: viejo[0] = ndst (rax)
     a.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x00]); // mov rcx, [rsp] = mapa viejo
     a.b.extend(&[0x48, 0x89, 0x01]); // mov [rcx], rax
     a.mark(&done_l);
-    a.b.extend(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
+    a.b.extend(&[0x48, 0x83, 0xC4, 0x30]); // add rsp, 48
     a.b.push(0xC3); // ret
 }
 
@@ -1806,10 +1939,16 @@ fn emit_print_literal(
             if let Some(toff) = tagged_real(el, frame, aliases) {
                 let int_l = a.label();
                 let done_l = a.label();
+                let none_l = a.label();
                 a.load_rbp(toff, Reg::Rcx);
+                a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
+                a.jcc(4, &none_l);
                 a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                 a.jcc(4, &int_l); // je: forma entera (tag)
                 a.call("q_real_f");
+                a.jmp(&done_l);
+                a.mark(&none_l);
+                a.call("q_none");
                 a.jmp(&done_l);
                 a.mark(&int_l);
                 a.call("q_int");
@@ -2265,8 +2404,15 @@ pub fn compile(
     // ---- setters de mapas ----
     let mut si = 0;
     while si < a.map_setters.len() {
-        let (sname, skt, snode) = a.map_setters[si].clone();
-        emit_map_setter(&mut a, &sname, &skt, unsafe { &*snode }, aliases);
+        let (sname, skt, spaired, snode) = a.map_setters[si].clone();
+        emit_map_setter(
+            &mut a,
+            &sname,
+            &skt,
+            spaired,
+            unsafe { &*snode },
+            aliases,
+        );
         si += 1;
     }
 
@@ -2715,8 +2861,20 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
         }
         Kind::Assign { name, path, init } => {
             bind_expr(init, b);
-            if path.is_empty() && b.lookup(name).is_none() {
+            // `y = expr` sin declaracion previa declara (Assign sin
+            // camino): si el valor es Real lleva tag como VarDecl
+            let declares = path.is_empty() && b.lookup(name).is_none();
+            if declares {
                 b.alloc(name);
+                if is_real_ty(&init.ty(), &b.aliases) {
+                    if let Some(Binding::Slot(off)) = b.lookup(name) {
+                        let tag_binding =
+                            b.alloc(&format!("\0tag\0{name}"));
+                        if let Binding::Slot(toff) = tag_binding {
+                            b.tag_slots.insert(off, toff);
+                        }
+                    }
+                }
             }
             st.slot.set(match b.lookup(name) {
                 Some(Binding::Slot(off)) => off,
@@ -2996,11 +3154,19 @@ impl Asm {
                         "or with a none fallback (maps) is not compiled yet",
                     ));
                 }
-                self.emit(a, frame, ctx, aliases)?;
-                self.emit(b, frame, ctx, aliases)?;
-                self.pop_rcx(); // b
-                self.pop_rax(); // a
-                self.binop(e, op, a, b, frame, ctx, aliases)?;
+                if (op == "==" || op == "<>")
+                    && (is_real_or_none_ty(&a.ty(), aliases)
+                        || is_real_or_none_ty(&b.ty(), aliases))
+                {
+                    // sin return: el envoltorio empuja el rax final
+                    self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
+                } else {
+                    self.emit(a, frame, ctx, aliases)?;
+                    self.emit(b, frame, ctx, aliases)?;
+                    self.pop_rcx(); // b
+                    self.pop_rax(); // a
+                    self.binop(e, op, a, b, frame, ctx, aliases)?;
+                }
             }
             Kind::Un { a } => {
                 self.emit(a, frame, ctx, aliases)?;
@@ -3135,7 +3301,13 @@ impl Asm {
                         Ty::Map(k, ..) => (*k).clone(),
                         _ => unreachable!(),
                     };
-                    self.emit_map_get(e, &kt, aliases, false)?;
+                    self.emit_map_get(
+                        e,
+                        &kt,
+                        map_paired(&a.ty(), aliases),
+                        aliases,
+                        false,
+                    )?;
                 } else {
                 // el fallo: mensaje estatico si la lista es un literal
                 // (largo conocido); si no, helper con el largo real.
@@ -3294,9 +3466,14 @@ impl Asm {
                         .map(|(k, _)| k.ty())
                         .unwrap_or_else(|| Ty::Base("Int".into())),
                 };
-                let setter = self.register_map_setter(&kt, e, aliases)?;
+                let paired_v = map_paired(&e.ty(), aliases);
+                let setter =
+                    self.register_map_setter(&kt, paired_v, e, aliases)?;
                 let npair = pairs.len() as i64;
-                heap_alloc(self, 24 + 16 * npair);
+                heap_alloc(
+                    self,
+                    24 + (if paired_v { 24 } else { 16 }) * npair,
+                );
                 // [rax] = rax (vigente); [rax+8] = capacidad = npair;
                 // [rax+16] = 0 (largo)
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
@@ -3312,13 +3489,28 @@ impl Asm {
                         self.b.extend(&[0x50]); // push clave
                         self.emit(v, frame, ctx, aliases)?;
                         self.pop_rax();
-                        self.b.extend(&[0x50]); // push valor: [val][key][dst]
-                        self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // mov rdx,[rsp]
-                        self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x08]); // rsi,[rsp+8]
-                        self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x10]); // rdi,[rsp+16]
-                        self.call(&setter);
-                        self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x10]); // [rsp+16]=rax
-                        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+                        if paired_v {
+                            // tag en rcx (emit_tag_for no depende del
+                            // destino, que vive en la pila)
+                            self.emit_tag_for(v, frame, aliases);
+                            self.b.extend(&[0x51]); // push tag
+                            self.b.extend(&[0x50]); // push valor: [val][tag][key][dst]
+                            self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // rdx,[rsp]
+                            self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // rcx,[rsp+8]
+                            self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x10]); // rsi,[rsp+16]
+                            self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x18]); // rdi,[rsp+24]
+                            self.call(&setter);
+                            self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x18]); // [rsp+24]=rax
+                            self.b.extend(&[0x48, 0x83, 0xC4, 0x18]); // add rsp, 24 (queda dst)
+                        } else {
+                            self.b.extend(&[0x50]); // push valor: [val][key][dst]
+                            self.b.extend(&[0x48, 0x8B, 0x14, 0x24]); // mov rdx,[rsp]
+                            self.b.extend(&[0x48, 0x8B, 0x74, 0x24, 0x08]); // rsi,[rsp+8]
+                            self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x10]); // rdi,[rsp+16]
+                            self.call(&setter);
+                            self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x10]); // [rsp+16]=rax
+                            self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+                        }
                     }
                     self.b.extend(&[0x58]); // pop rax = dst
                 }
@@ -3359,15 +3551,35 @@ impl Asm {
                             self.emit(idx, frame, ctx, aliases)?;
                             self.pop_rcx(); // clave
                             self.pop_rax(); // mapa
-                            self.emit_map_get(arg, &kt, aliases, true)?;
+                            self.emit_map_get(
+                                arg,
+                                &kt,
+                                is_exact_real(&vt, aliases),
+                                aliases,
+                                true,
+                            )?;
                             let absent_l = self.label();
                             let done_l = self.label();
                             self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                             self.jcc(4, &absent_l); // je: clave ausente
                             self.b.extend(&[0x48, 0x89, 0xC7]); // mov rdi, rax
                             register_print_ty(self, &vt, aliases);
-                            let pr = q_printer_for(&vt, aliases);
-                            self.call(&pr);
+                            if is_exact_real(&vt, aliases) {
+                                // valor pareado: el tag viaja en r8
+                                // (rcx lleva la presencia)
+                                let int_l = self.label();
+                                let fin_l = self.label();
+                                self.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+                                self.jcc(4, &int_l); // je: forma entera
+                                self.call("q_real_f");
+                                self.jmp(&fin_l);
+                                self.mark(&int_l);
+                                self.call("q_int");
+                                self.mark(&fin_l);
+                            } else {
+                                let pr = q_printer_for(&vt, aliases);
+                                self.call(&pr);
+                            }
                             self.jmp(&done_l);
                             self.mark(&absent_l);
                             self.call("q_none");
@@ -3384,9 +3596,15 @@ impl Asm {
                             if call_ret_tag {
                                 let int_l = self.label();
                                 let done_l = self.label();
+                                let none_l = self.label();
+                                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
+                                self.jcc(4, &none_l);
                                 self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                                 self.jcc(4, &int_l); // je: forma entera (tag)
                                 self.call("q_real_f");
+                                self.jmp(&done_l);
+                                self.mark(&none_l);
+                                self.call("q_none");
                                 self.jmp(&done_l);
                                 self.mark(&int_l);
                                 self.call("q_int");
@@ -3396,10 +3614,16 @@ impl Asm {
                             {
                                 let int_l = self.label();
                                 let done_l = self.label();
+                                let none_l = self.label();
                                 self.load_rbp(toff, Reg::Rcx);
+                                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2 = ausente
+                                self.jcc(4, &none_l);
                                 self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
                                 self.jcc(4, &int_l); // je: forma entera (tag)
                                 self.call("q_real_f");
+                                self.jmp(&done_l);
+                                self.mark(&none_l);
+                                self.call("q_none");
                                 self.jmp(&done_l);
                                 self.mark(&int_l);
                                 self.call("q_int");
@@ -3762,7 +3986,13 @@ impl Asm {
                         // valor o none (0): el paso siguiente del
                         // camino dispara su guarda si la clave falta
                         let kt = idx.ty();
-                        self.emit_map_get(idx, &kt, aliases, false)?;
+                        self.emit_map_get(
+                            idx,
+                            &kt,
+                            paired.get(),
+                            aliases,
+                            false,
+                        )?;
                     } else {
                         self.push_rax(); // contenedor
                         self.emit(idx, frame, ctx, aliases)?;
@@ -3938,7 +4168,9 @@ impl Asm {
             }
             Ty::Map(kty, vty, ..) => {
                 // [next][cap][n][k0][v0]...: copia profunda como en
-                // listas, con paso de 16 por par y capacidad = largo.
+                // listas, con paso de 16 por par (24 si el valor va
+                // pareado) y capacidad = largo.
+                let paired_v = is_exact_real(vty.as_ref(), aliases);
                 self.emit_resolve_map(Reg::Rax); // origen vigente
                 // ---- salvar r12-r15 (los usa el bucle) ----
                 self.b.push(0x41); self.b.push(0x54); // push r12
@@ -3948,8 +4180,13 @@ impl Asm {
                 self.b.extend(&[0x50]); // push origen
                 self.b.extend(&[0x48, 0x8B, 0x40, 0x10]); // mov rax,[rax+16] = n
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
-                // bytes = 24 + 16*n
-                self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+                // bytes = 24 + paso*n
+                self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
+                if paired_v {
+                    self.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3 (8*n)
+                    self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax (24*n)
+                }
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
@@ -3974,7 +4211,15 @@ impl Asm {
                 // direccion de celda en r8/r9: reg*16 + base + disp
                 let celda = |a: &mut Asm, dir_reg: &[u8], base: &[u8], disp: u8| {
                     a.b.extend(dir_reg); // mov r?, r12
-                    a.b.extend(&[0x49, 0xC1, 0xE0 | (dir_reg[2] & 0x07), 0x04]); // shl r?, 4
+                    if paired_v {
+                        // r? = 24*i (16i + 8i, rax de scratch)
+                        a.b.extend(&[0x4C, 0x89, 0xC0 | (dir_reg[2] & 0x07)]); // mov rax, r?
+                        a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+                        a.b.extend(&[0x49, 0xC1, 0xE0 | (dir_reg[2] & 0x07), 0x04]); // shl r?, 4
+                        a.b.extend(&[0x49, 0x01, 0xC0 | (dir_reg[2] & 0x07)]); // add r?, rax
+                    } else {
+                        a.b.extend(&[0x49, 0xC1, 0xE0 | (dir_reg[2] & 0x07), 0x04]); // shl r?, 4
+                    }
                     a.b.extend(base); // add r?, r14/r15
                     a.b.extend(&[0x49, 0x83, 0xC0 | (dir_reg[2] & 0x07), disp]);
                 };
@@ -4001,6 +4246,23 @@ impl Asm {
                         &[0x4D, 0x89, 0xE1], // mov r9, r12
                         &[0x4D, 0x01, 0xF9], // add r9, r15
                         disp,
+                    );
+                    self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                }
+                if paired_v {
+                    // tag del valor: [origen+40+paso*i] -> [dst+40+paso*i]
+                    celda(
+                        self,
+                        &[0x4D, 0x89, 0xE0], // mov r8, r12
+                        &[0x4D, 0x01, 0xF0], // add r8, r14
+                        40,
+                    );
+                    self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
+                    celda(
+                        self,
+                        &[0x4D, 0x89, 0xE1], // mov r9, r12
+                        &[0x4D, 0x01, 0xF9], // add r9, r15
+                        40,
                     );
                     self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 }
@@ -4080,7 +4342,24 @@ impl Asm {
                     // m[clave] = valor: valor, luego contenedor, luego
                     // clave (RFC 0004, 5) y entra por q_mapset (sin
                     // direccion estable); el mapa puede realojarse.
-                    self.emit(init, frame, ctx, aliases)?; // valor en pila
+                    // Con valor Real exacto el tag se captura tras
+                    // emitir el valor (el camino pisa rcx).
+                    let paired_step = matches!(
+                        &path[path.len() - 1],
+                        tino_syntax::parser::TargetStep::Index {
+                            paired,
+                            ..
+                        } if paired.get()
+                    );
+                    if paired_step {
+                        self.emit(init, frame, ctx, aliases)?;
+                        self.pop_rax();
+                        self.emit_tag_for(init, frame, aliases); // rcx = tag
+                        self.b.extend(&[0x51]); // push tag
+                        self.b.extend(&[0x50]); // push valor: [val][tag]
+                    } else {
+                        self.emit(init, frame, ctx, aliases)?;
+                    } // valor en pila
                     let off = st.slot.get();
                     if off == -1 {
                         return Err(internal("slot de camino sin asignar"));
@@ -4093,8 +4372,12 @@ impl Asm {
                         }
                         _ => unreachable!(),
                     };
-                    let setter =
-                        self.register_map_setter(&kt, &idx_node, aliases)?;
+                    let setter = self.register_map_setter(
+                        &kt,
+                        paired_step,
+                        &idx_node,
+                        aliases,
+                    )?;
                     self.b.extend(&[0x50]); // push mapa: [mapa][valor]
                     self.emit(&idx_node, frame, ctx, aliases)?; // [clave][mapa][valor]
                     if is_aggregate(&init.ty(), aliases)
@@ -4104,12 +4387,20 @@ impl Asm {
                         self.emit_copy(&init.ty(), frame, ctx, aliases)?;
                         self.b.extend(&[0x48, 0x89, 0x44, 0x24, 0x10]); // [rsp+16]=rax
                     }
-                    // rdi = mapa, rsi = clave, rdx = valor
+                    // rdi = mapa, rsi = clave, rdx = valor (, rcx = tag)
                     self.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x08]); // rdi,[rsp+8]
                     self.b.extend(&[0x48, 0x8B, 0x34, 0x24]); // mov rsi,[rsp]
                     self.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x10]); // rdx,[rsp+16]
+                    if paired_step {
+                        self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x18]); // rcx,[rsp+24]
+                    }
                     self.call(&setter);
-                    self.b.extend(&[0x48, 0x83, 0xC4, 0x18]); // add rsp, 24
+                    self.b.extend(&[
+                        0x48,
+                        0x83,
+                        0xC4,
+                        if paired_step { 0x20 } else { 0x18 },
+                    ]); // add rsp, 24|32
                     if want_value {
                         self.mov_rax_imm32(0);
                         self.push_rax();
@@ -4225,10 +4516,18 @@ impl Asm {
                 let paired_each = list_paired(&seq.ty(), aliases);
                 let es_mapa =
                     matches!(resolve(&seq.ty(), aliases), Ty::Map(..));
+                let paired_map = map_paired(&seq.ty(), aliases);
                 if es_mapa {
                     self.emit_resolve_map(Reg::Rax);
                     self.b.extend(&[0x48, 0x8B, 0x50, 0x10]); // mov rdx,[rax+16]
-                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+                    if paired_map {
+                        self.b.extend(&[0x48, 0x89, 0xD1]); // mov rcx, rdx (= n)
+                        self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3 (8*n)
+                        self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4 (16*n)
+                        self.b.extend(&[0x48, 0x01, 0xD2]); // add rdx, rcx (24*n)
+                    } else {
+                        self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+                    }
                     self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax
                     self.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
                     self.store_rbp(frame.lp2, Reg::Rdx);
@@ -4263,7 +4562,13 @@ impl Asm {
                 }
                 self.b.extend(&[0x48, 0x83, 0x45]); // add qword [rbp+d8], paso
                 self.b.push(frame.lp1 as u8);
-                self.b.push(if es_mapa || paired_each { 0x10 } else { 0x08 });
+                self.b.push(if paired_map {
+                    0x18
+                } else if es_mapa || paired_each {
+                    0x10
+                } else {
+                    0x08
+                });
                 let save = std::mem::take(&mut ctx.loops);
                 ctx.loops.push((l_done.clone(), l_top.clone()));
                 self.emit_block(body, frame, false, ctx, aliases)?;
@@ -4408,6 +4713,125 @@ impl Asm {
     /// Despacha por la forma borrada de ambos tipos (eq_shape):
     /// Text/Bytes por contenido (r_eq_bytes), structs campo a campo
     /// y listas elemento a elemento, recursivo.
+    /// Igualdad escalar con presencia dinamica: un operando
+    /// `Real or none` ausente (tag 2) solo es igual a otro
+    /// ausente; con ambos presentes manda la comparacion
+    /// numerica habitual de `binop`. El literal `none` cuenta
+    /// como ausente estatico (tag 2).
+    fn emit_eq_presence(
+        &mut self,
+        e: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        for n in [a, b] {
+            // emit() deja el payload empujado; aqui va el tag
+            self.emit(n, frame, ctx, aliases)?;
+            if matches!(&n.kind, Kind::Lit(Lit::None_)) {
+                // none estatico: presente = ausente (tag 2)
+                self.b.extend(&[0x48, 0xC7, 0xC1, 0x02, 0x00, 0x00, 0x00]); // mov rcx, 2
+            } else if !ctx.in_pred && presence_tagged_reg(n, frame, aliases) {
+                // rcx ya lleva el tag (convencion rcx_tagged)
+            } else {
+                // sin tag dinamico: presente por construccion
+                self.b.extend(&[0x48, 0x31, 0xC9]); // xor ecx, ecx
+            }
+            self.b.push(0x51); // push rcx = tag
+        }
+        self.pop_reg(Reg::R8); // tag b
+        self.pop_rcx(); // payload b
+        self.pop_reg(Reg::R9); // tag a
+        self.pop_rax(); // payload a
+        let a_present = self.label();
+        let both_present = self.label();
+        let unequal = self.label();
+        let apply_l = self.label();
+        let done = self.label();
+        self.b.extend(&[0x49, 0x83, 0xF9, 0x02]); // cmp r9, 2
+        self.jcc(5, &a_present); // jne: a presente
+        self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+        self.jcc(5, &unequal); // jne: b presente, a no -> distintos
+        self.mov_rax_imm32(1); // ambos ausentes: iguales
+        self.jmp(&apply_l);
+        self.mark(&a_present);
+        self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+        self.jcc(4, &unequal); // je: b ausente, a presente -> distintos
+        self.jmp(&both_present);
+        self.mark(&unequal);
+        self.mov_rax_imm32(0);
+        self.mark(&apply_l);
+        if op == "<>" {
+            self.b.extend(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+        }
+        self.jmp(&done);
+        self.mark(&both_present);
+        // rax = a, rcx = b. Si un lado es lectura indexada
+        // pareada, su forma manda por tag (r9/r8), no por rango:
+        // la heuristica de rango confundiria el entero crudo
+        // 9007199254740993 con bits f64. El resto delega.
+        let a_idx = presence_tagged_reg(a, frame, aliases)
+            && matches!(&a.kind, Kind::Index { .. });
+        let b_idx = presence_tagged_reg(b, frame, aliases)
+            && matches!(&b.kind, Kind::Index { .. });
+        if a_idx || b_idx {
+            if a_idx {
+                let int_l = self.label();
+                let done_l = self.label();
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x00]); // cmp r9, 0
+                self.jcc(4, &int_l); // je: forma entera (tag)
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                self.jmp(&done_l);
+                self.mark(&int_l);
+                self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                self.mark(&done_l);
+            } else {
+                self.load_num_xmm0(a, frame, aliases);
+            }
+            if b_idx {
+                let int_l = self.label();
+                let done_l = self.label();
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x00]); // cmp r8, 0
+                self.jcc(4, &int_l); // je: forma entera (tag)
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                self.jmp(&done_l);
+                self.mark(&int_l);
+                self.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+                self.mark(&done_l);
+            } else {
+                self.load_num_xmm1(b, frame, aliases);
+            }
+            self.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+            let nan_l = self.label();
+            self.jcc(10, &nan_l); // jp: NaN nunca igual
+            self.setcc_al(if op == "<>" { 5 } else { 4 });
+            self.movzx_rax_al();
+            self.jmp(&done);
+            self.mark(&nan_l);
+            self.mov_rax_imm32(if op == "<>" { 1 } else { 0 });
+        } else if matches!(&a.kind, Kind::Lit(Lit::None_))
+            || matches!(&b.kind, Kind::Lit(Lit::None_))
+        {
+            // inalcanzable en runtime (el lado none siempre va
+            // ausente); binop daria rc2 en compilacion (p. ej.
+            // `z == none`), asi que no se delega
+            self.jmp(&done);
+        } else {
+            let (na, nb) =
+                (num_kind(&a.ty(), aliases), num_kind(&b.ty(), aliases));
+            if (na == 1 || nb == 1) && na != 2 && nb != 2 {
+                self.emit_float_cmp(op, a, b, frame, aliases);
+            } else {
+                self.binop(e, op, a, b, frame, ctx, aliases)?;
+            }
+        }
+        self.mark(&done);
+        Ok(())
+    }
+
     fn emit_eq_values(
         &mut self,
         e: &Node,
@@ -4431,37 +4855,38 @@ impl Asm {
         sa: &EqShape,
         sb: &EqShape,
     ) -> Result<(), StaticError> {
-        if sa != sb {
-            // Formas distintas conocidas: nunca iguales (como _eq).
-            // Forma dinamica en algun lado: sin tag en el valor no
-            // hay comparacion honesta; rc 2 en compilacion.
-            if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
-                return Err(unsupported(
-                    e,
-                    "equality of values without a static shape is not compiled yet",
-                ));
-            }
-            // Formas compatibles solo en Int~Real: compararlas como
-            // la forma fusionada (el espec iguala 1 con 1.0 dentro
-            // de listas/mapas/structs).
-            if let Some(m) = merge_numeric_shapes(sa, sb) {
-                return self.emit_eq_shape(e, &m, &m);
-            }
+        if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
+            // Sin forma estatica en un lado no hay comparacion
+            // honesta posible (sin tag en el valor): rc 2.
+            return Err(unsupported(
+                e,
+                "equality of values without a static shape is not compiled yet",
+            ));
+        }
+        if sa != sb && merge_numeric_shapes(sa, sb).is_none() {
+            // Formas incompatibles: nunca iguales (como _eq del
+            // espec). Las compatibles en Int~Real se comparan por
+            // pares, cada lado con su layout (plano o pareado).
             self.mov_rax_imm32(0);
             return Ok(());
         }
-        match sa {
+        match (sa, sb) {
             // Never no tiene valores: la rama es inalcanzable (el
             // bucle de la lista vacia ni siquiera entra).
-            EqShape::Never => {
+            (EqShape::Never, EqShape::Never) => {
                 self.mov_rax_imm32(1);
             }
-            EqShape::Int | EqShape::Bool | EqShape::Atom | EqShape::None => {
+            (EqShape::Int, EqShape::Int)
+            | (EqShape::Bool, EqShape::Bool)
+            | (EqShape::Atom, EqShape::Atom)
+            | (EqShape::None, EqShape::None) => {
                 self.cmp_rax_rcx();
                 self.setcc_al(4); // sete
                 self.movzx_rax_al();
             }
-            EqShape::Real => {
+            (EqShape::Real, EqShape::Real)
+            | (EqShape::Real, EqShape::Int)
+            | (EqShape::Int, EqShape::Real) => {
                 // Igualdad numerica: en cada lado, la forma entera
                 // cruda se convierte y los bits f64 van tal cual;
                 // NaN nunca es igual (como el espec).
@@ -4501,22 +4926,27 @@ impl Asm {
                 self.mov_rax_imm32(1);
                 self.mark(&done_l);
             }
-            EqShape::Text | EqShape::Bytes => {
+            (EqShape::Text, EqShape::Text)
+            | (EqShape::Bytes, EqShape::Bytes) => {
                 self.mov_rdi_rax();
                 self.b.extend(&[0x48, 0x89, 0xCE]); // mov rsi, rcx
                 self.call("r_eq_bytes");
             }
-            EqShape::Struct(_, fields) => {
+            (EqShape::Struct(na, fa), EqShape::Struct(nb, fb))
+                if na == nb =>
+            {
                 let false_l = self.label();
                 let end_l = self.label();
                 self.push_rax(); // a
                 self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
-                for (i, (_, fs)) in fields.iter().enumerate() {
+                for (i, ((_, fsa), (_, fsb))) in
+                    fa.iter().zip(fb.iter()).enumerate()
+                {
                     self.load_mem(Reg::Rax, Reg::Rsp, 8);
                     self.load_mem(Reg::Rax, Reg::Rax, (i * 8) as i32);
                     self.load_mem(Reg::Rcx, Reg::Rsp, 0);
                     self.load_mem(Reg::Rcx, Reg::Rcx, (i * 8) as i32);
-                    self.emit_eq_shape(e, fs, fs)?;
+                    self.emit_eq_shape(e, fsa, fsb)?;
                     self.test_rax();
                     self.jcc(4, &false_l); // je: campo distinto
                 }
@@ -4530,10 +4960,11 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
-            EqShape::List(elem) => {
-                // lista pareada [Real]: el paso es 16 y el payload va
-                // en +8 (la comparacion numerica sigue por rango aqui)
-                let paired = matches!(**elem, EqShape::Real);
+            (EqShape::List(ea, pa), EqShape::List(eb, pb)) => {
+                // cada lado con su paso: pareada [Real] exacta con
+                // paso 16 y payload en +8; plana con paso 8
+                let (ea, eb) = (ea.as_ref(), eb.as_ref());
+                let (pa, pb) = (*pa, *pb);
                 let false_l = self.label();
                 let true_l = self.label();
                 let end_l = self.label();
@@ -4556,25 +4987,25 @@ impl Asm {
                 self.jcc(3, &true_l); // jae: i >= len
                 self.load_mem(Reg::Rax, Reg::Rsp, 16);
                 self.load_mem(Reg::Rdx, Reg::Rsp, 0);
-                if paired {
+                if pa {
                     self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
                 } else {
                     self.add_ri32(Reg::Rdx, 1);
                     self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
                 }
                 self.add_rr(Reg::Rax, Reg::Rdx);
-                self.load_mem(Reg::Rax, Reg::Rax, if paired { 8 } else { 0 }); // elem a
+                self.load_mem(Reg::Rax, Reg::Rax, if pa { 8 } else { 0 }); // elem a
                 self.load_mem(Reg::Rcx, Reg::Rsp, 8);
                 self.load_mem(Reg::Rdx, Reg::Rsp, 0);
-                if paired {
+                if pb {
                     self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
                 } else {
                     self.add_ri32(Reg::Rdx, 1);
                     self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
                 }
                 self.add_rr(Reg::Rcx, Reg::Rdx);
-                self.load_mem(Reg::Rcx, Reg::Rcx, if paired { 8 } else { 0 }); // elem b
-                self.emit_eq_shape(e, elem, elem)?;
+                self.load_mem(Reg::Rcx, Reg::Rcx, if pb { 8 } else { 0 }); // elem b
+                self.emit_eq_shape(e, ea, eb)?;
                 self.test_rax();
                 self.jcc(4, &false_l); // je: elemento distinto
                 self.load_mem(Reg::Rax, Reg::Rsp, 0);
@@ -4594,7 +5025,14 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
-            EqShape::Map(ks, vs) => {
+            (EqShape::Map(ka, va, pva), EqShape::Map(kb, vb, pvb)) => {
+                let (ka, kb, va, vb) = (
+                    ka.as_ref(),
+                    kb.as_ref(),
+                    va.as_ref(),
+                    vb.as_ref(),
+                );
+                let (pva, pvb) = (*pva, *pvb);
                 // a y b en (rax, rcx): se resuelven los reenvios y se
                 // comparan largos y, para cada clave de a, el valor en
                 // b. Pila: [b][a], luego [i][b][a] y [j][ka][i][b][a].
@@ -4627,9 +5065,16 @@ impl Asm {
                 self.load_mem(Reg::Rcx, Reg::Rcx, 16); // n_b
                 self.cmp_rax_rcx();
                 self.jcc(3, &true3_l); // jae: i == n (todos casaron)
-                // ka = [a + 24 + 16*i] -> rax; push ka
+                // ka = [a + 24 + paso*i] -> rax; push ka
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-                self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                if pva {
+                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
+                } else {
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                }
                 self.load_mem(Reg::Rcx, Reg::Rsp, 16); // a
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
@@ -4643,36 +5088,57 @@ impl Asm {
                 self.load_mem(Reg::Rcx, Reg::Rcx, 16); // n_b
                 self.cmp_rax_rcx();
                 self.jcc(3, &false5_l); // jae: clave no encontrada
-                // kb = [b + 24 + 16*j] en rax; rcx = ka ([rsp+8])
+                // kb = [b + 24 + paso*j] en rax; rcx = ka ([rsp+8])
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // j
-                self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                if pvb {
+                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
+                } else {
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                }
                 self.load_mem(Reg::Rcx, Reg::Rsp, 24); // b
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                 self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ka
-                self.emit_eq_shape(e, ks, ks)?;
+                self.emit_eq_shape(e, ka, kb)?;
                 self.test_rax();
                 self.jcc(5, &found_j); // jne: claves iguales
                 self.b.extend(&[0x48, 0xFF, 0x04, 0x24]); // inc qword [rsp]
                 self.jmp(&loop_j);
                 self.mark(&found_j);
-                // vb -> rcx: [b + 32 + 16*j]
+                // vb -> rcx: [b + 32 + paso*j]
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // j
-                self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                if pvb {
+                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
+                } else {
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                }
                 self.load_mem(Reg::Rcx, Reg::Rsp, 24); // b
                 self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = vb
-                // va -> rax: [a + 32 + 16*i]; a en [rsp+32], i en [rsp+16]
+                // va -> rax: [a + 32 + paso*i]; a en [rsp+32], i en [rsp+16]
                 self.load_mem(Reg::Rax, Reg::Rsp, 16); // i
-                self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                if pva {
+                    self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x03]); // shl r8, 3
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    self.b.extend(&[0x4C, 0x01, 0xC0]); // add rax, r8 (24*i)
+                } else {
+                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                }
                 self.b.extend(&[0x48, 0x8B, 0x54, 0x24, 0x20]); // mov rdx,[rsp+32]
                 self.b.extend(&[0x48, 0x01, 0xD0]); // add rax, rdx
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x20]); // add rax, 32
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
-                self.emit_eq_shape(e, vs, vs)?;
+                self.emit_eq_shape(e, va, vb)?;
                 self.test_rax();
                 self.jcc(4, &false5_l); // je: valores distintos
                 self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16 (j, ka)
@@ -4692,11 +5158,10 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
             }
-            EqShape::Dyn => {
-                return Err(unsupported(
-                    e,
-                    "equality of values without a static shape is not compiled yet",
-                ));
+            _ => {
+                // incompatibles ya filtrados arriba (merge None);
+                // structs de nombre distinto caen aqui tambien
+                self.mov_rax_imm32(0);
             }
         }
         Ok(())
@@ -5360,6 +5825,23 @@ impl Asm {
             Reg::Rax => self.mov_r9_rax(),
             _ => return Err(internal("emit_fits: registro no soportado")),
         }
+        // Clase estatica del valor incompatible con el destino
+        // (`m: [Text: Real] = []`): fit_in del espec es False por
+        // clase; sin esto el recorrido lee el heap con la forma
+        // ajena (lista de 8 bytes como mapa) y se cae.
+        let layout_mismatch = match (&t, layout) {
+            (Ty::List(..), Some(l)) => {
+                definite_other_container(l, aliases, true)
+            }
+            (Ty::Map(..), Some(l)) => {
+                definite_other_container(l, aliases, false)
+            }
+            _ => false,
+        };
+        if layout_mismatch {
+            self.mov_rax_imm32(0);
+            return Ok(());
+        }
         let false_l = self.label();
         let end_l = self.label();
         match &t {
@@ -5560,7 +6042,23 @@ impl Asm {
             }
             Ty::Map(k, v, ..) => {
                 // pertenencia par a par: clave contra k, valor
-                // contra v (como List, con paso de 16 por par).
+                // contra v (como List, con paso de 16 por par, o 24
+                // si el valor va pareado segun el layout real).
+                let paired_walk = layout
+                    .map(|l| map_paired(l, aliases))
+                    .unwrap_or(false);
+                let key_layout = layout.and_then(|l| {
+                    match resolve(l, aliases) {
+                        Ty::Map(k2, _, ..) => Some((*k2).clone()),
+                        _ => None,
+                    }
+                });
+                let val_layout = layout.and_then(|l| {
+                    match resolve(l, aliases) {
+                        Ty::Map(_, v2, ..) => Some((*v2).clone()),
+                        _ => None,
+                    }
+                });
                 self.emit_resolve_map(Reg::R9); // mapa vigente
                 let loop_l = self.label();
                 let true_l = self.label();
@@ -5574,16 +6072,34 @@ impl Asm {
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
                 self.cmp_rr(Reg::Rax, Reg::Rcx);
                 self.jcc(3, &true_l); // jae: i >= n -> pertenece
-                for (disp, ct) in [(24i32, &**k), (32i32, &**v)] {
-                    // [ptr + disp + 16*i] -> rax
+                for (disp, ct, cl) in [
+                    (24i32, &**k, key_layout.as_ref()),
+                    (32i32, &**v, val_layout.as_ref()),
+                ] {
+                    // [ptr + disp + paso*i] -> rax
                     self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-                    self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    if paired_walk {
+                        self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                        self.b.extend(&[0x48, 0xC1, 0xE1, 0x03]); // shl rcx, 3
+                        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                        self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx (24*i)
+                    } else {
+                        self.b.extend(&[0x48, 0xC1, 0xE0, 0x04]); // shl rax, 4
+                    }
                     self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ptr
                     self.b.extend(&[0x48, 0x01, 0xC8]); // add rax, rcx
                     self.b.extend(&[0x48, 0x83, 0xC0, disp as u8]);
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                     let ct: &Ty = ct;
-                    self.emit_fits_h(Reg::Rax, ct, None, None, frame, ctx, aliases)?;
+                    self.emit_fits_h(
+                        Reg::Rax,
+                        ct,
+                        None,
+                        cl,
+                        frame,
+                        ctx,
+                        aliases,
+                    )?;
                     self.test_rax();
                     self.jcc(4, &false_l); // je: par no pertenece
                 }
@@ -5628,8 +6144,10 @@ enum EqShape {
     Atom,
     None,
     Never,
-    List(Box<EqShape>),
-    Map(Box<EqShape>, Box<EqShape>),
+    /// (elemento, lista pareada [Real] exacta)
+    List(Box<EqShape>, bool),
+    /// (clave, valor, valor pareado [Real] exacto)
+    Map(Box<EqShape>, Box<EqShape>, bool),
     Struct(String, Vec<(String, EqShape)>),
     Dyn,
 }
@@ -5691,12 +6209,14 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
         Ty::Name(..) => EqShape::Atom, // resolve no despliega atomos
         Ty::None_ => EqShape::None,
         Ty::Never => EqShape::Never,
-        Ty::List(e, ..) => {
-            EqShape::List(Box::new(eq_shape(&e, aliases, depth + 1)))
-        }
+        Ty::List(e, ..) => EqShape::List(
+            Box::new(eq_shape(&e, aliases, depth + 1)),
+            is_exact_real(&e, aliases),
+        ),
         Ty::Map(k, v, ..) => EqShape::Map(
             Box::new(eq_shape(&k, aliases, depth + 1)),
             Box::new(eq_shape(&v, aliases, depth + 1)),
+            is_exact_real(&v, aliases),
         ),
         Ty::Struct(fields) => {
             // El nombre canonico forma parte de la forma: structs
@@ -6255,6 +6775,50 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
 
 /// ¿El tipo (desplegado) es Real? `T or none` cuenta como T.
 /// `Real` exacto (sin uniones): el elemento de una lista pareada.
+/// ¿El layout estatico `l` es definitivamente de otra clase que
+/// el contenedor buscado (lista si `want_list`, mapa si no)?
+/// Solo clases definidas deciden: uniones, inter, any y never
+/// no (el recorrido habitual sigue mandando).
+fn definite_other_container(l: &Ty, aliases: &Aliases, want_list: bool) -> bool {
+    match resolve(l, aliases) {
+        Ty::List(..) => !want_list,
+        Ty::Map(..) => want_list,
+        Ty::Where { base, .. } => {
+            definite_other_container(&base, aliases, want_list)
+        }
+        Ty::Union(..) | Ty::Inter(..) | Ty::Any | Ty::Never => false,
+        _ => true,
+    }
+}
+
+/// `Real or none` exacto: el unico escalar con presencia
+/// dinamica (tag 2 = clave ausente en un mapa pareado).
+fn is_real_or_none_ty(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Union(a, b) => match union_none_other(&a, &b) {
+            Some(o) => is_exact_real(&o, aliases),
+            None => false,
+        },
+        Ty::Where { base, .. } => is_real_or_none_ty(&base, aliases),
+        _ => false,
+    }
+}
+
+/// ¿La emision del nodo deja su tag en rcx (convencion
+/// rcx_tagged)? Variables con slot de tag y lecturas indexadas
+/// pareadas (lista [Real] / valor de mapa [K: Real] exacto).
+fn presence_tagged_reg(n: &Node, frame: &Frame, aliases: &Aliases) -> bool {
+    match &n.kind {
+        Kind::Var(_) => {
+            n.slot.get() != -1 && frame.tag_slots.contains_key(&n.slot.get())
+        }
+        Kind::Index { a, .. } => {
+            list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
+        }
+        _ => false,
+    }
+}
+
 fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => b == "Real",
@@ -6268,6 +6832,15 @@ fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
 fn list_paired(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::List(e, ..) => is_exact_real(&e, aliases),
+        _ => false,
+    }
+}
+
+/// Mapa de valor `Real` exacto: va pareado (clave, payload, tag)
+/// con paso 24 por entrada (T-0026 fase 1, contenedores).
+fn map_paired(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Map(_, v, ..) => is_exact_real(&v, aliases),
         _ => false,
     }
 }
@@ -6404,7 +6977,9 @@ fn rcx_tagged(n: &Node, aliases: &Aliases) -> bool {
             matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
                 && is_real_ty(&n.ty(), aliases)
         }
-        Kind::Index { a, .. } => list_paired(&a.ty(), aliases),
+        Kind::Index { a, .. } => {
+            list_paired(&a.ty(), aliases) || map_paired(&a.ty(), aliases)
+        }
         _ => false,
     }
 }
@@ -6455,13 +7030,19 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
         (EqShape::Int, EqShape::Real) | (EqShape::Real, EqShape::Int) => {
             Some(EqShape::Real)
         }
-        (EqShape::List(a), EqShape::List(b)) => {
-            merge_numeric_shapes(a, b).map(|m| EqShape::List(Box::new(m)))
+        (EqShape::List(a, pa), EqShape::List(b, pb)) => {
+            // la bandera fusionada solo decide compatibilidad: la
+            // comparacion usa el layout de cada lado (emit_eq_shape)
+            merge_numeric_shapes(a, b)
+                .map(|m| EqShape::List(Box::new(m), *pa && *pb))
         }
-        (EqShape::Map(ka, va), EqShape::Map(kb, vb)) => Some(EqShape::Map(
-            Box::new(merge_numeric_shapes(ka, kb)?),
-            Box::new(merge_numeric_shapes(va, vb)?),
-        )),
+        (EqShape::Map(ka, va, pva), EqShape::Map(kb, vb, pvb)) => {
+            Some(EqShape::Map(
+                Box::new(merge_numeric_shapes(ka, kb)?),
+                Box::new(merge_numeric_shapes(va, vb)?),
+                *pva && *pvb,
+            ))
+        }
         (EqShape::Struct(na, fa), EqShape::Struct(nb, fb))
             if na == nb && fa.len() == fb.len() =>
         {

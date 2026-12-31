@@ -968,6 +968,93 @@ class TestMapPresenceT0027(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestPairedMapsT0026(RustBase):
+    """T-0026 (contenedores): mapas de valor Real exacto van
+    pareados (clave, payload, tag) con paso 24; la variable que
+    recibe una lectura conserva el tag (binder: VarDecl y Assign
+    sin declaracion) y la igualdad escalar conoce la presencia
+    (ausente == ausente, nunca igual a un presente)."""
+
+    CASES = {
+        "mapa_real_y_variable": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 0.0, \"b\": 9007199254740993]\n"
+            "    print(m)\n"
+            "    print(m[\"a\"])\n"
+            "    print(m[\"b\"])\n"
+            "    y = m[\"b\"]\n"
+            "    print(y)\n"
+        ),
+        "presencia_en_variables": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 0.0, \"b\": 2]\n"
+            "    ya = m[\"a\"]\n"
+            "    yb = m[\"b\"]\n"
+            "    yz = m[\"zz\"]\n"
+            "    print(ya)\n"
+            "    print(yb)\n"
+            "    print(yz)\n"
+            "    print(m[\"a\"])\n"
+            "    print(m[\"zz\"])\n"
+        ),
+        "igualdad_con_presencia": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 0.0, \"b\": 9007199254740993]\n"
+            "    print(m[\"a\"] == m[\"zz\"])\n"
+            "    print(m[\"zz\"] == m[\"zz\"])\n"
+            "    print(m[\"b\"] == m[\"a\"])\n"
+            "    print(m[\"a\"] == m[\"b\"])\n"
+            "    print(m[\"a\"] == 0.0)\n"
+            "    print(m[\"b\"] == 9007199254740992.0)\n"
+            "    print(m[\"zz\"] == none)\n"
+            "    print(none == m[\"zz\"])\n"
+            "    z = m[\"zz\"]\n"
+            "    print(z == z)\n"
+            "    print(z <> m[\"a\"])\n"
+            "    print(z == none)\n"
+        ),
+        "crecimiento_y_sobrescritura": (
+            "main(): none\n"
+            "    m: [Text: Real] = [\"a\": 0.0, \"b\": 2]\n"
+            "    m[\"c\"] = 9007199254740993\n"
+            "    m[\"d\"] = 4.5\n"
+            "    m[\"e\"] = 0\n"
+            "    m[\"b\"] = 0.0\n"
+            "    print(m)\n"
+            "    print(m[\"c\"])\n"
+            "    print(m[\"e\"])\n"
+        ),
+        "igualdad_de_mapas": (
+            "main(): none\n"
+            "    a: [Text: Int] = [\"x\": 1]\n"
+            "    b: [Text: Real] = [\"x\": 1.0]\n"
+            "    print(a == b)\n"
+            "    print(b == a)\n"
+            "    print([[\"a\": 1]] == [[\"a\": 1.0]])\n"
+            "    c: [Text: Real] = [\"x\": 9007199254740993]\n"
+            "    print(b == c)\n"
+            "    print(c == c)\n"
+        ),
+        "vacia_contra_mapa_no_cabe": (
+            "main(): none\n"
+            "    m: [Text: Real] = []\n"
+            "    print(m)\n"
+        ),
+        "mapa_contra_lista_no_cabe": (
+            "main(): none\n"
+            "    xs: [Int] = [\"a\": 1]\n"
+            "    print(xs)\n"
+        ),
+    }
+
+    def test_paired_maps_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestMultipleErrors(RustBase):
     """T-0024 (RFC 0002 §8): todos los errores de la corrida, en ambos."""
 

@@ -56,3 +56,44 @@ mixtas en bucles) conservan la discriminación por rango heredada y
 siguen pudiendo salir falsos en los extremos (`+0.0`, subnormales,
 enteros ≥ 2^53): eso lo cierra la fase de tags del RFC 0002 §10.
 El ticket sigue **abierto** hasta esa fase.
+
+### Avance: listas pareadas (C1)
+
+Listas `[Real]` exactas (también vía alias y `Where`) con paso 16
+(payload, tag) por elemento: literal por contexto (`retype_to` +
+`src_ty` de doble pista), lectura indexada, `push`, `each`,
+asignación indexada, copia, impresoras con despacho por tag e
+igualdad saltando tags. Las uniones no puras conservan la lista
+plana `p_list_rp`. Regresiones en `TestRealT0003`. Commits
+`d91a952` y `f0a6f6b`.
+
+### Avance: mapas pareados y presencia en igualdad
+
+Mapas de valor `Real` exacto (`[K: Real]`, también vía alias y
+`Where`) con paso 24 `(clave, payload, tag)` por entrada; tag 2 =
+clave ausente. El setter pareado (`q_mapset_<ktag>rp`) recibe el
+tag en `rcx`; `emit_map_get` deja payload en `rax` y tag en `rcx`
+(tag en `[entrada+8]`); impresora con despacho por tag; copia,
+igualdad, guardas (`emit_fits_h` por layout) y `each` caminan a
+paso 24. La lectura indexada marca `paired` también sobre listas
+de elemento alias-de-Real y valores de mapa.
+
+Dos correcciones de transporte que el frente destapó: el binder
+asigna slot de tag también en el brazo `Assign` (la declaración
+inferida `y = expr` sin declarar antes no pasaba por `VarDecl` y
+perdía la presencia al imprimir), y la igualdad escalar `==`/`<>`
+con un lado `Real or none` usa una ruta con presencia
+(`emit_eq_presence`): ausente solo es igual a ausente, el literal
+`none` cuenta como ausente estático, y con ambos presentes la
+conversión numérica va por tag dinámico cuando un lado es lectura
+indexada pareada (la heurística por rango confundía el entero
+crudo 9007199254740993 con bits f64). De paso, `emit_fits_h`
+cortocircuita por clase estática incompatible (`[Text: Real] =
+[]` falla con el mensaje de la espec en vez de recorrer la lista
+vacía como mapa).
+
+Regresiones: `TestPairedMapsT0026`. Suite completa y corpus
+oracle en verde a la fecha del commit. Sigue abierta: campos
+struct `Real`, capturas de literales funcionales, alcance de las
+uniones `[Int | Real]` (ver T-0029) y `spawn` con `Real` (rc 2
+honesto vigente).

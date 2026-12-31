@@ -4069,7 +4069,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// ¿La lista (o el mapa, por su valor) tiene elemento Real exacto?
+    /// ¿El tipo es Real exacto (sin uniones), tras desplegar alias
+    /// y `Where` (un `Pos = x: Real where ...` tambien va pareado)?
+    fn is_exact_real_ty(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::Base(b) => b == "Real",
+            Ty::Where { base, .. } => {
+                Self::is_exact_real_ty(&base, aliases)
+            }
+            _ => false,
+        }
+    }
+
+    /// ¿La lista tiene elemento Real exacto?
     fn elem_exact_real(&self, t: &Ty) -> bool {
         let es_real = |x: &Ty| {
             matches!(resolve(x, self.aliases),
@@ -4158,11 +4170,9 @@ impl<'a> Checker<'a> {
                             }
                             ty = (**elem).clone();
                             // elemento Real exacto: lista pareada
-                            // (payload, tag) en el heap (T-0026 f.1)
-                            if matches!(
-                                resolve(elem, &self.aliases),
-                                Ty::Base(ref b) if b == "Real"
-                            ) {
+                            // (payload, tag) en el heap (T-0026 f.1);
+                            // `Where` sobre Real (p. ej. Pos) tambien
+                            if Self::is_exact_real_ty(elem, self.aliases) {
                                 paired.set(true);
                             }
                         }
@@ -4186,6 +4196,11 @@ impl<'a> Checker<'a> {
                                 Trit::Yes => {}
                             }
                             ty = (**v).clone();
+                            // valor Real exacto: el mapa va pareado
+                            // (clave, payload, tag) con paso 24
+                            if Self::is_exact_real_ty(v, self.aliases) {
+                                paired.set(true);
+                            }
                         }
                         _ => {
                             let _ = (il, ic);
