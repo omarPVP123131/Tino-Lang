@@ -905,8 +905,11 @@ impl<'a> Checker<'a> {
                         }
                         Trit::Unknown => {
                             arg.v.guard.replace(Some(Ty::clone(wt)));
+                            self.retype_to(&arg.v, wt);
                         }
-                        Trit::Yes => {}
+                        Trit::Yes => {
+                            self.retype_to(&arg.v, wt);
+                        }
                     }
                 }
                 for f in &field_names {
@@ -1346,6 +1349,9 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        for (a, want) in args.iter().zip(argtys.iter()) {
+            self.retype_to(a, want);
+        }
         // tras la llamada, todo 'change' vuelve a opaco
         if env.cs.is_some() {
             let cs = env.cs.as_mut().unwrap();
@@ -1611,9 +1617,11 @@ impl<'a> Checker<'a> {
                             .to_string());
                     return Err(err);
                 }
-                let out_elem = if matches!(
-                    subset3(&tv, &elem, self.aliases), Trit::Yes)
-                {
+                let rv = subset3(&tv, &elem, self.aliases);
+                if rv != Trit::No {
+                    self.retype_to(&args[1], &elem);
+                }
+                let out_elem = if matches!(rv, Trit::Yes) {
                     elem
                 } else {
                     Ty::union(elem, tv)
@@ -2246,6 +2254,7 @@ impl<'a> Checker<'a> {
                     contract::set_var(env, name, init, &ti, Some(ty),
                                       r == Trit::Yes, &ctx);
                 }
+                self.retype_to(init, ty);
                 Ok(Ty::None_)
             }
             Kind::Assign { name, path, init } => {
@@ -2323,6 +2332,7 @@ impl<'a> Checker<'a> {
                         contract::set_var(env, name, init, &ti, None,
                                           r == Trit::Yes, &ctx);
                     }
+                    self.retype_to(init, &want);
                     return Ok(Ty::None_);
                 }
                 if !path.is_empty() {
@@ -2563,10 +2573,11 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     Trit::Unknown => {
-                        e.guard.replace(Some(want));
+                        e.guard.replace(Some(want.clone()));
                     }
                     Trit::Yes => {}
                 }
+                self.retype_to(e, &want);
                 // RFC 0005: obligacion de ensures en este retorno
                 let obligation = match &env.fn_ctx {
                     Some((fname, ensures))
@@ -2869,6 +2880,13 @@ impl<'a> Checker<'a> {
                 err.help = Some(
                     "compare their results instead".to_string());
                 return Err(err);
+            }
+            let ae = self.elem_exact_real(&ta);
+            let be = self.elem_exact_real(&tb);
+            if ae && !be {
+                self.retype_to(b, &ta);
+            } else if be && !ae {
+                self.retype_to(a, &tb);
             }
             return Ok(boolt); // igualdad siempre permitida
         }
@@ -3989,6 +4007,80 @@ impl<'a> Checker<'a> {
     /// Reglas identicas a la lectura del RFC 0002: campo de struct,
     /// indice de lista (Int) y llave de mapa. `prev_col` acompana la
     /// posicion del paso anterior para los errores de tipo.
+    /// Re-anota un literal de lista/mapa con el tipo destino: su
+    /// construccion debe usar el layout del destino (p. ej. una
+    /// lista mixta guardada en un [Real] exacto va pareada). Recurre
+    /// a los elementos literales anidados.
+    fn retype_to(&self, node: &Node, dest: &Ty) {
+        match &node.kind {
+            Kind::List { elems } => {
+                let rt = resolve(dest, self.aliases);
+                if let Ty::List(et, ..) = &rt {
+                    if node.src_ty.borrow().is_none() {
+                        let orig = node.ty.borrow().clone();
+                        node.src_ty.replace(orig);
+                    }
+                    node.ty.replace(Some(dest.clone()));
+                    let et = (**et).clone();
+                    for x in elems {
+                        self.retype_to(x, &et);
+                    }
+                }
+            }
+            Kind::Map { pairs } => {
+                let rt = resolve(dest, self.aliases);
+                if let Ty::Map(_, vt, ..) = &rt {
+                    if node.src_ty.borrow().is_none() {
+                        let orig = node.ty.borrow().clone();
+                        node.src_ty.replace(orig);
+                    }
+                    node.ty.replace(Some(dest.clone()));
+                    let vt = (**vt).clone();
+                    for (_, v) in pairs {
+                        self.retype_to(v, &vt);
+                    }
+                }
+            }
+            Kind::If { then, els, .. } => {
+                self.retype_block_tail(then, dest);
+                if let Some(b) = els {
+                    self.retype_block_tail(b, dest);
+                }
+            }
+            Kind::Cases { arms, other, .. } => {
+                for arm in arms {
+                    self.retype_block_tail(&arm.body, dest);
+                }
+                if let Some(b) = other {
+                    self.retype_block_tail(b, dest);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Re-anota el valor final de un bloque (ultima sentencia
+    /// expresion) con el tipo destino.
+    fn retype_block_tail(&self, block: &[Node], dest: &Ty) {
+        if let Some(last) = block.last() {
+            if let Kind::ExprStmt { e } = &last.kind {
+                self.retype_to(e, dest);
+            }
+        }
+    }
+
+    /// ¿La lista (o el mapa, por su valor) tiene elemento Real exacto?
+    fn elem_exact_real(&self, t: &Ty) -> bool {
+        let es_real = |x: &Ty| {
+            matches!(resolve(x, self.aliases),
+                     Ty::Base(ref b) if b.as_str() == "Real")
+        };
+        match resolve(t, self.aliases) {
+            Ty::List(e, ..) => es_real(&e),
+            _ => false,
+        }
+    }
+
     fn path_target_type(
         &self,
         path: &[tino_syntax::parser::TargetStep],
@@ -4045,7 +4137,7 @@ impl<'a> Checker<'a> {
                         "field access needs a struct",
                     ));
                 }
-                TargetStep::Index { idx: node, line: il, col: ic, is_map } => {
+                TargetStep::Index { idx: node, line: il, col: ic, is_map, paired } => {
                     let ti = self.check_expr(node, env, statics)?;
                     match &tares {
                         Ty::List(elem, ..) => {
@@ -4065,6 +4157,14 @@ impl<'a> Checker<'a> {
                                 Trit::Yes => {}
                             }
                             ty = (**elem).clone();
+                            // elemento Real exacto: lista pareada
+                            // (payload, tag) en el heap (T-0026 f.1)
+                            if matches!(
+                                resolve(elem, &self.aliases),
+                                Ty::Base(ref b) if b == "Real"
+                            ) {
+                                paired.set(true);
+                            }
                         }
                         Ty::Map(k, v, ..) => {
                             is_map.set(true);

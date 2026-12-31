@@ -208,7 +208,7 @@ struct Asm {
     mix_printers: Vec<(String, Ty, String)>,
     /// impresoras de fallo de guarda por push: (etiqueta, impresora
     /// del resto de la lista, impresora del elemento anadido)
-    pushfail_printers: Vec<(String, String, String)>,
+    pushfail_printers: Vec<(String, String, String, bool)>,
     /// impresoras de escalar mixto (uniones escalar+puntero):
     /// (etiqueta, etiqueta escalar, tipo de la rama puntero)
     mixscalar_printers: Vec<(String, String, Ty)>,
@@ -630,7 +630,12 @@ impl Binder {
     }
     /// Asigna un parametro; si su tipo es `Real` lleva tag detras
     /// del payload y queda registrado en `params`/`tag_slots`.
-    fn alloc_param(&mut self, name: &str, tagged: bool) -> Binding {
+    /// Asigna un slot payload y, si `tagged`, su slot de tag detras.
+    fn alloc_tagged(
+        &mut self,
+        name: &str,
+        tagged: bool,
+    ) -> (Binding, Option<i32>) {
         let payload = self.alloc(name);
         let toff = if tagged {
             match self.alloc(&format!("\0tag\0{name}")) {
@@ -643,6 +648,11 @@ impl Binder {
         if let (Binding::Slot(poff), Some(toff)) = (payload, toff) {
             self.tag_slots.insert(poff, toff);
         }
+        (payload, toff)
+    }
+
+    fn alloc_param(&mut self, name: &str, tagged: bool) -> Binding {
+        let (payload, toff) = self.alloc_tagged(name, tagged);
         self.params.push(match payload {
             Binding::Slot(o) => (o, toff),
             Binding::Cap(_) => (-1, toff),
@@ -887,8 +897,16 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
             } else if let Some(elem) =
                 union_list_elem(&Ty::Union(a.clone(), b.clone()), aliases)
             {
-                // `[Int] | [Int | Real]`: impresora de lista comun
-                format!("p_list_{}", list_tag(&elem, aliases))
+                // `[Int] | [Int | Real]`: impresora de lista comun; si
+                // el elemento comun es Real pero las ramas no son
+                // todas [Real] exacto, las listas van planas.
+                if is_exact_real(&elem, aliases)
+                    && !union_lists_all_real(t, aliases)
+                {
+                    "p_list_rp".into()
+                } else {
+                    format!("p_list_{}", list_tag(&elem, aliases))
+                }
             } else {
                 "p_int".into()
             }
@@ -1107,6 +1125,28 @@ fn union_list_elem(t: &Ty, aliases: &Aliases) -> Option<Ty> {
     }
 }
 
+/// ¿Todos los miembros lista de la union tienen elemento Real
+/// exacto? (sus listas van pareadas; si no, el elemento comun Real
+/// se imprime con la impresora plana p_list_rp.)
+fn union_lists_all_real(t: &Ty, aliases: &Aliases) -> bool {
+    fn members(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>) -> bool {
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                members(&a, aliases, out) && members(&b, aliases, out)
+            }
+            Ty::Where { base, .. } => members(&base, aliases, out),
+            Ty::List(e, ..) => {
+                out.push((*e).clone());
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut elems = Vec::new();
+    members(t, aliases, &mut elems) && !elems.is_empty()
+        && elems.iter().all(|e| is_exact_real(e, aliases))
+}
+
 /// Si (a, b) es `T or none` (en algun orden), devuelve T.
 fn union_none_other<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
     if matches!(a, Ty::None_) {
@@ -1149,7 +1189,14 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
             } else if let Some(elem) =
                 union_list_elem(&Ty::Union(ua.clone(), ub.clone()), aliases)
             {
-                let name = format!("p_list_{}", list_tag(&elem, aliases));
+                let name = if is_exact_real(&elem, aliases)
+                    && !union_lists_all_real(
+                        &Ty::Union(ua.clone(), ub.clone()), aliases)
+                {
+                    "p_list_rp".to_string()
+                } else {
+                    format!("p_list_{}", list_tag(&elem, aliases))
+                };
                 if a.list_seen.insert(name.clone()) {
                     a.list_printers.push((name, elem.clone()));
                 }
@@ -1281,6 +1328,11 @@ fn emit_text_len(a: &mut Asm) {
 /// p_list_X / q_list_X: rdi = lista; formato del fmt del interprete:
 /// `[e0, e1, ...]` con cada elemento por su impresora anidada.
 fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
+    // [Real] exacto: lista pareada (payload, tag); cada elemento se
+    // imprime por su tag, sin discriminar por rango (T-0026 f.1).
+    // p_list_rp (elemento comun Real de una union de listas no
+    // puras) va plana: sus listas se construyeron sin parear.
+    let paired = is_exact_real(elem, aliases) && name != "p_list_rp";
     register_print_ty(a, elem, aliases);
     let qn = format!("q{}", &name[1..]);
     let el = q_printer_nested(elem, aliases);
@@ -1300,7 +1352,12 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     a.b.extend(&[0x4C, 0x8B, 0x27]); // mov r12, [rdi] = len
     a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
     a.b.extend(&[0x49, 0x89, 0xDD]); // mov r13, rbx (inicio)
-    a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8]
+    if paired {
+        a.b.extend(&[0x49, 0xC1, 0xE4, 0x04]); // shl r12, 4
+        a.b.extend(&[0x4E, 0x8D, 0x24, 0x23]); // lea r12, [rbx+r12]
+    } else {
+        a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8]
+    }
     a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
     emit_write_byte(a);
     let lp_loop = a.label();
@@ -1318,16 +1375,47 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
     emit_write_byte(a);
     a.mark(&lp_first);
     a.b.extend(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
-    a.push_reg(Reg::Rbx);
-    a.push_reg(Reg::R12);
-    a.push_reg(Reg::R13);
-    a.push_reg(Reg::R14);
-    a.call(&el);
-    a.pop_reg(Reg::R14);
-    a.pop_reg(Reg::R13);
-    a.pop_reg(Reg::R12);
-    a.pop_reg(Reg::Rbx);
-    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    if paired {
+        // tag en [rbx+8]: entero -> q_int, flotante -> q_real_f
+        a.b.extend(&[0x48, 0x8B, 0x43, 0x08]); // mov rax, [rbx+8]
+        a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+        let lp_int = a.label();
+        let lp_done2 = a.label();
+        a.jcc(4, &lp_int); // je: forma entera
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_real_f");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.jmp(&lp_done2);
+        a.mark(&lp_int);
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_int");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.mark(&lp_done2);
+        a.b.extend(&[0x48, 0x83, 0xC3, 0x10]); // add rbx, 16
+    } else {
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call(&el);
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    }
     a.jmp(&lp_loop);
     a.mark(&lp_done);
     a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
@@ -2137,8 +2225,8 @@ pub fn compile(
     // ---- impresoras de fallo por push ----
     let mut fi = 0;
     while fi < a.pushfail_printers.len() {
-        let (fname, frest, flast) = a.pushfail_printers[fi].clone();
-        emit_pushfail_printer(&mut a, &fname, &frest, &flast);
+        let (fname, frest, flast, fpaired) = a.pushfail_printers[fi].clone();
+        emit_pushfail_printer(&mut a, &fname, &frest, &flast, fpaired);
         fi += 1;
         while li < a.list_printers.len() {
             let (lname, lelem) = a.list_printers[li].clone();
@@ -2682,7 +2770,9 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
         }
         Kind::Each { var, seq, body } => {
             bind_expr(seq, b);
-            let vb = b.alloc(var); // la variable del bucle siempre es fresca
+            // sobre [Real] exacto la variable lleva tag (contenedores)
+            let tagged = list_paired(&seq.ty(), &b.aliases);
+            let vb = b.alloc_tagged(var, tagged).0; // siempre fresca
             if let Binding::Slot(off) = vb {
                 st.slot.set(off);
             }
@@ -3031,7 +3121,7 @@ impl Asm {
                     self.emit(a, frame, ctx, aliases)?;
                     self.pop_rax();
                     let ht = a.ty();
-                    self.emit_fits_h(Reg::Rax, ty, Some(&ht), frame, ctx, aliases)?;
+                    self.emit_fits_h(Reg::Rax, ty, Some(&ht), Some(&ht), frame, ctx, aliases)?;
                 }
             },
             Kind::Index { a, idx } => {
@@ -3080,8 +3170,14 @@ impl Asm {
                 self.mark(&chk);
                 self.b.extend(&[0x49, 0x39, 0xD2]); // cmp r10, rdx: real vs n
                 self.jcc(13, &fail); // jge: real >= n
-                self.b.extend(&[0x49, 0xC1, 0xE2, 0x03]); // shl r10, 3
+                let paired = list_paired(&a.ty(), aliases);
+                self.b.extend(&[0x49, 0xC1, 0xE2, if paired { 0x04 } else { 0x03 }]); // shl r10, 3|4
                 self.b.extend(&[0x4E, 0x8D, 0x44, 0x10, 0x08]); // lea r8,[rax+r10+8]
+                if paired {
+                    // el tag del elemento queda en rcx (rcx_tagged);
+                    // se lee antes que el payload destruya la direccion
+                    self.b.extend(&[0x49, 0x8B, 0x48, 0x08]); // mov rcx,[r8+8]
+                }
                 self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
                 if const_n.is_none() {
@@ -3145,8 +3241,11 @@ impl Asm {
             Kind::List { elems } => {
                 // RFC 0004: la lista es un valor fresco en el heap
                 // [len][e0]...; cada literal crea su propio arbol.
+                // [Real] exacto: pareada (payload, tag) por elemento.
+                let paired = list_paired(&e.ty(), aliases);
+                let stride: i64 = if paired { 16 } else { 8 };
                 let n = elems.len() as i64;
-                heap_alloc(self, 8 + 8 * n);
+                heap_alloc(self, 8 + stride * n);
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = dst
                 self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
                 self.b.extend(&n.to_le_bytes());
@@ -3155,14 +3254,28 @@ impl Asm {
                     self.b.extend(&[0x51]); // push rcx = dst
                     for (i, x) in elems.iter().enumerate() {
                         self.emit(x, frame, ctx, aliases)?;
-                        self.pop_rax(); // valor
-                        self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
-                        let off = (8 + 8 * i) as i32;
-                        if (-128..=127).contains(&off) {
-                            self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
-                        } else {
-                            self.b.extend(&[0x48, 0x89, 0x81]);
+                        self.pop_rax(); // valor (payload)
+                        if paired {
+                            // dst en r10 (rcx queda para el tag)
+                            self.b.extend(&[0x4C, 0x8B, 0x14, 0x24]); // mov r10,[rsp]
+                            let off = (8 + 16 * i) as i32;
+                            self.b.extend(&[0x49, 0x89, 0x82]); // mov [r10+off],rax
                             self.b.extend(&off.to_le_bytes());
+                            self.emit_tag_for(x, frame, aliases); // rcx = tag
+                            // la ruta Unknown de emit_tag_for pisa r10:
+                            // recargar el destino desde la pila
+                            self.b.extend(&[0x4C, 0x8B, 0x14, 0x24]); // mov r10,[rsp]
+                            self.b.extend(&[0x49, 0x89, 0x8A]); // mov [r10+off+8],rcx
+                            self.b.extend(&(off + 8).to_le_bytes());
+                        } else {
+                            self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
+                            let off = (8 + 8 * i) as i32;
+                            if (-128..=127).contains(&off) {
+                                self.b.extend(&[0x48, 0x89, 0x41, off as u8]);
+                            } else {
+                                self.b.extend(&[0x48, 0x89, 0x81]);
+                                self.b.extend(&off.to_le_bytes());
+                            }
                         }
                     }
                     self.b.extend(&[0x58]); // pop rax = dst
@@ -3489,7 +3602,10 @@ impl Asm {
                     // las impresoras; se restaura al salir.
                     let plan = match register_pushfail_printer(self, e, &g, aliases)
                         .map(GuardPrint::Label)
-                        .or_else(|| plan_guard_printer(self, &e.ty(), &g, aliases))
+                        .or_else(|| {
+                            let sty = e.src_ty_or_ty();
+                            plan_guard_printer(self, &sty, &g, aliases)
+                        })
                     {
                         Some(pl) => pl,
                         None => {
@@ -3626,7 +3742,7 @@ impl Asm {
                     self.call("fail_field");
                     self.mark(&endf);
                 }
-                TargetStep::Index { idx, line, is_map, .. } => {
+                TargetStep::Index { idx, line, is_map, paired, .. } => {
                     // contenedor none: "only lists and maps can be
                     // indexed (line L)"
                     self.b.extend(&[0x48, 0x83, 0xF8, 0x00]); // cmp rax, 0
@@ -3668,7 +3784,7 @@ impl Asm {
                         self.mark(&chk);
                         self.b.extend(&[0x49, 0x39, 0xD2]); // cmp r10, rdx
                         self.jcc(13, &fail); // jge
-                        self.b.extend(&[0x49, 0xC1, 0xE2, 0x03]); // shl r10,3
+                        self.b.extend(&[0x49, 0xC1, 0xE2, if paired.get() { 0x04 } else { 0x03 }]); // shl r10,3|4
                         if leaf {
                             // lea rax,[rax+r10+8]
                             self.b.extend(&[0x4A, 0x8D, 0x44, 0x10, 0x08]);
@@ -3720,8 +3836,9 @@ impl Asm {
                 self.b.extend(&[0x50]); // push origen
                 self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax,[origen]
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
-                // bytes = 8 + 8*n
-                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx,3
+                // bytes = 8 + stride*n (16 si la lista es pareada)
+                let paired = is_exact_real(&elem, aliases);
+                self.b.extend(&[0x48, 0xC1, 0xE2, if paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
                 self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
@@ -3744,8 +3861,15 @@ impl Asm {
                 self.mark(&loop_l);
                 self.b.extend(&[0x4D, 0x39, 0xEC]); // cmp r13, r12
                 self.jcc(4, &done); // je (i == n)
-                // valor = [r14 + 8 + 8*i]
-                self.b.extend(&[0x4F, 0x8D, 0x44, 0xE6, 0x08]); // lea r8,[r14+r12*8+8]
+                // valor = [r14 + 8 + stride*i]
+                if paired {
+                    self.b.extend(&[0x4D, 0x89, 0xE0]); // mov r8, r12
+                    self.b.extend(&[0x49, 0xC1, 0xE0, 0x04]); // shl r8, 4
+                    self.b.extend(&[0x4F, 0x8D, 0x44, 0x06, 0x08]); // lea r8,[r14+r8+8]
+                    self.b.extend(&[0x4D, 0x8B, 0x58, 0x08]); // mov r11,[r8+8] (tag)
+                } else {
+                    self.b.extend(&[0x4F, 0x8D, 0x44, 0xE6, 0x08]); // lea r8,[r14+r12*8+8]
+                }
                 self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8,[r8]
                 // si el elemento es agregado, copiar
                 if is_aggregate(&elem, aliases) {
@@ -3753,9 +3877,18 @@ impl Asm {
                     self.emit_copy(&elem, frame, ctx, aliases)?;
                     self.b.extend(&[0x49, 0x89, 0xC0]); // mov r8, rax
                 }
-                // [dst + 8 + 8*i] = valor
-                self.b.extend(&[0x4F, 0x8D, 0x4C, 0xE7, 0x08]); // lea r9,[r15+r12*8+8]
+                // [dst + 8 + stride*i] = valor (+ tag si pareada)
+                if paired {
+                    self.b.extend(&[0x4D, 0x89, 0xE1]); // mov r9, r12
+                    self.b.extend(&[0x49, 0xC1, 0xE1, 0x04]); // shl r9, 4
+                    self.b.extend(&[0x4F, 0x8D, 0x4C, 0x0F, 0x08]); // lea r9,[r15+r9+8]
+                } else {
+                    self.b.extend(&[0x4F, 0x8D, 0x4C, 0xE7, 0x08]); // lea r9,[r15+r12*8+8]
+                }
                 self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
+                if paired {
+                    self.b.extend(&[0x4D, 0x89, 0x59, 0x08]); // mov [r9+8], r11
+                }
                 self.b.extend(&[0x49, 0xFF, 0xC4]); // inc r12
                 self.jmp(&loop_l);
                 self.mark(&done);
@@ -3981,6 +4114,33 @@ impl Asm {
                         self.mov_rax_imm32(0);
                         self.push_rax();
                     }
+                } else if matches!(
+                    path.last(),
+                    Some(tino_syntax::parser::TargetStep::Index { paired, .. })
+                        if paired.get()
+                ) {
+                    // xs[i] = v sobre lista pareada: payload en [dir]
+                    // y tag en [dir+8]; el tag se captura antes del
+                    // camino (emit_place no conserva rcx)
+                    self.emit(init, frame, ctx, aliases)?;
+                    self.pop_rax(); // valor
+                    self.emit_tag_for(init, frame, aliases); // rcx = tag
+                    self.b.extend(&[0x50]); // push rax (valor)
+                    self.b.extend(&[0x51]); // push rcx (tag): [rsp]=tag, [rsp+8]=valor
+                    let off = st.slot.get();
+                    if off == -1 {
+                        return Err(internal("slot de camino sin asignar"));
+                    }
+                    self.emit_place(off, path, frame, ctx, aliases)?; // rax = dir
+                    self.b.extend(&[0x48, 0x8B, 0x4C, 0x24, 0x08]); // mov rcx,[rsp+8]
+                    self.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
+                    self.b.extend(&[0x48, 0x8B, 0x0C, 0x24]); // mov rcx,[rsp]
+                    self.b.extend(&[0x48, 0x89, 0x48, 0x08]); // mov [rax+8], rcx
+                    self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+                    if want_value {
+                        self.mov_rax_imm32(0);
+                        self.push_rax();
+                    }
                 } else {
                     // RFC 0004, 5: valor, luego camino, luego escritura
                     self.emit(init, frame, ctx, aliases)?; // valor en pila
@@ -4062,6 +4222,7 @@ impl Asm {
                 self.pop_rax(); // rax = puntero de la secuencia
                 // listas: [len][e0]... (paso 8, base +8);
                 // mapas: [cap][n][k0][v0]... (claves a +16, paso 16)
+                let paired_each = list_paired(&seq.ty(), aliases);
                 let es_mapa =
                     matches!(resolve(&seq.ty(), aliases), Ty::Map(..));
                 if es_mapa {
@@ -4073,9 +4234,9 @@ impl Asm {
                     self.store_rbp(frame.lp2, Reg::Rdx);
                     self.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
                 } else {
-                    // fin = ptr + 8 + 8*len
+                    // fin = ptr + 8 + stride*len (16 si pareada)
                     self.b.extend(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]
-                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                    self.b.extend(&[0x48, 0xC1, 0xE2, if paired_each { 0x04 } else { 0x03 }]); // shl rdx, 3|4
                     self.b.extend(&[0x48, 0x01, 0xC2]); // add rdx, rax
                     self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8
                     self.store_rbp(frame.lp2, Reg::Rdx);
@@ -4092,9 +4253,17 @@ impl Asm {
                 self.jcc(4, &l_done); // je
                 self.b.extend(&[0x48, 0x8B, 0x08]); // mov rcx, [rax] = elem
                 self.store_rbp(var_slot, Reg::Rcx);
+                if paired_each {
+                    if let Some(toff) =
+                        frame.tag_slots.get(&var_slot).copied()
+                    {
+                        self.b.extend(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx,[rax+8]
+                        self.store_rbp(toff, Reg::Rcx);
+                    }
+                }
                 self.b.extend(&[0x48, 0x83, 0x45]); // add qword [rbp+d8], paso
                 self.b.push(frame.lp1 as u8);
-                self.b.push(if es_mapa { 0x10 } else { 0x08 });
+                self.b.push(if es_mapa || paired_each { 0x10 } else { 0x08 });
                 let save = std::mem::take(&mut ctx.loops);
                 ctx.loops.push((l_done.clone(), l_top.clone()));
                 self.emit_block(body, frame, false, ctx, aliases)?;
@@ -4362,6 +4531,9 @@ impl Asm {
                 self.mark(&end_l);
             }
             EqShape::List(elem) => {
+                // lista pareada [Real]: el paso es 16 y el payload va
+                // en +8 (la comparacion numerica sigue por rango aqui)
+                let paired = matches!(**elem, EqShape::Real);
                 let false_l = self.label();
                 let true_l = self.label();
                 let end_l = self.label();
@@ -4384,16 +4556,24 @@ impl Asm {
                 self.jcc(3, &true_l); // jae: i >= len
                 self.load_mem(Reg::Rax, Reg::Rsp, 16);
                 self.load_mem(Reg::Rdx, Reg::Rsp, 0);
-                self.add_ri32(Reg::Rdx, 1);
-                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                if paired {
+                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+                } else {
+                    self.add_ri32(Reg::Rdx, 1);
+                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                }
                 self.add_rr(Reg::Rax, Reg::Rdx);
-                self.load_mem(Reg::Rax, Reg::Rax, 0); // a[1+i]
+                self.load_mem(Reg::Rax, Reg::Rax, if paired { 8 } else { 0 }); // elem a
                 self.load_mem(Reg::Rcx, Reg::Rsp, 8);
                 self.load_mem(Reg::Rdx, Reg::Rsp, 0);
-                self.add_ri32(Reg::Rdx, 1);
-                self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                if paired {
+                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+                } else {
+                    self.add_ri32(Reg::Rdx, 1);
+                    self.b.extend(&[0x48, 0xC1, 0xE2, 0x03]); // shl rdx, 3
+                }
                 self.add_rr(Reg::Rcx, Reg::Rdx);
-                self.load_mem(Reg::Rcx, Reg::Rcx, 0); // b[1+i]
+                self.load_mem(Reg::Rcx, Reg::Rcx, if paired { 8 } else { 0 }); // elem b
                 self.emit_eq_shape(e, elem, elem)?;
                 self.test_rax();
                 self.jcc(4, &false_l); // je: elemento distinto
@@ -5045,7 +5225,8 @@ impl Asm {
                 _ => None,
             }
         }
-        let src_t = resolve(&e.ty(), aliases);
+        let src_t = resolve(&e.src_ty_or_ty(), aliases);
+        let layout_t = resolve(&e.ty(), aliases);
         let dst_t = resolve(g, aliases);
         if let (Some(se), Some(ge)) = (chan_elem(&src_t), chan_elem(&dst_t)) {
             if subset3(&se, &ge, aliases) == Trit::Yes {
@@ -5103,7 +5284,7 @@ impl Asm {
             self.load_mem(Reg::Rcx, Reg::Rax, 24); // queue
             self.add_rr(Reg::Rcx, Reg::Rdx);
             self.load_mem(Reg::Rax, Reg::Rcx, 0); // valor encolado
-            self.emit_fits_h(Reg::Rax, &ge, Some(&se), frame, ctx, aliases)?;
+            self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases)?;
             self.test_rax();
             self.jcc(4, &false_l); // je: no pertenece
             self.load_mem(Reg::Rax, Reg::Rsp, 0);
@@ -5139,7 +5320,7 @@ impl Asm {
             self.push_reg(Reg::R9);
             self.load_mem(Reg::Rax, Reg::R9, 0); // bloque
             self.load_mem(Reg::Rax, Reg::Rax, 0); // valor guardado
-            let r = self.emit_fits_h(Reg::Rax, &ge, Some(&se), frame, ctx, aliases);
+            let r = self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases);
             self.pop_reg(Reg::R9); // restaura el handle en r9
             return r;
         }
@@ -5152,7 +5333,7 @@ impl Asm {
             self.mov_rax_imm32(0);
             return Ok(());
         }
-        self.emit_fits_h(Reg::Rax, g, Some(&src_t), frame, ctx, aliases)
+        self.emit_fits_h(Reg::Rax, g, Some(&src_t), Some(&layout_t), frame, ctx, aliases)
     }
 
     /// Como emit_fits, con el tipo estatico del valor como pista
@@ -5168,6 +5349,7 @@ impl Asm {
         src: Reg,
         t: &Ty,
         hint: Option<&Ty>,
+        layout: Option<&Ty>,
         frame: &Frame,
         ctx: &mut Ctx,
         aliases: &Aliases,
@@ -5282,12 +5464,12 @@ impl Asm {
             }
             Ty::Union(x, y) => {
                 let try_b = self.label();
-                self.emit_fits_h(Reg::R9, x, hint, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, x, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &try_b); // je: probar la otra rama
                 self.jmp(&end_l);
                 self.mark(&try_b);
-                self.emit_fits_h(Reg::R9, y, hint, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, y, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.jmp(&end_l);
@@ -5296,10 +5478,10 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Inter(x, y) => {
-                self.emit_fits_h(Reg::R9, x, hint, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, x, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
-                self.emit_fits_h(Reg::R9, y, hint, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, y, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.mov_rax_imm32(1);
@@ -5309,7 +5491,7 @@ impl Asm {
                 self.mark(&end_l);
             }
             Ty::Where { base, pred, .. } => {
-                self.emit_fits_h(Reg::R9, base, hint, frame, ctx, aliases)?;
+                self.emit_fits_h(Reg::R9, base, hint, layout, frame, ctx, aliases)?;
                 self.test_rax();
                 self.jcc(4, &false_l);
                 self.store_rbp(frame.pred, Reg::R9);
@@ -5345,12 +5527,19 @@ impl Asm {
                 self.jcc(3, &true_l); // jae: i >= len -> pertenece
                 self.load_mem(Reg::Rcx, Reg::Rsp, 8); // ptr
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
-                self.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+                // paso segun el layout real del valor (pareada si
+                // el elemento es Real exacto: se saltan los tags)
+                let paired_walk = layout
+                    .map(|l| list_paired(l, aliases))
+                    .unwrap_or(false);
+                self.b.extend(&[0x48, 0xC1, 0xE0, if paired_walk { 0x04 } else { 0x03 }]); // shl rax, 3|4
                 self.add_rr(Reg::Rcx, Reg::Rax);
                 self.load_mem(Reg::Rax, Reg::Rcx, 8); // elemento i
                 let eh = hint.and_then(|h| list_elem_hint(h, aliases));
+                let lh = layout.and_then(|h| list_elem_hint(h, aliases));
                 self.emit_fits_h(
-                    Reg::Rax, elem, eh.as_ref(), frame, ctx, aliases,
+                    Reg::Rax, elem, eh.as_ref(), lh.as_ref(), frame, ctx,
+                    aliases,
                 )?;
                 self.test_rax();
                 self.jcc(4, &false_l); // je: un elemento no pertenece
@@ -5394,7 +5583,7 @@ impl Asm {
                     self.b.extend(&[0x48, 0x83, 0xC0, disp as u8]);
                     self.b.extend(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
                     let ct: &Ty = ct;
-                    self.emit_fits_h(Reg::Rax, ct, None, frame, ctx, aliases)?;
+                    self.emit_fits_h(Reg::Rax, ct, None, None, frame, ctx, aliases)?;
                     self.test_rax();
                     self.jcc(4, &false_l); // je: par no pertenece
                 }
@@ -5849,7 +6038,7 @@ fn emit_mix_list_printer(a: &mut Asm, name: &str, ptr_elem: &Ty, scalar: &str, a
 /// va con `last` (0x51..: solo q_, sin salto, como las mixtas).
 /// Estado: rbx = cursor, r12 = fin, r13 = inicio, r14 = indice,
 /// [rsp] = len-1.
-fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str) {
+fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str, paired: bool) {
     a.mark(name);
     a.push_reg(Reg::Rbx);
     a.push_reg(Reg::R12);
@@ -5864,7 +6053,12 @@ fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str) {
     a.b.extend(&[0x49, 0x89, 0xC6]); // mov r14, rax = i
     a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
     a.b.extend(&[0x49, 0x89, 0xDD]); // mov r13, rbx (inicio)
-    a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8] (fin)
+    if paired {
+        a.b.extend(&[0x49, 0xC1, 0xE4, 0x04]); // shl r12, 4
+        a.b.extend(&[0x4E, 0x8D, 0x24, 0x23]); // lea r12, [rbx+r12] (fin)
+    } else {
+        a.b.extend(&[0x4E, 0x8D, 0x24, 0xE3]); // lea r12, [rbx+r12*8] (fin)
+    }
     a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
     emit_write_byte(a);
     let lp_loop = a.label();
@@ -5886,13 +6080,47 @@ fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str) {
     a.b.extend(&[0x4C, 0x89, 0xF0]); // mov rax, r14 = i
     a.b.extend(&[0x48, 0x3B, 0x04, 0x24]); // cmp rax, [rsp] = len-1
     a.jcc(4, &lp_last); // je: es el ultimo (el anadido por push)
-    a.call(rest);
+    if paired {
+        // elemento existente de lista pareada: despacho por tag
+        a.b.extend(&[0x48, 0x8B, 0x43, 0x08]); // mov rax,[rbx+8]
+        a.b.extend(&[0x48, 0x85, 0xC0]); // test rax,rax
+        let pf_int = a.label();
+        let pf_done = a.label();
+        a.jcc(4, &pf_int); // je: forma entera
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_real_f");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.jmp(&pf_done);
+        a.mark(&pf_int);
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_int");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.mark(&pf_done);
+    } else {
+        a.call(rest);
+    }
     a.jmp(&lp_next);
     a.mark(&lp_last);
     a.call(last);
     a.mark(&lp_next);
     a.b.extend(&[0x49, 0xFF, 0xC6]); // inc r14
-    a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    if paired {
+        a.b.extend(&[0x48, 0x83, 0xC3, 0x10]); // add rbx, 16
+    } else {
+        a.b.extend(&[0x48, 0x83, 0xC3, 0x08]); // add rbx, 8
+    }
     a.jmp(&lp_loop);
     a.mark(&lp_done);
     a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
@@ -6026,6 +6254,24 @@ fn plan_guard_printer(a: &mut Asm, src: &Ty, dst: &Ty, aliases: &Aliases) -> Opt
 }
 
 /// ¿El tipo (desplegado) es Real? `T or none` cuenta como T.
+/// `Real` exacto (sin uniones): el elemento de una lista pareada.
+fn is_exact_real(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::Base(b) => b == "Real",
+        Ty::Where { base, .. } => is_exact_real(&base, aliases),
+        _ => false,
+    }
+}
+
+/// Lista de `Real` exacto: en el heap va pareada (payload, tag)
+/// por elemento (T-0026 fase 1, contenedores).
+fn list_paired(t: &Ty, aliases: &Aliases) -> bool {
+    match resolve(t, aliases) {
+        Ty::List(e, ..) => is_exact_real(&e, aliases),
+        _ => false,
+    }
+}
+
 fn is_real_ty(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) if b == "Real" => true,
@@ -6158,6 +6404,7 @@ fn rcx_tagged(n: &Node, aliases: &Aliases) -> bool {
             matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
                 && is_real_ty(&n.ty(), aliases)
         }
+        Kind::Index { a, .. } => list_paired(&a.ty(), aliases),
         _ => false,
     }
 }
@@ -6355,9 +6602,19 @@ fn register_pushfail_printer(
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>()
     };
-    let name = format!("q_pushfail_{}_{}", clean(&rest), clean(&last));
-    if !a.pushfail_printers.iter().any(|(n, _, _)| *n == name) {
-        a.pushfail_printers.push((name.clone(), rest, last));
+    let paired = match &e.kind {
+        Kind::Call { args, .. } if args.len() == 2 => {
+            list_paired(&args[0].ty(), aliases)
+        }
+        _ => false,
+    };
+    let name = if paired {
+        format!("q_pushfailp_{}_{}", clean(&rest), clean(&last))
+    } else {
+        format!("q_pushfail_{}_{}", clean(&rest), clean(&last))
+    };
+    if !a.pushfail_printers.iter().any(|(n, _, _, _)| *n == name) {
+        a.pushfail_printers.push((name.clone(), rest, last, paired));
     }
     Some(name)
 }
@@ -6936,11 +7193,25 @@ impl Asm {
     ) -> Result<(), StaticError> {
         match name {
             "push" => {
-                self.emit(&args[0], frame, ctx, aliases)?;
-                self.emit(&args[1], frame, ctx, aliases)?;
-                self.pop_reg(Reg::Rsi); // valor
-                self.pop_reg(Reg::Rdi); // lista
-                self.call("r_list_push"); // rax = lista nueva
+                if list_paired(&args[0].ty(), aliases) {
+                    // pareada (segun la lista fuente, cuyo layout es
+                    // el que se copia): rdi = lista, rsi = payload,
+                    // rdx = tag
+                    self.emit(&args[0], frame, ctx, aliases)?;
+                    self.emit(&args[1], frame, ctx, aliases)?;
+                    self.pop_rax(); // valor
+                    self.emit_tag_for(&args[1], frame, aliases); // rcx = tag
+                    self.b.extend(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+                    self.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+                    self.pop_reg(Reg::Rdi); // lista
+                    self.call("r_list_push_real"); // rax = lista nueva
+                } else {
+                    self.emit(&args[0], frame, ctx, aliases)?;
+                    self.emit(&args[1], frame, ctx, aliases)?;
+                    self.pop_reg(Reg::Rsi); // valor
+                    self.pop_reg(Reg::Rdi); // lista
+                    self.call("r_list_push"); // rax = lista nueva
+                }
             }
             "read" => {
                 self.emit(&args[0], frame, ctx, aliases)?;
@@ -8396,6 +8667,45 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.jmp(&lp_cp);
     a.mark(&lp_fin);
     a.b.extend(&[0x4C, 0x89, 0x0A]); // mov [rdx], r9
+    a.b.push(0xC3); // ret
+
+    // r_list_push_real: rdi = lista pareada, rsi = payload,
+    // rdx = tag -> rax = lista nueva pareada con el par al final.
+    a.mark("r_list_push_real");
+    a.b.extend(&[0x48, 0x8B, 0x07]); // mov rax, [rdi] = n
+    a.b.extend(&[0x48, 0x8D, 0x48, 0x01]); // lea rcx, [rax+1]
+    a.b.extend(&[0x49, 0x89, 0xF8]); // mov r8, rdi (origen)
+    a.b.extend(&[0x49, 0x89, 0xF1]); // mov r9, rsi (payload)
+    a.b.extend(&[0x52]); // push rdx (tag; sobrevive a r_alloc)
+    a.b.extend(&[0x49, 0x89, 0xCA]); // mov r10, rcx (largo nuevo)
+    a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+    a.b.extend(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8 (bytes)
+    a.b.extend(&[0x48, 0x89, 0xD7]); // mov rdi, rdx (tamano)
+    a.call("r_alloc"); // rax = destino
+    a.b.extend(&[0x4C, 0x89, 0x10]); // mov [rax], r10
+    a.b.extend(&[0x41, 0x5B]); // pop r11 (tag)
+    a.b.extend(&[0x50]); // push rax (destino)
+    a.b.extend(&[0x49, 0x8D, 0x70, 0x08]); // lea rsi, [r8+8]
+    a.b.extend(&[0x48, 0x8D, 0x50, 0x08]); // lea rdx, [rax+8]
+    a.b.extend(&[0x49, 0x8D, 0x4A, 0xFF]); // lea rcx, [r10-1]
+    let cp2 = a.label();
+    let fin2 = a.label();
+    a.mark(&cp2);
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+    a.jcc(4, &fin2); // je
+    a.b.extend(&[0x48, 0x8B, 0x06]); // mov rax, [rsi]
+    a.b.extend(&[0x48, 0x89, 0x02]); // mov [rdx], rax
+    a.b.extend(&[0x48, 0x8B, 0x46, 0x08]); // mov rax, [rsi+8]
+    a.b.extend(&[0x48, 0x89, 0x42, 0x08]); // mov [rdx+8], rax
+    a.b.extend(&[0x48, 0x83, 0xC6, 0x10]); // add rsi, 16
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x10]); // add rdx, 16
+    a.b.extend(&[0x48, 0xFF, 0xC9]); // dec rcx
+    a.jmp(&cp2);
+    a.mark(&fin2);
+    a.b.extend(&[0x4C, 0x89, 0x0A]); // mov [rdx], r9
+    a.b.extend(&[0x4C, 0x89, 0x5A, 0x08]); // mov [rdx+8], r11
+    a.b.extend(&[0x58]); // pop rax (destino)
     a.b.push(0xC3); // ret
 
     // r_utf8_ok: rdi = Bytes -> rax 1 (UTF-8 valido) o 0.

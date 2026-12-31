@@ -67,6 +67,9 @@ pub enum TargetStep {
         col: usize,
         /// marcado por check: el contenedor es un mapa (codegen)
         is_map: std::cell::Cell<bool>,
+        /// marcado por check: el elemento es `Real` exacto y la
+        /// lista va pareada (payload, tag) (T-0026 fase 1)
+        paired: std::cell::Cell<bool>,
     },
 }
 
@@ -93,6 +96,9 @@ pub struct Node {
     pub col: usize,
     /// tipo que le dio el chequeador (reglas Lit/Var/Sub/…)
     pub ty: RefCell<Option<Ty>>,
+    /// tipo inferido original si `ty` fue re-anotado con el tipo
+    /// destino (la guarda del contexto Check decide con el inferido)
+    pub src_ty: RefCell<Option<Ty>>,
     /// guarda del contexto Check (seccion 6): valor que debe cumplir
     pub guard: RefCell<Option<Ty>>,
     /// 'or' en modo respaldo (sin none) en vez de booleano
@@ -123,6 +129,7 @@ impl Node {
             line,
             col,
             ty: RefCell::new(None),
+            src_ty: RefCell::new(None),
             guard: RefCell::new(None),
             or_fallback: Cell::new(false),
             infold: Cell::new(None),
@@ -137,6 +144,11 @@ impl Node {
     }
     pub fn ty(&self) -> Ty {
         self.ty.borrow().clone().unwrap_or(Ty::Any)
+    }
+    /// Tipo inferido original (si el nodo fue re-anotado con el
+    /// tipo destino) o el tipo vigente.
+    pub fn src_ty_or_ty(&self) -> Ty {
+        self.src_ty.borrow().clone().unwrap_or_else(|| self.ty())
     }
 }
 
@@ -773,6 +785,7 @@ impl<'a> Parser<'a> {
                             line: bt.line,
                             col: bt.col,
                             is_map: std::cell::Cell::new(false),
+                            paired: std::cell::Cell::new(false),
                         });
                     } else {
                         break;
