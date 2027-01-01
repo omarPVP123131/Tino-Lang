@@ -689,3 +689,23 @@ es representable en el layout plano: presencia o forma
 flotante vivas hacia destinos sin tag. Sigue abierto el
 ticket por ese residual y por la compuerta de imprimir
 `Any` (canales inferidos).
+
+### Residuales honestos documentados (2026-12-21)
+
+- Copia pareado -> plano con `none` vivo (`[[Int|none]] -> [[Int]]`
+  imprimiendo `[[none]]`, clave `none` hacia mapa plano): el
+  layout plano no puede guardar el tag de ausencia y el espec
+  conserva el valor por su quirk de widen. rc 2 honesto de
+  runtime en la copia (nunca `0` falso).
+- Asignacion por indice con `none` vivo sobrescrito antes de
+  observarse (`xs[0] = none; xs[0] = 3`): el chequeo de tag en
+  runtime no puede probar que el slot nunca se observa; rc 2
+  honesto donde el espec imprime `[3]`.
+- Atribucion del mensaje de guarda anidada con `Real`
+  (`xs: [[Bool]] = [[0.0]]`): rc 1 y linea correctos; el texto
+  atribuye el nivel interior (`[0.0]`/`[Bool]`) donde el espec
+  atribuye la raiz (`[[0.0]]`/`[[Bool]]`). Sin `Real`, las
+  guardas interiores ya no se emiten bajo un literal con walker
+  activo (`in_walker_lit`) y la atribucion es a la raiz; con
+  `Real` manda `check_elems` por elemento y el mensaje es el
+  del nivel que falla.

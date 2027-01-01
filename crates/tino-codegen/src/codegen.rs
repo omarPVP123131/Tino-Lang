@@ -679,6 +679,10 @@ struct Ctx {
     /// (residual f1); los literales inferidos planos de
     /// `force_flat_literal` no lo activan
     in_guard_lit: bool,
+    /// dentro de un literal cuya guarda SI corre (walker): las
+    /// guardas de los nodos interiores no se emiten, el walker
+    /// del exterior atribuye el fallo a la raiz (NG2)
+    in_walker_lit: bool,
     /// bucles activos: (etiqueta de salida, etiqueta de continuacion)
     loops: Vec<(String, String)>,
     /// epilogo de la funcion actual (para 'return')
@@ -2997,6 +3001,7 @@ pub fn compile(
         upto: 0,
         in_pred: false,
         in_guard_lit: false,
+        in_walker_lit: false,
         loops: Vec::new(),
         epilogue: None,
         user_print: checked.user_print,
@@ -4778,8 +4783,12 @@ impl Asm {
                             )
                     });
                 let saved_in_guard_lit = ctx.in_guard_lit;
+                let saved_in_walker_lit = ctx.in_walker_lit;
                 if e.guard.borrow().is_some() {
                     ctx.in_guard_lit = true;
+                    if !check_elems {
+                        ctx.in_walker_lit = true;
+                    }
                 }
                 let stride: i64 = if paired { 16 } else { 8 };
                 let n = elems.len() as i64;
@@ -4906,6 +4915,7 @@ impl Asm {
                     // dst ya esta en rax desde heap_alloc
                 }
                 ctx.in_guard_lit = saved_in_guard_lit;
+                ctx.in_walker_lit = saved_in_walker_lit;
                 // el valor queda en rax; el cierre de emit() lo empuja
             }
             Kind::Map { pairs } => {
@@ -5095,8 +5105,12 @@ impl Asm {
                 self.b.extend(&(npair as i32).to_le_bytes());
                 self.b.extend(&[0x48, 0xC7, 0x40, 0x10, 0x00, 0x00, 0x00, 0x00]);
                 let saved_in_guard_lit = ctx.in_guard_lit;
+                let saved_in_walker_lit = ctx.in_walker_lit;
                 if e.guard.borrow().is_some() {
                     ctx.in_guard_lit = true;
+                    if !check_vals && !key_check {
+                        ctx.in_walker_lit = true;
+                    }
                 }
                 if npair > 0 && check_vals {
                     self.b.extend(&[0x50]); // push rax = dst
@@ -5300,6 +5314,7 @@ impl Asm {
                     self.mark(&keydone_l);
                 }
                 ctx.in_guard_lit = saved_in_guard_lit;
+                ctx.in_walker_lit = saved_in_walker_lit;
                 // el valor queda en rax; el cierre de emit() lo empuja
             }
             Kind::Call { f, args } => {
@@ -5888,8 +5903,17 @@ impl Asm {
                 return Err(internal("'stop' fuera de bucle en emit"));
             }
         }
-        // guarda del contexto Check (seccion 6): valor en rax
-        if let Some(g) = e.guard.borrow().clone() {
+        // guarda del contexto Check (seccion 6): valor en rax.
+        // Bajo un literal con walker activo (in_walker_lit) la
+        // guarda interior no se emite: el walker del exterior
+        // chequea el arbol entero y atribuye el fallo al
+        // literal completo, como fit_in del espec (NG2).
+        let guard_now = if ctx.in_walker_lit {
+            None
+        } else {
+            e.guard.borrow().clone()
+        };
+        if let Some(g) = guard_now {
             self.emit_guard(e, &g, frame, ctx, aliases)?;
             self.test_rax();
             match guard_msg(e, &g, aliases) {
