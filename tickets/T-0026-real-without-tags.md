@@ -628,3 +628,20 @@ al literal interno (`[0.0]`/`[Int]` frente a
 (rc 1 en ambos). Casos nuevos en `TestExactCompareT0026`
 (once de paridad, dos honestos de clave). Suite
 385 / 479 subtests y oracle 89/89 en verde.
+
+### Avance: copia con conversion de clave plana -> pareada (2026-12-31)
+
+La copia de mapas con pareado de clave distinto ya no es rc 2
+en la direccion plano -> pareado: `emit_copy_to` sintetiza el
+ktag entero al copiar (el bucle de copia ya lo contemplaba; la
+compuerta era blanket). `[Int: _]` -> `[Int | Real: _]` e
+`[Int: _]` -> `[Int | none: _]` convierten en decl, asignacion,
+retorno, argumento y anidados, con la guarda previa intacta
+(los rechazos por valor siguen rc 1 con el mismo mensaje).
+La direccion contraria (pareado -> plano) sigue rc 2 honesto:
+una clave flotante o ausente se imprimiria como bits y el
+espec conserva la forma. Igual que el descarte de presencia
+en listas/valores (el espec imprime el `none` a traves del
+binder plano; sin tags no hay representacion fiel). Casos en
+`TestExactCompareT0026` (cinco de paridad, uno honesto nuevo).
+Suite 385 / 485 subtests y oracle 89/89 en verde.

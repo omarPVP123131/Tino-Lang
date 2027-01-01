@@ -3225,6 +3225,42 @@ class TestExactCompareT0026(RustBase):
             "main(): none\n"
             "    f(9007199254740993)\n"
         ),
+        "mapa_clave_plana_a_pareada": (
+            "main(): none\n"
+            "    m: [Int: Int] = [1: 2]\n"
+            "    n: [Int | Real: Int] = m\n"
+            "    print(n)\n"
+            "    print(n[1])\n"
+            "    print(n[1.0])\n"
+        ),
+        "mapa_clave_plana_a_presencia": (
+            "main(): none\n"
+            "    m: [Int: Int] = [1: 2, 0: 3]\n"
+            "    n: [Int | none: Int] = m\n"
+            "    print(n)\n"
+            "    print(n[1])\n"
+            "    print(n[0])\n"
+        ),
+        "mapa_clave_plana_retorno": (
+            "f(): [Int | Real: Int]\n"
+            "    m: [Int: Int] = [1: 2]\n"
+            "    return(m)\n"
+            "main(): none\n"
+            "    print(f())\n"
+        ),
+        "mapa_clave_plana_arg": (
+            "g(n: [Int | Real: Int]): none\n"
+            "    print(n)\n"
+            "main(): none\n"
+            "    m: [Int: Int] = [1: 2]\n"
+            "    g(m)\n"
+        ),
+        "mapa_clave_plana_anidada": (
+            "main(): none\n"
+            "    xs: [[Int: Int]] = [[1: 2]]\n"
+            "    ys: [[Int | Real: Int]] = xs\n"
+            "    print(ys)\n"
+        ),
     }
 
     HONEST = {
@@ -3244,6 +3280,12 @@ class TestExactCompareT0026(RustBase):
             "main(): none\n"
             "    m: [Int | none: Text] = [none: \"a\", 0: \"b\"]\n"
             "    n: [Int: Text] = m\n"
+            "    print(n)\n"
+        ),
+        "mapa_clave_pareada_a_plana": (
+            "main(): none\n"
+            "    m: [Int | Real: Int] = [1: 2]\n"
+            "    n: [Int: Int] = m\n"
             "    print(n)\n"
         ),
         "lista_copia_presencia_a_plano": (

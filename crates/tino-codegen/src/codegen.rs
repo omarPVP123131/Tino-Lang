@@ -6323,7 +6323,13 @@ impl Asm {
                 let src_pk = map_key_paired(kty.as_ref(), aliases);
                 let dst_pk = map_key_paired(&dst_kty, aliases)
                     && dst_pk;
-                if src_pk != dst_pk {
+                if src_pk && !dst_pk {
+                    // Descartar ktags: una clave flotante (o
+                    // ausente) se imprimiria como bits en el
+                    // destino plano; el espec conserva la forma
+                    // (rc 0 con otra salida): rc 2 honesto. La
+                    // direccion inversa (plano -> pareado)
+                    // sintetiza el ktag entero en el bucle.
                     return Err(unsupported_plain(
                         "copying maps whose key pairing differs is not compiled yet",
                     ));
