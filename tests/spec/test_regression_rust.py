@@ -2156,12 +2156,20 @@ class TestFitsFormsT0026(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
     def test_presencia_perdida_honest_rc2(self):
+        # La conversion pareado -> plano ahora es en runtime:
+        # el programa compila, y solo un valor en vivo no
+        # representable (tag != 0) cae en el rc 2 honesto, sin
+        # salida falsa. Estos casos fallan antes de imprimir.
         for name, text in self.HONEST.items():
             with self.subTest(program=name):
                 src, exe, _cert, rc, err = self.compile(
                     {"main.tino": text}, name="prog_" + name)
-                self.assertEqual(rc, 2, err)
-                self.assertFalse(os.path.exists(exe))
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(os.path.exists(exe))
+                rc_r, out_r, err_r = run([exe])
+                self.assertEqual(rc_r, 2, err_r)
+                self.assertEqual(out_r, "")
+                self.assertIn("does not support this yet", err_r)
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
 
@@ -3261,9 +3269,181 @@ class TestExactCompareT0026(RustBase):
             "    ys: [[Int | Real: Int]] = xs\n"
             "    print(ys)\n"
         ),
+        "mapa_clave_pareada_a_plana": (
+            "main(): none\n"
+            "    m: [Int | Real: Int] = [1: 2]\n"
+            "    n: [Int: Int] = m\n"
+            "    print(n)\n"
+        ),
+        "copia_lista_presencia_presente": (
+            "main(): none\n"
+            "    xs: [Int | none] = [1, 2]\n"
+            "    ys: [Int] = xs\n"
+            "    print(ys)\n"
+            "    print(ys[0] + ys[1])\n"
+        ),
+        "copia_lista_presencia_vacia": (
+            "main(): none\n"
+            "    xs: [Int | none] = []\n"
+            "    ys: [Int] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_presencia_retorno": (
+            "f(): [Int]\n"
+            "    xs: [Int | none] = [1, 2]\n"
+            "    return xs\n"
+            "main(): none\n"
+            "    print(f())\n"
+        ),
+        "copia_lista_presencia_arg": (
+            "g(ys: [Int]): none\n"
+            "    print(ys)\n"
+            "main(): none\n"
+            "    xs: [Int | none] = [1, 2]\n"
+            "    g(xs)\n"
+        ),
+        "copia_lista_presencia_asignacion": (
+            "main(): none\n"
+            "    xs: [Int | none] = [1, 2]\n"
+            "    ys: [Int] = [9]\n"
+            "    ys = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_presencia_anidada": (
+            "main(): none\n"
+            "    xs: [[Int | none]] = [[1], [2]]\n"
+            "    ys: [[Int]] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_presencia_campo": (
+            "S = (m: [Int | none])\n"
+            "main(): none\n"
+            "    s: S = S(m: [1, 2])\n"
+            "    ys: [Int] = s.m\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_bool_presencia_presente": (
+            "main(): none\n"
+            "    xs: [Bool | none] = [true]\n"
+            "    ys: [Bool] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_bool_presencia_rc1": (
+            "main(): none\n"
+            "    xs: [Bool | none] = [true, none]\n"
+            "    ys: [Bool] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_lista_real_none_a_int_rc1": (
+            "main(): none\n"
+            "    xs: [Real | none] = [0.0, 1]\n"
+            "    ys: [Int] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_mapa_valor_presencia_presente": (
+            "main(): none\n"
+            "    m: [Text: Int | none] = [\"a\": 1]\n"
+            "    n: [Text: Int] = m\n"
+            "    print(n)\n"
+            "    print(n[\"a\"])\n"
+        ),
+        "copia_mapa_valor_bool_rc1": (
+            "main(): none\n"
+            "    m: [Text: Bool | none] = [\"a\": none]\n"
+            "    n: [Text: Bool] = m\n"
+            "    print(n)\n"
+        ),
+        "copia_mapa_clave_presencia_presente": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [1: \"a\"]\n"
+            "    n: [Int: Text] = m\n"
+            "    print(n)\n"
+            "    print(n[1])\n"
+        ),
+        "mapa_clave_real_entera_var": (
+            "main(): none\n"
+            "    x: Real = 2\n"
+            "    m: [Int: Text] = [x: \"a\"]\n"
+            "    print(m)\n"
+        ),
+        "mapa_clave_real_param_entera": (
+            "f(k: Real): none\n"
+            "    m: [Int: Int] = [k: 1]\n"
+            "    print(m)\n"
+            "main(): none\n"
+            "    f(3)\n"
+        ),
+        "lista_literal_none_presente": (
+            "main(): none\n"
+            "    x: Int | none = 5\n"
+            "    xs: [Int] = [x]\n"
+            "    print(xs)\n"
+        ),
+        "mapa_literal_none_presente": (
+            "main(): none\n"
+            "    x: Int | none = 5\n"
+            "    m: [Text: Int] = [\"a\": x]\n"
+            "    print(m)\n"
+        ),
+        "indice_none_presente": (
+            "main(): none\n"
+            "    xs: [Int] = [1]\n"
+            "    x: Int | none = 5\n"
+            "    xs[0] = x\n"
+            "    print(xs)\n"
+        ),
+        "mapa_valor_none_presente": (
+            "main(): none\n"
+            "    m: [Text: Int] = [\"a\": 1]\n"
+            "    x: Int | none = 7\n"
+            "    m[\"a\"] = x\n"
+            "    print(m)\n"
+        ),
+        "campo_none_presente": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    p = P(x: 1)\n"
+            "    v: Int | none = 9\n"
+            "    p.x = v\n"
+            "    print(p)\n"
+        ),
+        "ctor_none_presente": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    v: Int | none = 4\n"
+            "    p = P(x: v)\n"
+            "    print(p)\n"
+        ),
+        "retorno_none_presente": (
+            "f(): Int\n"
+            "    v: Int | none = 5\n"
+            "    return v\n"
+            "main(): none\n"
+            "    print(f())\n"
+        ),
+        "arg_none_presente": (
+            "g(v: Int): none\n"
+            "    print(v)\n"
+            "main(): none\n"
+            "    x: Int | none = 5\n"
+            "    g(x)\n"
+        ),
+        "clave_mapa_none_presente": (
+            "main(): none\n"
+            "    m: [Int: Text] = [1: \"a\"]\n"
+            "    k: Int | none = 1\n"
+            "    m[k] = \"b\"\n"
+            "    print(m)\n"
+        ),
     }
 
-    HONEST = {
+    # Conversion pareado -> plano: el programa compila y un
+    # valor en vivo no representable (tag de presencia o forma
+    # flotante hacia un layout sin tag) cae en runtime rc 2
+    # honesto, antes de cualquier salida. El espec lo ejecuta
+    # (rc 0) conservando la forma que el layout plano no puede
+    # representar.
+    RUNTIME_HONEST = {
         "mapa_clave_real_literal": (
             "main(): none\n"
             "    m: [Int: Int] = [0.0: 1]\n"
@@ -3282,17 +3462,97 @@ class TestExactCompareT0026(RustBase):
             "    n: [Int: Text] = m\n"
             "    print(n)\n"
         ),
-        "mapa_clave_pareada_a_plana": (
-            "main(): none\n"
-            "    m: [Int | Real: Int] = [1: 2]\n"
-            "    n: [Int: Int] = m\n"
-            "    print(n)\n"
-        ),
         "lista_copia_presencia_a_plano": (
             "main(): none\n"
             "    xs: [Int | none] = [none, 2]\n"
             "    ys: [Int] = xs\n"
             "    print(ys)\n"
+        ),
+        "copia_lista_presencia_ausente": (
+            "main(): none\n"
+            "    xs: [Int | none] = [1, none, 2]\n"
+            "    ys: [Int] = xs\n"
+            "    print(ys)\n"
+        ),
+        "copia_mapa_valor_presencia_ausente": (
+            "main(): none\n"
+            "    m: [Text: Int | none] = [\"a\": 1, \"b\": none]\n"
+            "    n: [Text: Int] = m\n"
+            "    print(n)\n"
+        ),
+        "copia_mapa_clave_real_ausente": (
+            "main(): none\n"
+            "    m: [Int | Real: Text] = [1.5: \"a\"]\n"
+            "    n: [Int: Text] = m\n"
+            "    print(n)\n"
+        ),
+        "copia_mapa_clave_presencia_ausente": (
+            "main(): none\n"
+            "    m: [Int | none: Text] = [none: \"a\", 1: \"b\"]\n"
+            "    n: [Int: Text] = m\n"
+            "    print(n)\n"
+        ),
+        "lista_literal_none_ausente": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    xs: [Int] = [x]\n"
+            "    print(xs)\n"
+        ),
+        "mapa_literal_none_ausente": (
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    m: [Text: Int] = [\"a\": x]\n"
+            "    print(m)\n"
+        ),
+        "indice_none_ausente": (
+            "main(): none\n"
+            "    xs: [Int] = [1]\n"
+            "    x: Int | none = none\n"
+            "    xs[0] = x\n"
+            "    print(xs)\n"
+        ),
+        "mapa_valor_none_ausente": (
+            "main(): none\n"
+            "    m: [Text: Int] = [\"a\": 1]\n"
+            "    x: Int | none = none\n"
+            "    m[\"a\"] = x\n"
+            "    print(m)\n"
+        ),
+        "campo_none_ausente": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    p = P(x: 1)\n"
+            "    v: Int | none = none\n"
+            "    p.x = v\n"
+            "    print(p)\n"
+        ),
+        "ctor_none_ausente": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    v: Int | none = none\n"
+            "    p = P(x: v)\n"
+            "    print(p)\n"
+        ),
+        "retorno_none_ausente": (
+            "f(): Int\n"
+            "    v: Int | none = none\n"
+            "    return v\n"
+            "main(): none\n"
+            "    print(f())\n"
+        ),
+        "arg_none_ausente": (
+            "g(v: Int): none\n"
+            "    print(v)\n"
+            "main(): none\n"
+            "    x: Int | none = none\n"
+            "    g(x)\n"
+        ),
+        "clave_mapa_none_ausente": (
+            "main(): none\n"
+            "    m: [Int: Text] = [1: \"a\"]\n"
+            "    k: Int | none = none\n"
+            "    m[k] = \"b\"\n"
+            "    print(m)\n"
         ),
     }
 
@@ -3303,13 +3563,17 @@ class TestExactCompareT0026(RustBase):
                     self.run_both({"main.tino": text})
                 self.assertEqual(tuple_c, tuple_s)
 
-    def test_exact_compare_honest_rc2(self):
-        for name, text in self.HONEST.items():
+    def test_exact_compare_runtime_honest_rc2(self):
+        for name, text in self.RUNTIME_HONEST.items():
             with self.subTest(program=name):
                 src, exe, _cert, rc, err = self.compile(
                     {"main.tino": text}, name="prog_" + name)
-                self.assertEqual(rc, 2, err)
-                self.assertFalse(os.path.exists(exe))
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(os.path.exists(exe))
+                rc_r, out_r, err_r = run([exe])
+                self.assertEqual(rc_r, 2, err_r)
+                self.assertEqual(out_r, "")
+                self.assertIn("does not support this yet", err_r)
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
 

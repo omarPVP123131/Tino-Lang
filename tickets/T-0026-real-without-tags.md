@@ -645,3 +645,47 @@ en listas/valores (el espec imprime el `none` a traves del
 binder plano; sin tags no hay representacion fiel). Casos en
 `TestExactCompareT0026` (cinco de paridad, uno honesto nuevo).
 Suite 385 / 485 subtests y oracle 89/89 en verde.
+
+### Avance: conversion pareado -> plano en runtime y presencia en slots planos (2026-12-21)
+
+Cerrado el rc 2 en compilacion de la copia pareado -> plano:
+ahora la conversion es en runtime. En los bucles de
+`emit_copy_to`, un elemento/valor/clave con tag 0 (entero o
+presente) entra en el layout plano tal cual; con tag 1
+(flotante) o 2 (ausente) no hay representacion fiel sin tag y
+el programa cae en un rc 2 honesto de runtime (mensaje
+"does not support this yet", sin salida falsa; el destino se
+construye en temporal). Cubre copia de listas y mapas (valor
+y clave), anidadas, en declaraciones, asignaciones, retornos,
+argumentos y campos de struct extraidos. Las guardas de forma
+previas siguen mandando donde el espec rechaza (p. ej.
+`[Real|none] -> [Int]` con un `0.0` sigue rc 1 exacto).
+
+Las claves con forma `Real` hacia clave simple (residual f1)
+siguen la misma regla en el build del literal: tag 0 entra
+por el setter plano (paridad: `[x: "a"]` con `x: Real = 2`
+imprime `[2: "a"]`), tag 1 cae en el rc 2 de runtime.
+
+La misma familia cierra las salidas falsas de presencia en
+slots planos, que hoy imprimian `0` en silencio: asignacion
+por indice de lista, valor y clave de mapa, campo de struct,
+constructor, retorno escalar y argumento a parametro plano.
+Si el valor en vivo esta presente, paridad; si esta ausente,
+rc 2 honesto de runtime. Ademas, la guarda de literales
+pareados hacia destino plano ya no rechaza rc 1 la presencia
+viva (el espec la acepta: `[x]` con `x: Int|none = none`
+hacia `[Int]`), y la caminata de guardas sigue el layout real
+del heap (pista del tipo declarado) fuera de la construccion
+de literales: `[Bool|none] -> [Bool]` con un `none` vivo es
+rc 1 exacto como el espec (el `none` cabe en `Int` por el
+quirk de widen, pero no en `Bool`), y la clave `none` cabe
+en cualquier destino plano. Casos en
+`TestExactCompareT0026` (paridad + `RUNTIME_HONEST`) y
+`TestFitsFormsT0026`. Suite 385 / 522 subtests y oracle 89/89
+en verde.
+
+Queda rc 2 (ahora de runtime) solo donde el valor en vivo no
+es representable en el layout plano: presencia o forma
+flotante vivas hacia destinos sin tag. Sigue abierto el
+ticket por ese residual y por la compuerta de imprimir
+`Any` (canales inferidos).

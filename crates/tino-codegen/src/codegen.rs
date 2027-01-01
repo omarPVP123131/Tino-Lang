@@ -4529,6 +4529,9 @@ impl Asm {
                 self.b.extend(&[0x48, 0xB8]); // movabs rax, id
                 self.b.extend(&cid.to_le_bytes());
                 self.store_rbp(base, Reg::Rax);
+                let ctorfail_l = self.label();
+                let mut ctor_pres_check = false;
+                let mut ctor_any_check = false;
                 for (i, arg) in args.iter().enumerate() {
                     let (_, field_paired) = layout
                         .get(i)
@@ -4536,8 +4539,11 @@ impl Asm {
                         .unwrap_or((8 + 8 * i as i32, false));
                     if !field_paired {
                         // Sin tag de presencia el `none` se
-                        // imprimiria `0` en el campo: rc 2 honesto
-                        // (como en listas y mapas sin parear).
+                        // imprimiria `0` en el campo. Conversion
+                        // en runtime: presente (tag /= 2) entra
+                        // tal cual; ausente cae en el rc 2
+                        // honesto tras guardar (el ctor vive en
+                        // la pila y todavia no es visible).
                         let v = &arg.v;
                         let presence_risk =
                             ty_admits_none(&v.src_ty_or_ty(), aliases)
@@ -4549,10 +4555,8 @@ impl Asm {
                         if presence_risk
                             && !matches!(v.kind, Kind::Lit(_))
                         {
-                            return Err(unsupported(
-                                e,
-                                "none values in a struct field whose type has no presence tag are not compiled yet",
-                            ));
+                            ctor_pres_check = true;
+                            ctor_any_check = true;
                         }
                         let ft = match resolve(&e.ty(), aliases) {
                             Ty::Struct(fields) => fields
@@ -4599,7 +4603,24 @@ impl Asm {
                     if paired {
                         self.emit_tag_for(&arg.v, frame, aliases);
                         self.store_rbp(base + off + 8, Reg::Rcx);
+                    } else if ctor_pres_check {
+                        self.emit_tag_for(&arg.v, frame, aliases);
+                        self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                        self.jcc(4, &ctorfail_l); // je: ausente
                     }
+                    // el chequeo es por argumento: se apaga tras
+                    // usarlo (cada campo plano con riesgo chequea
+                    // solo su propio valor)
+                    ctor_pres_check = false;
+                }
+                if ctor_any_check {
+                    let ctordone_l = self.label();
+                    self.jmp(&ctordone_l);
+                    self.mark(&ctorfail_l);
+                    self.emit_rt_unsupported(
+                        "none values in a struct field whose type has no presence tag are not compiled yet",
+                    );
+                    self.mark(&ctordone_l);
                 }
                 self.lea_rbp(base, Reg::Rax);
             }
@@ -4608,6 +4629,53 @@ impl Asm {
                 // [len][e0]...; cada literal crea su propio arbol.
                 // [Real] exacto: pareada (payload, tag) por elemento.
                 let paired = list_paired(&e.ty(), aliases);
+                if paired {
+                    // Literal pareado hacia destino plano con
+                    // presencia viva: la guarda del nodo caminaria
+                    // el heap pareado y rechazaria rc 1 donde el
+                    // espec acepta (imprime el `none`). La copia
+                    // de conversion en el sitio destino chequea
+                    // cada tag en runtime (presente: paridad;
+                    // ausente: rc 2). Sin presencia (o con forma
+                    // `Real`, que atiende check_elems) la guarda
+                    // queda como estaba.
+                    let clear_g = match e.guard.borrow().clone() {
+                        Some(gt) => match resolve(&gt, aliases) {
+                            Ty::List(get, ..) => {
+                                !elem_paired(&get, aliases)
+                                    && !sentinel_presence_ty(
+                                        &get,
+                                        aliases,
+                                    )
+                                    && elems.iter().any(|x| {
+                                        Self::lit_presence_risk(
+                                            x, frame, aliases, 0,
+                                        )
+                                    })
+                                    && !elems.iter().any(|x| {
+                                        Self::real_bearing(
+                                            &x.src_ty_or_ty(),
+                                            aliases,
+                                            0,
+                                        ) || Self::real_bearing(
+                                            &x.ty(),
+                                            aliases,
+                                            0,
+                                        ) || Self::real_bearing(
+                                            &eff_ty(x, frame, aliases),
+                                            aliases,
+                                            0,
+                                        )
+                                    })
+                            }
+                            _ => false,
+                        },
+                        None => false,
+                    };
+                    if clear_g {
+                        e.guard.replace(None);
+                    }
+                }
                 if !paired {
                     // Sin parear no hay tags en el heap: un elemento
                     // `none` se imprimiria `0` (salida falsa). El
@@ -4873,15 +4941,18 @@ impl Asm {
                     }
                 }
                 let parent_checked = ctx.in_guard_lit;
-                if !paired_k
+                // Clave con forma `Real` en un mapa de clave
+                // simple: el espec la acepta (si es entera) y la
+                // conserva al imprimir (`[0.0: 1]`); sin ktag
+                // guardado la forma flotante se pierde en
+                // silencio. Conversion en runtime (residual f1):
+                // clave con tag 0 (entero) entra por el setter
+                // plano tal cual; con tag 1 (flotante) no hay
+                // representacion fiel sin ktag: rc 2 honesto de
+                // runtime, chequeado por par en el build.
+                let key_check = !paired_k
                     && (parent_checked || e.guard.borrow().is_some())
-                {
-                    // Clave con forma `Real` en un mapa de clave
-                    // simple: el espec la acepta (si es entera) y
-                    // la conserva al imprimir (`[0.0: 1]`); sin
-                    // ktag guardado la forma se pierde en
-                    // silencio: rc 2 honesto (residual f1).
-                    let key_risky = pairs.iter().any(|(k, _)| {
+                    && pairs.iter().any(|(k, _)| {
                         Self::real_bearing(&k.src_ty_or_ty(), aliases, 0)
                             || Self::real_bearing(&k.ty(), aliases, 0)
                             || Self::real_bearing(
@@ -4890,11 +4961,71 @@ impl Asm {
                                 0,
                             )
                     });
-                    if key_risky {
-                        return Err(unsupported(
-                            e,
-                            "Real-form keys in a map whose key type has no form tag are not compiled yet",
-                        ));
+                let keyfail_l = if key_check {
+                    Some(self.label())
+                } else {
+                    None
+                };
+                if paired_v {
+                    // Igual que en listas: literal pareado hacia
+                    // destino plano con presencia viva en los
+                    // valores. La guarda caminaria tags y
+                    // rechazaria rc 1 donde el espec acepta; la
+                    // copia de conversion chequea en runtime.
+                    // Con claves/valores `Real` no se toca (los
+                    // atienden key_check y check_vals).
+                    let clear_g = match e.guard.borrow().clone() {
+                        Some(gt) => match resolve(&gt, aliases) {
+                            Ty::Map(_, gv, ..) => {
+                                !elem_paired(&gv, aliases)
+                                    && !sentinel_presence_ty(
+                                        &gv,
+                                        aliases,
+                                    )
+                                    && pairs.iter().any(|(_, v)| {
+                                        Self::lit_presence_risk(
+                                            v, frame, aliases, 0,
+                                        )
+                                    })
+                                    && !pairs.iter().any(|(k, v)| {
+                                        Self::real_bearing(
+                                            &k.src_ty_or_ty(),
+                                            aliases,
+                                            0,
+                                        )
+                                            || Self::real_bearing(
+                                                &k.ty(),
+                                                aliases,
+                                                0,
+                                            )
+                                            || Self::real_bearing(
+                                                &eff_ty(k, frame, aliases),
+                                                aliases,
+                                                0,
+                                            )
+                                            || Self::real_bearing(
+                                                &v.src_ty_or_ty(),
+                                                aliases,
+                                                0,
+                                            )
+                                            || Self::real_bearing(
+                                                &v.ty(),
+                                                aliases,
+                                                0,
+                                            )
+                                            || Self::real_bearing(
+                                                &eff_ty(v, frame, aliases),
+                                                aliases,
+                                                0,
+                                            )
+                                    })
+                            }
+                            _ => false,
+                        },
+                        None => false,
+                    };
+                    if clear_g {
+                        e.guard.replace(None);
                     }
                 }
                 // Valores con forma `Real` hacia un valor destino
@@ -4961,6 +5092,14 @@ impl Asm {
                     // pila: dst, [k,kt,v,vt] por par (vt arriba);
                     // par i: vt@[rsp+32*(m-1-i)], v@+8, kt@+16,
                     // k@+24; dst@[rsp+32m]
+                    if let Some(fl) = &keyfail_l {
+                        for i in 0..npair {
+                            let d = (32 * (npair - 1 - i)) as i32;
+                            self.load_mem(Reg::Rcx, Reg::Rsp, d + 16);
+                            self.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+                            self.jcc(5, fl); // jne: forma flotante
+                        }
+                    }
                     let fail_l = self.label();
                     let ok_l = self.label();
                     let dvt = dest_val_ty.clone().unwrap();
@@ -5069,6 +5208,12 @@ impl Asm {
                             // pisa rcx): slot propio bajo la clave
                             self.emit_tag_for(k, frame, aliases);
                             self.b.extend(&[0x51]); // push tag clave
+                        } else if let Some(fl) = &keyfail_l {
+                            // clave simple: forma flotante (tag 1)
+                            // no representable -> rc 2 de runtime
+                            self.emit_tag_for(k, frame, aliases);
+                            self.b.extend(&[0x48, 0x83, 0xF9, 0x00]); // cmp rcx, 0
+                            self.jcc(5, fl); // jne: forma flotante
                         }
                         self.b.extend(&[0x50]); // push clave
                         self.emit(v, frame, ctx, aliases)?;
@@ -5121,6 +5266,15 @@ impl Asm {
                         }
                     }
                     self.b.extend(&[0x58]); // pop rax = dst
+                }
+                if let Some(fl) = &keyfail_l {
+                    let keydone_l = self.label();
+                    self.jmp(&keydone_l);
+                    self.mark(fl);
+                    self.emit_rt_unsupported(
+                        "Real-form keys in a map whose key type has no form tag are not compiled yet",
+                    );
+                    self.mark(&keydone_l);
                 }
                 ctx.in_guard_lit = saved_in_guard_lit;
                 // el valor queda en rax; el cierre de emit() lo empuja
@@ -5499,6 +5653,26 @@ impl Asm {
                                         )?;
                                         self.push_rax();
                                     }
+                                }
+                            }
+                            if let Some(pt) = param_tys.get(i) {
+                                if !ty_admits_none(pt, aliases)
+                                    && ty_admits_none(
+                                        &eff_ty(arg, frame, aliases),
+                                        aliases,
+                                    )
+                                {
+                                    // parametro sin `none`: un
+                                    // `none` en vivo se imprimiria
+                                    // `0` dentro del callee (el tag
+                                    // puede viajar etiquetado y aun
+                                    // asi nadie lo consulta para un
+                                    // tipo plano)
+                                    self.emit_tag_for(arg, frame, aliases);
+                                    self.emit_tag_rc2_guard(
+                                        "none values in a parameter whose type has no presence tag are not compiled yet",
+                                        true,
+                                    );
                                 }
                             }
                             if tagged_args[i] {
@@ -6166,19 +6340,16 @@ impl Asm {
                 let src_paired = elem_paired(&elem, aliases);
                 let (dst_elem, dst_paired) =
                     dst_list_elem(dst_ty, &elem, aliases);
-                if src_paired && !dst_paired {
-                    // La conversion descarta los tags: un `none`
-                    // se imprimiria `0` en el destino plano y un
-                    // flotante entero en un rango se imprimiria
-                    // como bits. El espec conserva la forma (rc 0
-                    // con otra salida): rc 2 honesto.
-                    let presence_loss = ty_admits_none(&elem, aliases);
-                    if presence_loss {
-                        return Err(unsupported_plain(
-                            "dropping element tags (presence or float form) in a list copy is not compiled yet",
-                        ));
-                    }
-                }
+                // Pareado -> plano: la conversion ahora es en
+                // runtime (ver el chequeo del tag en el bucle): un
+                // elemento con tag 0 (entero/presente) cabe en el
+                // layout plano tal cual; un `none` o una forma
+                // flotante no tienen representacion fiel sin tag y
+                // caen en el rc 2 honesto de runtime. Las guardas
+                // de forma (cuando el contexto las trae) ya
+                // rechazaron lo rechazable con el mensaje del
+                // espec antes de copiar.
+                let drop_tags = src_paired && !dst_paired;
                 if !dst_paired && copy_intform_risk(&elem, &dst_elem, aliases) {
                     return Err(unsupported_plain(
                         "copying integer-form values into a list whose element type mixes Real with a pointer type is not compiled yet",
@@ -6204,6 +6375,11 @@ impl Asm {
                 self.b.extend(&[0x4D, 0x89, 0x2F]); // mov [r15], r13
                 let loop_l = self.label();
                 let done = self.label();
+                let drop_fail = if drop_tags {
+                    Some(self.label())
+                } else {
+                    None
+                };
                 self.mark(&loop_l);
                 self.b.extend(&[0x4D, 0x39, 0xEC]); // cmp r13, r12
                 self.jcc(4, &done); // je (i == n)
@@ -6213,6 +6389,12 @@ impl Asm {
                     self.b.extend(&[0x49, 0xC1, 0xE0, 0x04]); // shl r8, 4
                     self.b.extend(&[0x4F, 0x8D, 0x44, 0x06, 0x08]); // lea r8,[r14+r8+8]
                     self.b.extend(&[0x4D, 0x8B, 0x58, 0x08]); // mov r11,[r8+8] (tag)
+                    if let Some(fl) = &drop_fail {
+                        // descarte de tags: solo el tag 0 (entero o
+                        // presente) es fiel en el destino plano
+                        self.b.extend(&[0x49, 0x83, 0xFB, 0x00]); // cmp r11, 0
+                        self.jcc(5, fl); // jne: no representable
+                    }
                 } else {
                     self.b.extend(&[0x4F, 0x8D, 0x44, 0xE6, 0x08]); // lea r8,[r14+r12*8+8]
                 }
@@ -6250,6 +6432,17 @@ impl Asm {
                 self.b.push(0x41); self.b.push(0x5E); // pop r14
                 self.b.push(0x41); self.b.push(0x5D); // pop r13
                 self.b.push(0x41); self.b.push(0x5C); // pop r12
+                if let Some(fl) = &drop_fail {
+                    // el fallo sale del proceso: el camino feliz
+                    // salta el bloque (la pila ya esta restaurada)
+                    let end_l = self.label();
+                    self.jmp(&end_l);
+                    self.mark(fl);
+                    self.emit_rt_unsupported(
+                        "dropping element tags (presence or float form) in a list copy is not compiled yet",
+                    );
+                    self.mark(&end_l);
+                }
                 Ok(())
             }
             Ty::Struct(fields) => {
@@ -6323,29 +6516,25 @@ impl Asm {
                 let src_pk = map_key_paired(kty.as_ref(), aliases);
                 let dst_pk = map_key_paired(&dst_kty, aliases)
                     && dst_pk;
-                if src_pk && !dst_pk {
-                    // Descartar ktags: una clave flotante (o
-                    // ausente) se imprimiria como bits en el
-                    // destino plano; el espec conserva la forma
-                    // (rc 0 con otra salida): rc 2 honesto. La
-                    // direccion inversa (plano -> pareado)
-                    // sintetiza el ktag entero en el bucle.
-                    return Err(unsupported_plain(
-                        "copying maps whose key pairing differs is not compiled yet",
-                    ));
-                }
+                // Descartar tags (clave o valor): conversion en
+                // runtime, como en listas. Solo el tag 0 (entero
+                // o presente) cabe en el destino plano; el resto
+                // cae en el rc 2 honesto de runtime (el bucle
+                // chequea cada tag antes de descartarlo). La
+                // direccion inversa (plano -> pareado) sintetiza
+                // el tag entero en el bucle, como hasta ahora.
                 let stride_src = map_stride(src_paired_v, src_pk);
                 let stride_dst = map_stride(dst_paired_v, dst_pk);
-                if src_paired_v
-                    && !dst_paired_v
-                    && ty_admits_none(vty.as_ref(), aliases)
-                {
-                    // La conversion descarta la presencia (el
-                    // `none` se imprimiria `0`): rc 2 honesto.
-                    return Err(unsupported_plain(
-                        "dropping value presence tags in a map copy is not compiled yet",
-                    ));
-                }
+                let drop_fail_v = if src_paired_v && !dst_paired_v {
+                    Some(self.label())
+                } else {
+                    None
+                };
+                let drop_fail_k = if src_pk && !dst_pk {
+                    Some(self.label())
+                } else {
+                    None
+                };
                 if !dst_paired_v
                     && copy_intform_risk(vty.as_ref(), &dst_vty, aliases)
                 {
@@ -6442,13 +6631,20 @@ impl Asm {
                     );
                     self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 }
-                for (src_dp, dst_dp, src_off, dst_off) in [
-                    (src_paired_v, dst_paired_v, 40u8, 40u8),
+                for (src_dp, dst_dp, src_off, dst_off, drop_l) in [
+                    (
+                        src_paired_v,
+                        dst_paired_v,
+                        40u8,
+                        40u8,
+                        &drop_fail_v,
+                    ),
                     (
                         src_pk,
                         dst_pk,
                         if src_paired_v { 48u8 } else { 40u8 },
                         if dst_paired_v { 48u8 } else { 40u8 },
+                        &drop_fail_k,
                     ),
                 ] {
                     if src_dp || dst_dp {
@@ -6463,6 +6659,14 @@ impl Asm {
                                 stride_src,
                             );
                             self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
+                            if let Some(fl) = drop_l {
+                                // descarte: solo el tag 0 cabe en
+                                // el destino plano sin tag
+                                self.b.extend(&[
+                                    0x49, 0x83, 0xF8, 0x00,
+                                ]); // cmp r8, 0
+                                self.jcc(5, fl); // jne: no representable
+                            }
                         } else {
                             self.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8
                         }
@@ -6489,6 +6693,23 @@ impl Asm {
                 self.b.push(0x41); self.b.push(0x5E); // pop r14
                 self.b.push(0x41); self.b.push(0x5D); // pop r13
                 self.b.push(0x41); self.b.push(0x5C); // pop r12
+                if drop_fail_v.is_some() || drop_fail_k.is_some() {
+                    let end_l = self.label();
+                    self.jmp(&end_l);
+                    if let Some(fl) = &drop_fail_v {
+                        self.mark(fl);
+                        self.emit_rt_unsupported(
+                            "dropping value presence tags in a map copy is not compiled yet",
+                        );
+                    }
+                    if let Some(fl) = &drop_fail_k {
+                        self.mark(fl);
+                        self.emit_rt_unsupported(
+                            "copying maps whose key pairing differs is not compiled yet",
+                        );
+                    }
+                    self.mark(&end_l);
+                }
                 Ok(())
             }
             _ => Ok(()), // escalar/texto/atomos: identidad
@@ -6667,6 +6888,22 @@ impl Asm {
                             }
                         }
                     }
+                    let map_pres_check = !paired_step
+                        && !sentinel_presence_ty(
+                            &path_leaf_ty(
+                                &assign_dst_ty(st, frame),
+                                path,
+                                aliases,
+                            ),
+                            aliases,
+                        )
+                        && (ty_admits_none(
+                            &eff_ty(init, frame, aliases),
+                            aliases,
+                        ) || ty_admits_none(
+                            &init.src_ty_or_ty(),
+                            aliases,
+                        ));
                     if paired_step {
                         self.emit(init, frame, ctx, aliases)?;
                         self.pop_rax();
@@ -6675,6 +6912,18 @@ impl Asm {
                         self.b.extend(&[0x50]); // push valor: [val][tag]
                     } else {
                         self.emit(init, frame, ctx, aliases)?;
+                        if map_pres_check {
+                            // valor plano sin presencia: un `none`
+                            // en vivo daria rc 2 honesto en vez de
+                            // imprimirse `0` (salida falsa)
+                            self.pop_rax();
+                            self.emit_tag_for(init, frame, aliases);
+                            self.emit_tag_rc2_guard(
+                                "none values in a map whose value type has no presence tag are not compiled yet",
+                                true,
+                            );
+                            self.push_rax();
+                        }
                     } // valor en pila
                     let np = path.len();
                     self.emit_place_rooted(
@@ -6704,6 +6953,20 @@ impl Asm {
                         // sobre la pila: [ktag][clave][mapa][valor]
                         self.emit_tag_for(&idx_node, frame, aliases);
                         self.b.extend(&[0x51]); // push ktag
+                    } else if !sentinel_presence_ty(&ckt, aliases)
+                        && ty_admits_none(
+                            &eff_ty(&idx_node, frame, aliases),
+                            aliases,
+                        )
+                    {
+                        // clave plana sin presencia: un `none`
+                        // en vivo daria rc 2 honesto en vez de
+                        // guardar una clave `0` falsa
+                        self.emit_tag_for(&idx_node, frame, aliases);
+                        self.emit_tag_rc2_guard(
+                            "none keys in a map whose key type has no presence tag are not compiled yet",
+                            true,
+                        );
                     }
                     let dst_ty = path_leaf_ty(
                         &assign_dst_ty(st, frame),
@@ -6797,6 +7060,27 @@ impl Asm {
                         ));
                     }
                     self.emit(init, frame, ctx, aliases)?; // valor en pila
+                    if !sentinel_presence_ty(&dst_ty0, aliases)
+                        && (ty_admits_none(
+                            &eff_ty(init, frame, aliases),
+                            aliases,
+                        ) || ty_admits_none(
+                            &init.src_ty_or_ty(),
+                            aliases,
+                        ))
+                    {
+                        // slot plano sin tag de presencia: un
+                        // `none` en vivo se imprimiria `0`
+                        // (salida falsa); presente entra tal cual.
+                        // El tag viene del slot de la var origen,
+                        // de rcx etiquetado o del centinela; el
+                        // respaldo por rango nunca da 2.
+                        self.emit_tag_for(init, frame, aliases);
+                        self.emit_tag_rc2_guard(
+                            "none values in a container slot whose type has no presence tag are not compiled yet",
+                            true,
+                        );
+                    }
                     self.emit_place_rooted(st, path, frame, ctx, aliases)?; // dir
                     self.pop_rcx(); // valor
                     let dst_ty = path_leaf_ty(
@@ -7061,6 +7345,22 @@ impl Asm {
                 if ctx.ret_tagged {
                     // el tag de retorno viaja en rcx junto al payload
                     self.emit_tag_for(e, frame, aliases);
+                } else if let Some(rt) = ctx.ret_ty.clone() {
+                    if !ty_admits_none(&rt, aliases)
+                        && ty_admits_none(
+                            &eff_ty(e, frame, aliases),
+                            aliases,
+                        )
+                    {
+                        // retorno plano sin tag: un `none` en
+                        // vivo no tiene representacion fiel en
+                        // el llamador (imprimiria `0`)
+                        self.emit_tag_for(e, frame, aliases);
+                        self.emit_tag_rc2_guard(
+                            "none values in a return whose type has no presence tag are not compiled yet",
+                            true,
+                        );
+                    }
                 }
                 let ep = ctx
                     .epilogue
@@ -8807,6 +9107,41 @@ impl Asm {
         }
     }
 
+    /// Fallo honesto en runtime (rc 2): escribe el mensaje de
+    /// "does not support this yet" en stderr y sale con 2. Para
+    /// conversiones cuyo valor en vivo no cabe en el layout
+    /// destino plano (presencia/forma sin tag que la represente):
+    /// no hay salida falsa; el destino se construye en temporal
+    /// y todavia nada visible fallo.
+    fn emit_rt_unsupported(&mut self, msg: &str) {
+        let txt = format!("error: the compiler does not support this yet: {msg}\n");
+        let lab = self.str_blob(txt.clone().into_bytes());
+        self.mov_rsi_label(&lab);
+        self.mov_edx(txt.len() as i32);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+        self.mov_edi(2);
+        self.mov_eax(60); // exit(2)
+        self.syscall();
+    }
+
+    /// Chequeo de tag en rcx: si cumple la condicion (==2 cuando
+    /// `eq2`, !=0 en caso contrario) emite el fallo honesto rc 2.
+    /// El bloque de fallo nunca retorna (exit), asi que el estado
+    /// de la pila al saltar a el es irrelevante.
+    fn emit_tag_rc2_guard(&mut self, msg: &str, eq2: bool) {
+        let fail_l = self.label();
+        let ok_l = self.label();
+        // cmp rcx, imm
+        self.b.extend(&[0x48, 0x83, 0xF9, if eq2 { 2 } else { 0 }]);
+        self.jcc(if eq2 { 4 } else { 5 }, &fail_l); // je / jne
+        self.jmp(&ok_l);
+        self.mark(&fail_l);
+        self.emit_rt_unsupported(msg);
+        self.mark(&ok_l);
+    }
+
     /// Mensaje dinamico de guarda fallida: r9 = valor a
     /// renderizar con `printer`; escribe
     /// `error: value <v> does not fit <dest> (line N)` en
@@ -8863,6 +9198,39 @@ impl Asm {
     /// ¿El tipo puede portar la forma flotante de un `Real`
     /// (exacto o union numerica con `Real`), tambien anidada en
     /// un contenedor? Acotado en profundidad.
+    /// ¿El nodo (o un literal anidado dentro de el) puede traer
+    /// un `none` vivo no literal (variable/lectura de presencia)?
+    /// Para clasificar guardas de literales pareados hacia
+    /// destinos planos: la copia de conversion los chequea en
+    /// runtime por tag; la guarda del literal no debe rechazarlos
+    /// rc 1 (el espec los acepta e imprime el `none`).
+    fn lit_presence_risk(
+        n: &Node,
+        frame: &Frame,
+        aliases: &Aliases,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let direct = !matches!(n.kind, Kind::Lit(_))
+            && (ty_admits_none(&n.src_ty_or_ty(), aliases)
+                || ty_admits_none(&n.ty(), aliases)
+                || ty_admits_none(&eff_ty(n, frame, aliases), aliases));
+        if direct {
+            return true;
+        }
+        match &n.kind {
+            Kind::List { elems } => elems
+                .iter()
+                .any(|x| Self::lit_presence_risk(x, frame, aliases, depth + 1)),
+            Kind::Map { pairs } => pairs.iter().any(|(_, v)| {
+                Self::lit_presence_risk(v, frame, aliases, depth + 1)
+            }),
+            _ => false,
+        }
+    }
+
     fn real_bearing(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
         if depth > 3 {
             return false;
@@ -9068,8 +9436,23 @@ impl Asm {
         // rcx = tag de forma del candidato (lo apartan y
         // consumen los predicados `where` via cand_tag/pred_tag)
         self.emit_tag_for(e, frame, aliases);
+        // La pista de layout del heap: en lecturas (variable,
+        // indice, campo) el valor vive con el layout del tipo
+        // declarado, no con el ensanchado del checker
+        // (`[Bool|none]` ensancha a `[Bool]` y el walker leeria
+        // el heap pareado a paso plano, dejando pasar un
+        // `none` hacia `[Bool]`).
+        let eff_t = eff_ty(e, frame, aliases);
+        let hint_t = if matches!(
+            e.kind,
+            Kind::Var(_) | Kind::Index { .. } | Kind::Field { .. }
+        ) {
+            &eff_t
+        } else {
+            &src_t
+        };
         let r = self.emit_fits_h(
-            Reg::Rax, g, Some(&src_t), Some(&layout_t), frame, ctx, aliases,
+            Reg::Rax, g, Some(hint_t), Some(&layout_t), frame, ctx, aliases,
         );
         self.mark(&absent_end);
         r
@@ -9156,8 +9539,15 @@ impl Asm {
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
                 self.jcc(4, &fail_l); // je: forma flotante
             }
-            self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
-            self.jcc(4, &fail_l); // je: ausente
+            // El ausente cabe en Int (quirk de widen del espec:
+            // `x: Int = v` y `[Int|none] -> [Int]` aceptan el
+            // `none` vivo); en Bool/Text/Bytes/punteros/Real no.
+            let absent_ok =
+                matches!(&t, Ty::Base(b) if b == "Int");
+            if !absent_ok {
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                self.jcc(4, &fail_l); // je: ausente
+            }
             self.jmp(&ok_l);
             self.mark(&fail_l);
             self.mov_rax_imm32(0);
@@ -9421,17 +9811,29 @@ impl Asm {
                 self.load_mem(Reg::Rax, Reg::Rsp, 0); // i
                 // paso segun el layout real del valor (pareada si
                 // el elemento es Real exacto: se saltan los tags)
+                // El heap del candidato sigue el layout de su
+                // tipo origen (una variable/lamada pareada), no
+                // el destino plano: fuera de un literal en
+                // construccion (in_guard_lit), la pista manda.
+                // Dentro del literal el heap ya va en layout
+                // destino y manda layout.
                 let paired_walk = layout
                     .map(|l| list_paired(l, aliases))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || (!ctx.in_guard_lit
+                        && hint.map_or(false, |h| {
+                            list_paired(h, aliases)
+                        }));
                 self.b.extend(&[0x48, 0xC1, 0xE0, if paired_walk { 0x04 } else { 0x03 }]); // shl rax, 3|4
                 self.add_rr(Reg::Rcx, Reg::Rax);
                 self.load_mem(Reg::Rax, Reg::Rcx, 8); // elemento i
                 if paired_walk && is_int_target(elem, aliases) {
-                    // con tag flotante (o ausente) el elemento no
-                    // es Int: el tag va tras el payload ([rcx+16])
-                    self.b.extend(&[0x48, 0x83, 0x79, 0x10, 0x00]); // cmp qword [rcx+16], 0
-                    self.jcc(5, &false_l); // jne: forma flotante
+                    // con tag flotante el elemento no es Int: el
+                    // tag va tras el payload ([rcx+16]); el
+                    // ausente (2) si cabe en Int (quirk) y lo
+                    // decide la recursion escalar
+                    self.b.extend(&[0x48, 0x83, 0x79, 0x10, 0x01]); // cmp qword [rcx+16], 1
+                    self.jcc(4, &false_l); // je: forma flotante
                 }
                 if paired_walk {
                     self.load_mem(Reg::Rcx, Reg::Rcx, 16); // tag del elemento
@@ -9477,13 +9879,26 @@ impl Asm {
                 // layout).
                 let paired_walk = layout
                     .map(|l| map_paired(l, aliases))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || (!ctx.in_guard_lit
+                        && hint.map_or(false, |h| {
+                            map_paired(h, aliases)
+                        }));
                 let paired_walk_k = layout
                     .map(|l| match resolve(l, aliases) {
                         Ty::Map(k2, ..) => map_key_paired(&k2, aliases),
                         _ => false,
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || (!ctx.in_guard_lit
+                        && hint.map_or(false, |h| {
+                            match resolve(h, aliases) {
+                                Ty::Map(k2, ..) => {
+                                    map_key_paired(&k2, aliases)
+                                }
+                                _ => false,
+                            }
+                        }));
                 let stride_walk = map_stride(paired_walk, paired_walk_k);
                 let key_layout = layout.and_then(|l| {
                     match resolve(l, aliases) {
@@ -9539,19 +9954,28 @@ impl Asm {
                         && paired_walk
                         && is_int_target(ct, aliases)
                     {
-                        // valor con tag flotante no es Int
-                        self.b.extend(&[0x48, 0x83, 0x78, 0x08, 0x00]); // cmp qword [rax+8], 0
-                        self.jcc(5, &false_l); // jne: forma flotante
+                        // valor con tag flotante no es Int (el
+                        // ausente cabe en Int: decide la recursion)
+                        self.b.extend(&[0x48, 0x83, 0x78, 0x08, 0x01]); // cmp qword [rax+8], 1
+                        self.jcc(4, &false_l); // je: forma flotante
                     }
+                    let mut key_skip_l: Option<String> = None;
                     if disp == 24 && paired_walk_k {
                         // ktag a +16|24 desde el slot de la clave
                         let kt_off: i32 = if paired_walk { 24 } else { 16 };
                         if is_int_target(ct, aliases) {
                             // clave con tag flotante no es Int
-                            self.b.extend(&[0x48, 0x83, 0x78, kt_off as u8, 0x00]); // cmp qword [rax+kt], 0
-                            self.jcc(5, &false_l); // jne: forma flotante
+                            self.b.extend(&[0x48, 0x83, 0x78, kt_off as u8, 0x01]); // cmp qword [rax+kt], 1
+                            self.jcc(4, &false_l); // je: forma flotante
                         }
                         self.b.extend(&[0x48, 0x8B, 0x48, kt_off as u8]); // mov rcx,[rax+kt]
+                        // clave ausente: en el espec la clave
+                        // `none` cabe en cualquier destino plano
+                        // (se imprime tal cual); no se recursa
+                        let sk = self.label();
+                        self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                        self.jcc(4, &sk); // je: clave ausente
+                        key_skip_l = Some(sk);
                     } else if paired_walk && disp == 32 {
                         self.load_mem(Reg::Rcx, Reg::Rax, 8); // tag del valor
                     }
@@ -9573,6 +9997,9 @@ impl Asm {
                     )?;
                     self.test_rax();
                     self.jcc(4, &false_l); // je: par no pertenece
+                    if let Some(sk) = &key_skip_l {
+                        self.mark(sk);
+                    }
                 }
                 self.load_mem(Reg::Rax, Reg::Rsp, 0);
                 self.add_ri32(Reg::Rax, 1);

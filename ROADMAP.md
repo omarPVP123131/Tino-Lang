@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **377 tests** (sin warnings en los crates de Rust);
+- Suite verde: **385 tests** (sin warnings en los crates de Rust);
   corpus oracle 89/89.
 - Cerrados: T-0001 a T-0025 y T-0027/T-0029/T-0030. Abiertos:
   T-0026 (tags de `Real`, ver abajo) y T-0028 (igualdad dinámica).
@@ -57,8 +57,10 @@ limitación declarada y el cambio de semántica numérica.
   Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
 - [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
   la presencia en claves de mapa y en contenedores centinela
-  quedó cerrada (residual 9, salvo la conversión de copia
-  pareado -> plano, rc 2 honesto; ver ticket). La forma `Real`
+  quedó cerrada (residual 9); la conversión de copia
+  pareado -> plano convierte en runtime (tag 0 en paridad;
+  presencia/flotante vivos rc 2 honesto de runtime, ver
+  ticket). La forma `Real`
   de elementos/valores en literales hacia contenedores planos
   quedó cerrada (residual f1, guardas por elemento en el
   build); las claves `Real` hacia clave simple son rc 2
