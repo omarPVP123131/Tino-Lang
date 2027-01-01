@@ -636,6 +636,113 @@ class TestDynamicEqualityT0028(RustBase):
                 self.assertNotEqual(rc_s, 2)
 
 
+class TestChannelInference(RustBase):
+    """Inferencia del elemento de canal desde los `send`
+    (check_block2): un canal inferido `Chan(Any)` se refina a
+    la union de los tipos enviados por nombre directo, sin
+    escapes ni `send`/`recv` de usuario. La pasada refinada
+    limpia retira la compuerta `Any` de imprimir/recibir."""
+
+    CASES = {
+        "envio_int_directo": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    print(recv(x))\n"
+        ),
+        "envio_texto_directo": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, \"a\")\n"
+            "    print(recv(x))\n"
+        ),
+        "envio_bool_directo": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, true)\n"
+            "    print(recv(x))\n"
+        ),
+        "recv_a_variable": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    y = recv(x)\n"
+            "    print(y)\n"
+        ),
+        "recv_en_comparacion": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    print(recv(x) == 5)\n"
+        ),
+        "envios_heterogeneos": (
+            "main(): none\n"
+            "    x = channel(2)\n"
+            "    send(x, 5)\n"
+            "    send(x, \"a\")\n"
+            "    print(recv(x))\n"
+        ),
+        "dos_recv_en_orden": (
+            "main(): none\n"
+            "    x = channel(2)\n"
+            "    send(x, 5)\n"
+            "    send(x, 6)\n"
+            "    print(recv(x))\n"
+            "    print(recv(x))\n"
+        ),
+    }
+
+    def test_channel_inference_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
+
+    # Con escape (alias, almacenado, envio de un `recv` sin
+    # refinar) o sin envios no hay elemento cerrable: rc 2
+    # honesto de compilacion, nunca salida falsa.
+    HONEST = {
+        "canal_con_alias": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    y = x\n"
+            "    send(y, 5)\n"
+            "    print(recv(x))\n"
+        ),
+        "canal_en_lista": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    xs = [x]\n"
+            "    send(xs[0], 5)\n"
+            "    print(recv(x))\n"
+        ),
+        "envio_desde_otro_recv": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    z = channel(1)\n"
+            "    send(x, recv(z))\n"
+            "    print(recv(x))\n"
+        ),
+        "sin_envios": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    print(recv(x))\n"
+        ),
+    }
+
+    def test_channel_inference_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 class TestPrintTextTopLevel(RustBase):
     """T-0001: print(Text) usa render (RFC 0003 §7): entrecomillado."""
 
