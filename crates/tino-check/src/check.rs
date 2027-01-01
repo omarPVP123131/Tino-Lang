@@ -1910,18 +1910,21 @@ impl<'a> Checker<'a> {
                 };
                 let tv = self.check_expr(&args[1], env, statics)?;
                 // inferencia de canal: anota el tipo enviado a
-                // un canal `Any` declarado en este cuerpo
-                if matches!(resolve(&elem, self.aliases), Ty::Any) {
-                    if let Kind::Var(cn) = &args[0].kind {
-                        if let Some(g) =
-                            self.chan_decl_gen.borrow().get(cn).copied()
-                        {
-                            self.chan_sends
-                                .borrow_mut()
-                                .entry((g, cn.clone()))
-                                .or_default()
-                                .push(tv.clone());
-                        }
+                // un canal inferido (`Any` al declararse) de este
+                // cuerpo. El registro va por `chan_decl_gen` (solo
+                // los inferidos estan ahi), no por el elemento
+                // actual: en las pasadas refinadas el elemento ya
+                // es concreto y el punto fijo de `check_block2`
+                // necesita los envios de cada pasada.
+                if let Kind::Var(cn) = &args[0].kind {
+                    if let Some(g) =
+                        self.chan_decl_gen.borrow().get(cn).copied()
+                    {
+                        self.chan_sends
+                            .borrow_mut()
+                            .entry((g, cn.clone()))
+                            .or_default()
+                            .push(tv.clone());
                     }
                 }
                 match subset3(&tv, &elem, self.aliases) {
@@ -2661,9 +2664,16 @@ impl<'a> Checker<'a> {
         let saved_decl = self.chan_decl_gen.borrow().clone();
         let n_err = statics.len();
         let ret1 = self.check_block(body, env, statics)?;
-        let mut mine: Vec<(String, Vec<Ty>)> = Vec::new();
-        {
-            let mut sends = self.chan_sends.borrow_mut();
+        // `send`/`recv` del usuario sombrean a los builtin:
+        // sin builtin no hay registro fiable de envios.
+        let user_builtin = ["send", "recv"].iter().any(|bn| {
+            env.funcs
+                .get(*bn)
+                .map_or(false, |i| i.builtin_conc.as_deref() != Some(*bn))
+        });
+        let drain_sends = |checker: &Self| -> Vec<(String, Vec<Ty>)> {
+            let mut mine: Vec<(String, Vec<Ty>)> = Vec::new();
+            let mut sends = checker.chan_sends.borrow_mut();
             let keys: Vec<(usize, String)> = sends
                 .keys()
                 .filter(|(g, _)| *g == gen)
@@ -2674,56 +2684,75 @@ impl<'a> Checker<'a> {
                     mine.push((k.1, v));
                 }
             }
-        }
-        let mut refine: HashMap<(usize, String), Ty> = HashMap::new();
+            mine
+        };
+        let compute_refine =
+            |mine: &[(String, Vec<Ty>)]| -> HashMap<(usize, String), Ty> {
+                let mut refine: HashMap<(usize, String), Ty> = HashMap::new();
+                for (name, tvs) in mine {
+                    if tvs.is_empty() || user_builtin {
+                        continue;
+                    }
+                    if tvs.iter().any(|t| {
+                        matches!(resolve(t, self.aliases), Ty::Any)
+                    }) {
+                        continue;
+                    }
+                    if chan_var_escapes(body, name) {
+                        continue;
+                    }
+                    let mut it = tvs.iter();
+                    let first = it.next().unwrap().clone();
+                    let elem = it.fold(first, |a, t| Ty::union(a, t.clone()));
+                    refine.insert((gen, name.clone()), elem);
+                }
+                refine
+            };
         // La pasada 1 puede traer errores de la compuerta `Any`
-        // (p. ej. imprimir un `recv`): el refinado corre igual y,
-        // si la pasada 2 queda limpia, esos errores se retiran.
-        {
-            // `send`/`recv` del usuario sombrean a los builtin:
-            // sin builtin no hay registro fiable de envíos.
-            let user_builtin = ["send", "recv"].iter().any(|bn| {
-                env.funcs
-                    .get(*bn)
-                    .map_or(false, |i| i.builtin_conc.as_deref() != Some(*bn))
-            });
-            for (name, tvs) in &mine {
-                if tvs.is_empty() || user_builtin {
-                    continue;
-                }
-                if tvs.iter().any(|t| {
-                    matches!(resolve(t, self.aliases), Ty::Any)
-                }) {
-                    continue;
-                }
-                if chan_var_escapes(body, name) {
-                    continue;
-                }
-                let mut it = tvs.iter();
-                let first = it.next().unwrap().clone();
-                let elem = it.fold(first, |a, t| Ty::union(a, t.clone()));
-                refine.insert((gen, name.clone()), elem);
-            }
-        }
+        // (p. ej. imprimir un `recv`): el refinado corre igual.
+        // Punto fijo: un envio puede ser el `recv` de otro canal
+        // refinado (`send(y, recv(x))`), asi que se re-chequea
+        // hasta que el mapa de refinado deja de cambiar (tope de
+        // iteraciones: sin convergencia se restaura la pasada 1).
+        let mut refine = compute_refine(&drain_sends(self));
         let result = if refine.is_empty() {
             Ok(ret1)
         } else {
-            let saved_refine =
+            let base_refine =
                 std::mem::take(&mut *self.chan_refine.borrow_mut());
-            self.chan_refine.borrow_mut().extend(refine);
-            let mut scratch: Vec<StaticError> = Vec::new();
-            clear_pass_caches(body);
-            let r2 = self.check_block(body, env, &mut scratch);
-            *self.chan_refine.borrow_mut() = saved_refine;
-            match r2 {
-                Ok(ret2) if scratch.is_empty() => {
-                    // Refinado sano: se retiran solo los errores
-                    // de la compuerta de imprimir `Any` (limitacion
-                    // del compilador que el refinado cura; el espec
-                    // si imprime `Any`). Los demas errores de la
-                    // primera pasada son del espec sobre `Any`
-                    // (aritmetica, unarios: rc 2 en ambos) y el
-                    // refinado no los vuelve validos: se conservan.
+            let mut outcome: Option<Ty> = None;
+            for _ in 0..8 {
+                {
+                    let mut cur = self.chan_refine.borrow_mut();
+                    *cur = base_refine.clone();
+                    cur.extend(refine.clone());
+                }
+                clear_pass_caches(body);
+                let mut scratch: Vec<StaticError> = Vec::new();
+                let r = self.check_block(body, env, &mut scratch);
+                let refine2 = compute_refine(&drain_sends(self));
+                let stable = refine2 == refine;
+                refine = refine2;
+                if stable {
+                    if let Ok(ret2) = r {
+                        if scratch.is_empty() {
+                            outcome = Some(ret2);
+                        }
+                    }
+                    break;
+                }
+            }
+            *self.chan_refine.borrow_mut() = base_refine;
+            match outcome {
+                Some(ret2) => {
+                    // Refinado sano y estable: se retiran solo
+                    // los errores de la compuerta de imprimir
+                    // `Any` (limitacion del compilador que el
+                    // refinado cura; el espec si imprime `Any`).
+                    // Los demas errores de la primera pasada son
+                    // del espec sobre `Any` (aritmetica, unarios:
+                    // rc 2 en ambos) y el refinado no los vuelve
+                    // validos: se conservan.
                     let tail: Vec<StaticError> =
                         statics.drain(n_err..).collect();
                     statics.extend(tail.into_iter().filter(|e| {
@@ -2733,7 +2762,7 @@ impl<'a> Checker<'a> {
                     }));
                     Ok(ret2)
                 }
-                _ => {
+                None => {
                     // Restaurar errores y anotaciones de la
                     // primera pasada tal cual.
                     statics.truncate(n_err);

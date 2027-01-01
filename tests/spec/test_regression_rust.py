@@ -738,6 +738,35 @@ class TestChannelInference(RustBase):
             "    send(x, \"a\")\n"
             "    print(recv(x))\n"
         ),
+        "cadena_dos_canales": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    y = channel(1)\n"
+            "    send(x, 5)\n"
+            "    send(y, recv(x))\n"
+            "    print(recv(y))\n"
+        ),
+        "cadena_tres_canales": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    y = channel(1)\n"
+            "    z = channel(1)\n"
+            "    send(x, 5)\n"
+            "    send(y, recv(x))\n"
+            "    send(z, recv(y))\n"
+            "    print(recv(z))\n"
+        ),
+        "cadena_heterogenea": (
+            "main(): none\n"
+            "    x = channel(2)\n"
+            "    y = channel(2)\n"
+            "    send(x, 5)\n"
+            "    send(x, \"a\")\n"
+            "    send(y, recv(x))\n"
+            "    send(y, recv(x))\n"
+            "    print(recv(y))\n"
+            "    print(recv(y))\n"
+        ),
         "dos_recv_en_orden": (
             "main(): none\n"
             "    x = channel(2)\n"
@@ -779,6 +808,14 @@ class TestChannelInference(RustBase):
             "    x = channel(1)\n"
             "    z = channel(1)\n"
             "    send(x, recv(z))\n"
+            "    print(recv(x))\n"
+        ),
+        "canal_via_spawn": (
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 3)\n"
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    spawn emisor(x)\n"
             "    print(recv(x))\n"
         ),
         "sin_envios": (
