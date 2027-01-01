@@ -3084,10 +3084,12 @@ pub fn compile(
             }
             // valor implicito del ultimo renglon: copia si es agregado
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
-                if is_aggregate(&e.ty(), aliases) {
-                    let dst_ty =
-                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
-                    a.emit_copy_to(
+                let dst_ty =
+                    ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                if may_be_aggregate(&e.ty(), aliases)
+                    || may_be_aggregate(&dst_ty, aliases)
+                {
+                    a.emit_private_copy(
                         &e.ty(),
                         &dst_ty,
                         &frame,
@@ -3141,10 +3143,12 @@ pub fn compile(
                 a.emit_stmt(st, &frame, false, &mut ctx, aliases)?;
             }
             if let Some(Kind::ExprStmt { e }) = body.last().map(|n| &n.kind) {
-                if is_aggregate(&e.ty(), aliases) {
-                    let dst_ty =
-                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
-                    a.emit_copy_to(
+                let dst_ty =
+                    ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                if may_be_aggregate(&e.ty(), aliases)
+                    || may_be_aggregate(&dst_ty, aliases)
+                {
+                    a.emit_private_copy(
                         &e.ty(),
                         &dst_ty,
                         &frame,
@@ -3517,6 +3521,36 @@ fn emit_write_byte(a: &mut Asm) {
 /// ¿El tipo es un agregado que se copia al asignar? (RFC 0004, 3)
 fn is_aggregate(ty: &Ty, aliases: &Aliases) -> bool {
     matches!(resolve(ty, aliases), Ty::List(_, ..) | Ty::Struct(_) | Ty::Map(..))
+}
+
+/// T-0034: agregado directo, o union con algun miembro agregado
+/// (una lectura de mapa `[Int]|none` puede traer la lista).
+fn may_be_aggregate(ty: &Ty, aliases: &Aliases) -> bool {
+    if is_aggregate(ty, aliases) {
+        return true;
+    }
+    matches!(resolve(ty, aliases), Ty::Union(..))
+        && union_members(ty, aliases, false)
+            .iter()
+            .any(|m| is_aggregate(m, aliases))
+}
+
+/// T-0034 (correccion): copiar convirtiendo una lista pareada
+/// hacia destino plano descartaria los tags en runtime (rc 2)
+/// donde la construccion embebida + las guardas del destino ya
+/// dan el veredicto del espec (p. ej. `[Real]` con `0.0` hacia
+/// `[[Int]]` imprime `[[0]]`). Esos casos no se copian aqui.
+fn copy_drops_tags(src: &Ty, dst: &Ty, aliases: &Aliases) -> bool {
+    fn paired_list(t: &Ty, aliases: &Aliases) -> bool {
+        match resolve(t, aliases) {
+            Ty::List(et, ..) => elem_paired(&et, aliases),
+            Ty::Union(..) => union_members(t, aliases, false)
+                .iter()
+                .any(|m| paired_list(m, aliases)),
+            _ => false,
+        }
+    }
+    paired_list(src, aliases) && !paired_list(dst, aliases)
 }
 
 /// ¿El valor nace fresco en el sitio (literal/ctor)? Entonces no se copia.
@@ -4602,17 +4636,21 @@ impl Asm {
                     }
                     self.emit(&arg.v, frame, ctx, aliases)?;
                     self.pop_rax();
-                    if is_aggregate(&arg.v.ty(), aliases) {
-                        // conversion de layout al campo destino
+                    if may_be_aggregate(&arg.v.ty(), aliases) {
+                        // T-0034: conversion de layout al campo
+                        // destino, y copia si el valor no nace
+                        // fresco en el sitio (el campo no comparte
+                        // heap con su fuente)
                         if let Ty::Struct(fields) =
                             resolve(&e.ty(), aliases)
                         {
                             if let Some((_, ft)) = fields.get(i) {
-                                if layout_differs(&arg.v.ty(), ft, aliases)
+                                if (layout_differs(&arg.v.ty(), ft, aliases)
+                                    || !is_fresh(&arg.v.kind))
                                     && !guard_always_fails(&arg.v, frame, aliases)
                                 {
                                     let ft = ft.clone();
-                                    self.emit_copy_to(
+                                    self.emit_private_copy(
                                         &arg.v.ty(),
                                         &ft,
                                         frame,
@@ -4802,6 +4840,26 @@ impl Asm {
                     for x in elems.iter() {
                         self.emit(x, frame, ctx, aliases)?;
                         self.pop_rax(); // valor
+                        // T-0034: copia privada del elemento (ver
+                        // el camino normal de la lista).
+                        {
+                            let src_ty = eff_ty(x, frame, aliases);
+                            let dst_ty = dest_elem_ty
+                                .clone()
+                                .unwrap_or_else(|| src_ty.clone());
+                            if (may_be_aggregate(&src_ty, aliases)
+                                || may_be_aggregate(&dst_ty, aliases))
+                                && !copy_drops_tags(
+                                    &src_ty, &dst_ty, aliases)
+                                && !is_fresh(&x.kind)
+                                && !guard_always_fails(
+                                    x, frame, aliases)
+                            {
+                                self.emit_private_copy(
+                                    &src_ty, &dst_ty, frame, ctx,
+                                    aliases)?;
+                            }
+                        }
                         self.emit_tag_for(x, frame, aliases); // rcx = tag
                         self.b.extend(&[0x50]); // push rax = valor
                         self.b.extend(&[0x51]); // push rcx = tag
@@ -4887,6 +4945,27 @@ impl Asm {
                     for (i, x) in elems.iter().enumerate() {
                         self.emit(x, frame, ctx, aliases)?;
                         self.pop_rax(); // valor (payload)
+                        // T-0034: elemento agregado prestado (no
+                        // fresco) entra copiado: el literal no
+                        // comparte heap con sus fuentes.
+                        {
+                            let src_ty = eff_ty(x, frame, aliases);
+                            let dst_ty = dest_elem_ty
+                                .clone()
+                                .unwrap_or_else(|| src_ty.clone());
+                            if (may_be_aggregate(&src_ty, aliases)
+                                || may_be_aggregate(&dst_ty, aliases))
+                                && !copy_drops_tags(
+                                    &src_ty, &dst_ty, aliases)
+                                && !is_fresh(&x.kind)
+                                && !guard_always_fails(
+                                    x, frame, aliases)
+                            {
+                                self.emit_private_copy(
+                                    &src_ty, &dst_ty, frame, ctx,
+                                    aliases)?;
+                            }
+                        }
                         if paired {
                             // dst en r10 (rcx queda para el tag)
                             self.b.extend(&[0x4C, 0x8B, 0x14, 0x24]); // mov r10,[rsp]
@@ -5122,6 +5201,26 @@ impl Asm {
                         self.b.extend(&[0x51]); // push rcx = ktag
                         self.emit(v, frame, ctx, aliases)?;
                         self.pop_rax(); // valor
+                        // T-0034: copia privada del valor (como en
+                        // el camino normal del mapa).
+                        {
+                            let src_ty = eff_ty(v, frame, aliases);
+                            let dst_ty = dest_val_ty
+                                .clone()
+                                .unwrap_or_else(|| src_ty.clone());
+                            if (may_be_aggregate(&src_ty, aliases)
+                                || may_be_aggregate(&dst_ty, aliases))
+                                && !copy_drops_tags(
+                                    &src_ty, &dst_ty, aliases)
+                                && !is_fresh(&v.kind)
+                                && !guard_always_fails(
+                                    v, frame, aliases)
+                            {
+                                self.emit_private_copy(
+                                    &src_ty, &dst_ty, frame, ctx,
+                                    aliases)?;
+                            }
+                        }
                         self.emit_tag_for(v, frame, aliases);
                         self.b.extend(&[0x50]); // push rax = valor
                         self.b.extend(&[0x51]); // push rcx = vtag
@@ -5255,6 +5354,26 @@ impl Asm {
                         self.b.extend(&[0x50]); // push clave
                         self.emit(v, frame, ctx, aliases)?;
                         self.pop_rax();
+                        // T-0034: valor agregado prestado entra
+                        // copiado (como en las listas).
+                        {
+                            let src_ty = eff_ty(v, frame, aliases);
+                            let dst_ty = dest_val_ty
+                                .clone()
+                                .unwrap_or_else(|| src_ty.clone());
+                            if (may_be_aggregate(&src_ty, aliases)
+                                || may_be_aggregate(&dst_ty, aliases))
+                                && !copy_drops_tags(
+                                    &src_ty, &dst_ty, aliases)
+                                && !is_fresh(&v.kind)
+                                && !guard_always_fails(
+                                    v, frame, aliases)
+                            {
+                                self.emit_private_copy(
+                                    &src_ty, &dst_ty, frame, ctx,
+                                    aliases)?;
+                            }
+                        }
                         if paired_v && !paired_k {
                             // tag en rcx (emit_tag_for no depende del
                             // destino, que vive en la pila)
@@ -5654,7 +5773,7 @@ impl Asm {
                     for (i, arg) in args.iter().enumerate() {
                         if arg.change_sig.get()
                             && !arg.change_arg.get()
-                            && is_aggregate(&arg.ty(), aliases)
+                            && may_be_aggregate(&arg.ty(), aliases)
                         {
                             self.emit(arg, frame, ctx, aliases)?;
                             self.pop_rax();
@@ -5664,7 +5783,7 @@ impl Asm {
                                 .unwrap_or_else(|| arg.ty());
                             let src_ty = eff_ty(arg, frame, aliases);
                             if !guard_always_fails(arg, frame, aliases) {
-                                self.emit_copy_to(
+                                self.emit_private_copy(
                                     &src_ty,
                                     &dst_ty,
                                     frame,
@@ -5824,9 +5943,10 @@ impl Asm {
                         .get(i)
                         .cloned();
                     if let Some(tcap) = tcap {
-                        if is_aggregate(&tcap, aliases) {
+                        if may_be_aggregate(&tcap, aliases) {
                             self.b.push(0x51); // push rcx = objeto
-                            self.emit_copy(&tcap, frame, ctx, aliases)?;
+                            self.emit_private_copy(
+                                &tcap, &tcap, frame, ctx, aliases)?;
                             self.b.push(0x59); // pop rcx = objeto
                         }
                     }
@@ -6763,6 +6883,41 @@ impl Asm {
         }
     }
 
+    /// Copia privada en las fronteras de valor (T-0034): como
+    /// `emit_copy_to` sobre el valor en rax, pero un origen
+    /// union con presencia centinela copia solo cuando el
+    /// valor esta presente (el centinela 0 = ausente ya lo
+    /// rechazo la guarda; sin centinela no hay despacho seguro
+    /// y se mantiene la identidad de hoy).
+    fn emit_private_copy(
+        &mut self,
+        src_ty: &Ty,
+        dst_ty: &Ty,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        if matches!(resolve(src_ty, aliases), Ty::Union(..))
+            && sentinel_presence_ty(src_ty, aliases)
+        {
+            let members: Vec<Ty> = union_members(src_ty, aliases, false)
+                .iter()
+                .map(|m| resolve(m, aliases))
+                .filter(|m| !matches!(m, Ty::None_))
+                .collect();
+            if members.len() == 1 && is_aggregate(&members[0], aliases) {
+                let end_l = self.label();
+                self.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+                self.jcc(4, &end_l); // je: ausente (centinela)
+                self.emit_copy_to(
+                    &members[0], dst_ty, frame, ctx, aliases)?;
+                self.mark(&end_l);
+            }
+            return Ok(());
+        }
+        self.emit_copy_to(src_ty, dst_ty, frame, ctx, aliases)
+    }
+
     /// Emite una sentencia. Con `want_value` deja el valor en la pila.
     fn emit_stmt(
         &mut self,
@@ -6778,14 +6933,18 @@ impl Asm {
                 self.pop_rax();
                 // RFC 0004, 3: valor agregado que no nacio fresco => copia
                 // (o conversion de layout origen -> destino)
-                if is_aggregate(&init.ty(), aliases)
+                // T-0034: la copia se decide por el destino
+                // (una lectura `[Int]|none` no es agregado como
+                // origen pero si como destino `[Int]`)
+                let src_ty0 = eff_ty(init, frame, aliases);
+                if (may_be_aggregate(&src_ty0, aliases)
+                    || may_be_aggregate(dty, aliases))
                     && (!is_fresh(&init.kind)
                         || layout_differs(&init.ty(), dty, aliases))
                     && !guard_always_fails(init, frame, aliases)
                 {
-                    let src_ty = eff_ty(init, frame, aliases);
-                    self.emit_copy_to(
-                        &src_ty,
+                    self.emit_private_copy(
+                        &src_ty0,
                         dty,
                         frame,
                         ctx,
@@ -6810,14 +6969,17 @@ impl Asm {
                     self.emit(init, frame, ctx, aliases)?;
                     self.pop_rax();
                     let dst_ty = assign_dst_ty(st, frame);
-                    if is_aggregate(&init.ty(), aliases)
+                    // T-0034: como en VarDecl, el destino manda
+                    // (lecturas union `[Int]|none` hacia `[Int]`)
+                    let src_ty0 = eff_ty(init, frame, aliases);
+                    if (may_be_aggregate(&src_ty0, aliases)
+                        || may_be_aggregate(&dst_ty, aliases))
                         && (!is_fresh(&init.kind)
                             || layout_differs(&init.ty(), &dst_ty, aliases))
                         && !guard_always_fails(init, frame, aliases)
                     {
-                        let src_ty = eff_ty(init, frame, aliases);
-                        self.emit_copy_to(
-                            &src_ty,
+                        self.emit_private_copy(
+                            &src_ty0,
                             &dst_ty,
                             frame,
                             ctx,
@@ -7080,6 +7242,27 @@ impl Asm {
                     // antes del camino (emit_place no conserva rcx)
                     self.emit(init, frame, ctx, aliases)?;
                     self.pop_rax(); // valor
+                    // T-0034: el valor guardado en la hoja no
+                    // comparte heap con su fuente (como en la
+                    // rama plana y en mapset, que ya copiaban).
+                    {
+                        let src_ty = eff_ty(init, frame, aliases);
+                        let dst_ty = path_leaf_ty(
+                            &assign_dst_ty(st, frame),
+                            path,
+                            aliases,
+                        );
+                        if (may_be_aggregate(&src_ty, aliases)
+                            || may_be_aggregate(&dst_ty, aliases))
+                            && !copy_drops_tags(
+                                &src_ty, &dst_ty, aliases)
+                            && !is_fresh(&init.kind)
+                            && !guard_always_fails(init, frame, aliases)
+                        {
+                            self.emit_private_copy(
+                                &src_ty, &dst_ty, frame, ctx, aliases)?;
+                        }
+                    }
                     self.emit_tag_for(init, frame, aliases); // rcx = tag
                     self.b.extend(&[0x50]); // push rax (valor)
                     self.b.extend(&[0x51]); // push rcx (tag): [rsp]=tag, [rsp+8]=valor
@@ -7384,19 +7567,22 @@ impl Asm {
                 self.emit(e, frame, ctx, aliases)?;
                 self.pop_rax();
                 // RFC 0004, 3: el retorno de un agregado es una copia
-                if is_aggregate(&e.ty(), aliases) {
-                    let dst_ty =
-                        ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
-                    let src_ty = eff_ty(e, frame, aliases);
-                    if !guard_always_fails(e, frame, aliases) {
-                        self.emit_copy_to(
-                            &src_ty,
-                            &dst_ty,
-                            frame,
-                            ctx,
-                            aliases,
-                        )?;
-                    }
+                // (T-0034: tambien si el valor puede traerlo via
+                // una union, p. ej. una lectura de mapa)
+                let dst_ty =
+                    ctx.ret_ty.clone().unwrap_or_else(|| e.ty());
+                let src_ty = eff_ty(e, frame, aliases);
+                if (may_be_aggregate(&src_ty, aliases)
+                    || may_be_aggregate(&dst_ty, aliases))
+                    && !guard_always_fails(e, frame, aliases)
+                {
+                    self.emit_private_copy(
+                        &src_ty,
+                        &dst_ty,
+                        frame,
+                        ctx,
+                        aliases,
+                    )?;
                 }
                 if ctx.ret_tagged {
                     // el tag de retorno viaja en rcx junto al payload
@@ -13520,8 +13706,38 @@ impl Asm {
                     // el que se copia): rdi = lista, rsi = payload,
                     // rdx = tag
                     self.emit(&args[0], frame, ctx, aliases)?;
+                    self.pop_rax();
+                    // T-0034: el resultado no comparte heap ni con
+                    // la lista ni con el valor del llamante
+                    {
+                        let t0 = eff_ty(&args[0], frame, aliases);
+                        if may_be_aggregate(&t0, aliases)
+                            && !is_fresh(&args[0].kind)
+                            && !guard_always_fails(&args[0], frame, aliases)
+                        {
+                            self.emit_private_copy(
+                                &t0, &t0, frame, ctx, aliases)?;
+                        }
+                    }
+                    self.push_rax();
                     self.emit(&args[1], frame, ctx, aliases)?;
                     self.pop_rax(); // valor
+                    {
+                        let t0 = eff_ty(&args[0], frame, aliases);
+                        let dst = match resolve(&t0, aliases) {
+                            Ty::List(et, ..) => (*et).clone(),
+                            _ => eff_ty(&args[1], frame, aliases),
+                        };
+                        let t1 = eff_ty(&args[1], frame, aliases);
+                        if (may_be_aggregate(&t1, aliases)
+                            || may_be_aggregate(&dst, aliases))
+                            && !is_fresh(&args[1].kind)
+                            && !guard_always_fails(&args[1], frame, aliases)
+                        {
+                            self.emit_private_copy(
+                                &t1, &dst, frame, ctx, aliases)?;
+                        }
+                    }
                     self.emit_tag_for(&args[1], frame, aliases); // rcx = tag
                     self.b.extend(&[0x48, 0x89, 0xC6]); // mov rsi, rax
                     self.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
@@ -13529,7 +13745,39 @@ impl Asm {
                     self.call("r_list_push_real"); // rax = lista nueva
                 } else {
                     self.emit(&args[0], frame, ctx, aliases)?;
+                    self.pop_rax();
+                    // T-0034: el resultado no comparte heap ni con
+                    // la lista ni con el valor del llamante
+                    {
+                        let t0 = eff_ty(&args[0], frame, aliases);
+                        if may_be_aggregate(&t0, aliases)
+                            && !is_fresh(&args[0].kind)
+                            && !guard_always_fails(&args[0], frame, aliases)
+                        {
+                            self.emit_private_copy(
+                                &t0, &t0, frame, ctx, aliases)?;
+                        }
+                    }
+                    self.push_rax();
                     self.emit(&args[1], frame, ctx, aliases)?;
+                    self.pop_rax();
+                    {
+                        let t0 = eff_ty(&args[0], frame, aliases);
+                        let dst = match resolve(&t0, aliases) {
+                            Ty::List(et, ..) => (*et).clone(),
+                            _ => eff_ty(&args[1], frame, aliases),
+                        };
+                        let t1 = eff_ty(&args[1], frame, aliases);
+                        if (may_be_aggregate(&t1, aliases)
+                            || may_be_aggregate(&dst, aliases))
+                            && !is_fresh(&args[1].kind)
+                            && !guard_always_fails(&args[1], frame, aliases)
+                        {
+                            self.emit_private_copy(
+                                &t1, &dst, frame, ctx, aliases)?;
+                        }
+                    }
+                    self.push_rax();
                     self.pop_reg(Reg::Rsi); // valor
                     self.pop_reg(Reg::Rdi); // lista
                     self.call("r_list_push"); // rax = lista nueva

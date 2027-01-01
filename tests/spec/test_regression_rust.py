@@ -1055,6 +1055,143 @@ class TestChannelInference(RustBase):
                 self.assertEqual(rc_s, 0)
 
 
+class TestValueSemanticsT0034(RustBase):
+    """T-0034: semantica de valor del espec. Asignaciones,
+    argumentos, retornos, capturas y construcciones copian los
+    agregados: mutar una fuente nunca se ve en otro contenedor
+    que la haya embebido, ni al reves. La copia va en la
+    construccion de literales/registros, en el guardado por
+    ruta (hoja pareada; plana y mapa ya copiaban), en `push` y
+    en las fronteras cuando el valor viene de una union
+    (`[Int]|none` de una lectura de mapa)."""
+
+    CASES = {
+        "literal_snapshot": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    outer = [inner]\n"
+            "    inner[0] = 99\n"
+            "    print(outer[0][0])\n"
+            "    print(inner[0])\n"
+        ),
+        "ruta_por_lista": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    outer = [inner]\n"
+            "    outer[0][0] = 7\n"
+            "    print(inner[0])\n"
+            "    print(outer[0][0])\n"
+        ),
+        "mapa_en_lista": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    m = [\"a\": 1]\n"
+            "    outer = [m]\n"
+            "    m[\"a\"] = 99\n"
+            "    print(outer[0][\"a\"])\n"
+        ),
+        "construccion_profunda": (
+            "main(): none\n"
+            "    inner = [[1]]\n"
+            "    outer = [inner]\n"
+            "    inner[0][0] = 99\n"
+            "    print(outer[0][0][0])\n"
+        ),
+        "registro_embebe": (
+            "Punto = (x: Int, y: [Int])\n"
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    p = Punto(x: 1, y: inner)\n"
+            "    inner[0] = 99\n"
+            "    print(p.y[0])\n"
+        ),
+        "registro_ruta": (
+            "Punto = (x: Int, y: [Int])\n"
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    p = Punto(x: 1, y: inner)\n"
+            "    p.y[0] = 99\n"
+            "    print(inner[0])\n"
+        ),
+        "push_valor": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    base: [[Int]] = []\n"
+            "    r = push(base, inner)\n"
+            "    inner[0] = 99\n"
+            "    print(r[0][0])\n"
+        ),
+        "push_elementos": (
+            "main(): none\n"
+            "    xs = [[1]]\n"
+            "    r = push(xs, [2])\n"
+            "    r[0][0] = 99\n"
+            "    print(xs[0][0])\n"
+        ),
+        "lectura_mapa_declarada": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    m = [\"k\": inner]\n"
+            "    v: [Int] = m[\"k\"]\n"
+            "    v[0] = 99\n"
+            "    print(inner[0])\n"
+        ),
+        "asignacion_profunda": (
+            "main(): none\n"
+            "    a = [[1, 2]]\n"
+            "    b = a\n"
+            "    b[0][0] = 99\n"
+            "    print(a[0][0])\n"
+            "    print(b[0][0])\n"
+        ),
+        "argumento_union": (
+            "toca(change xs: [Int]): none\n"
+            "    xs[0] = 99\n"
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    m = [\"k\": inner]\n"
+            "    toca(m[\"k\"])\n"
+            "    print(inner[0])\n"
+        ),
+        "retorno_union": (
+            "fabrica(): [Int]\n"
+            "    inner = [1, 2]\n"
+            "    m = [\"k\": inner]\n"
+            "    return m[\"k\"]\n"
+            "main(): none\n"
+            "    v = fabrica()\n"
+            "    v[0] = 99\n"
+            "    print(v[0])\n"
+        ),
+        "hoja_pareada": (
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    outer: [[Int] | none] = [inner, none]\n"
+            "    outer[0] = inner\n"
+            "    inner[0] = 99\n"
+            "    w: [Int] = outer[0]\n"
+            "    print(w[0])\n"
+        ),
+        "retorno_embebe": (
+            "fabrica(x: [Int]): [[Int]]\n"
+            "    return [x]\n"
+            "main(): none\n"
+            "    inner = [1, 2]\n"
+            "    o = fabrica(inner)\n"
+            "    inner[0] = 99\n"
+            "    print(o[0][0])\n"
+        ),
+    }
+
+    def test_value_semantics_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
+
+
 class TestNestedEachT0031(RustBase):
     """T-0031: `each` anidado en `each`. Los slots lp1/lp2
     (cursor/fin) son fijos de todo `each`: el compilador salva
