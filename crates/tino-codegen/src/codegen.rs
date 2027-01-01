@@ -8845,12 +8845,30 @@ impl Asm {
                     );
                     self.jcc(4, &fail); // je: divisor 0
                 }
+                let ofail = if op == "/" {
+                    let sa = choose_size(&a.ty(), aliases);
+                    let sb = choose_size(&b.ty(), aliases);
+                    if sa.4 && sb.4 {
+                        None // sin signo: MIN/-1 no aplica
+                    } else {
+                        let sn = self.int_size_name(a, b, aliases);
+                        Some(self.new_fail(
+                            &format!(
+                                "overflow: {} / -1 does not fit {} (line {})",
+                                i64::MIN, sn, e.line
+                            ),
+                            ctx.upto,
+                        ))
+                    }
+                } else {
+                    None
+                };
                 match op {
                     "+" => self.b.extend(&[0x48, 0x01, 0xC8]), // add
                     "-" => self.b.extend(&[0x48, 0x29, 0xC8]), // sub
                     "*" => self.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]), // imul
-                    "/" => self.emit_idiv(false),
-                    _ => self.emit_idiv(true),
+                    "/" => self.emit_idiv(false, &ofail),
+                    _ => self.emit_idiv(true, &None),
                 }
                 self.emit_size_guard(e, a, b, ctx, aliases)?;
             }
@@ -9269,7 +9287,19 @@ impl Asm {
                     ctx.upto,
                 );
                 self.jcc(4, &fail); // je: divisor cero (como Int)
-                self.emit_idiv(op == "%");
+                let ofail2 = if op == "/" {
+                    let sn = self.int_size_name(a, b, aliases);
+                    Some(self.new_fail(
+                        &format!(
+                            "overflow: {} / -1 does not fit {} (line {})",
+                            i64::MIN, sn, e.line
+                        ),
+                        ctx.upto,
+                    ))
+                } else {
+                    None
+                };
+                self.emit_idiv(op == "%", &ofail2);
             }
             _ => return Err(unsupported(e, "Real arithmetic not compiled")),
         }
@@ -9347,8 +9377,11 @@ impl Asm {
         Ok(())
     }
 
-    fn emit_idiv(&mut self, modulo: bool) {
-        // MIN / -1 y MIN % -1 sin trampa: el spec da MIN y 0
+    fn emit_idiv(&mut self, modulo: bool, ofail: &Option<String>) {
+        // MIN % -1 = 0 (cabe, sin pasar por idiv que trappea);
+        // MIN / -1 desborda Int64: el espec lo atrapa con su
+        // mensaje de overflow (los operandos son exactos en
+        // este punto: MIN y -1), nunca envoltura silenciosa.
         let normal = self.label();
         let end = self.label();
         self.movabs_r10_imm(i64::MIN);
@@ -9358,6 +9391,8 @@ impl Asm {
         self.jcc(5, &normal); // jne -> comun
         if modulo {
             self.xor_rax(); // MIN % -1 = 0
+        } else if let Some(f) = ofail {
+            self.jmp(f);
         }
         self.jmp(&end);
         self.mark(&normal);
@@ -9379,6 +9414,29 @@ impl Asm {
             self.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
         }
         self.mark(&end);
+    }
+
+    /// Nombre del tamaño entero para mensajes de overflow
+    /// (misma tabla que `size_fail`).
+    fn int_size_name(&self, a: &Node, b: &Node, aliases: &Aliases) -> String {
+        let sa = choose_size(&a.ty(), aliases);
+        let sb = choose_size(&b.ty(), aliases);
+        let bits = sa.0.max(sb.0);
+        if sa.4 && sb.4 {
+            match bits {
+                8 => "UInt8".to_string(),
+                16 => "UInt16".to_string(),
+                32 => "UInt32".to_string(),
+                _ => "UInt64".to_string(),
+            }
+        } else {
+            match bits {
+                8 => "Int8".to_string(),
+                16 => "Int16".to_string(),
+                32 => "Int32".to_string(),
+                _ => "Int64".to_string(),
+            }
+        }
     }
 
     fn emit_size_guard(

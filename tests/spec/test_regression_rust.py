@@ -1192,6 +1192,53 @@ class TestValueSemanticsT0034(RustBase):
                 self.assertEqual(tuple_s[0], 0)
 
 
+class TestDivOverflowT0036(RustBase):
+    """T-0036: `MIN / -1` atrapa overflow como el espec (antes
+    envolvia en silencio a `MIN`); `MIN % -1 = 0` cabe y se
+    conserva. La negacion de `MIN` ya atrapaba. Tuplas
+    completas (rc, stdout, stderr) contra el espec."""
+
+    CASES = {
+        "div_min_entre_menos1": (
+            "main(): none\n"
+            "    m = -9223372036854775808\n"
+            "    print(m / -1)\n"
+        ),
+        "mod_min_entre_menos1": (
+            "main(): none\n"
+            "    m = -9223372036854775808\n"
+            "    print(m % -1)\n"
+        ),
+        "neg_min": (
+            "main(): none\n"
+            "    m = -9223372036854775808\n"
+            "    print(-m)\n"
+        ),
+        "div_signos": (
+            "main(): none\n"
+            "    print(7 / 2)\n"
+            "    print(-7 / 2)\n"
+            "    print(7 % 2)\n"
+            "    print(-7 % 2)\n"
+        ),
+        "div_cero": (
+            "main(): none\n"
+            "    print(1 / 0)\n"
+        ),
+        "mod_cero": (
+            "main(): none\n"
+            "    print(1 % 0)\n"
+        ),
+    }
+
+    def test_div_overflow_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestNestedEachT0031(RustBase):
     """T-0031: `each` anidado en `each`. Los slots lp1/lp2
     (cursor/fin) son fijos de todo `each`: el compilador salva
