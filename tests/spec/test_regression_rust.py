@@ -889,6 +889,132 @@ class TestChannelInference(RustBase):
                 self.assertNotEqual(rc_s, 2)
 
 
+class TestNestedEachT0031(RustBase):
+    """T-0031: `each` anidado en `each`. Los slots lp1/lp2
+    (cursor/fin) son fijos de todo `each`: el compilador salva
+    los del bucle envolvente en la pila al entrar a un `each` y
+    los restaura al salir, asi que el anidamiento (y `stop`/
+    `skip` internos) no pisa el estado externo."""
+
+    CASES = {
+        "anidado_simple": (
+            "main(): none\n"
+            "    each a in [1, 2]\n"
+            "        each b in [10, 20]\n"
+            "            print(a + b)\n"
+        ),
+        "anidado_acumulador": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2, 3]\n"
+            "        each b in [1, 2]\n"
+            "            total = total + a * b\n"
+            "    print(total)\n"
+        ),
+        "triple_anidado": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2]\n"
+            "        each b in [1, 2]\n"
+            "            each c in [1, 2]\n"
+            "                total = total + a * 100 + b * 10 + c\n"
+            "    print(total)\n"
+        ),
+        "stop_interno": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2, 3]\n"
+            "        each b in [1, 2, 3]\n"
+            "            if b == 2\n"
+            "                stop\n"
+            "            total = total + a * 10 + b\n"
+            "    print(total)\n"
+        ),
+        "skip_interno": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2]\n"
+            "        each b in [1, 2, 3]\n"
+            "            if b == 2\n"
+            "                skip\n"
+            "            total = total + a * 10 + b\n"
+            "    print(total)\n"
+        ),
+        "stop_externo_tras_interno": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2, 3]\n"
+            "        each b in [1, 2]\n"
+            "            total = total + b\n"
+            "        if a == 2\n"
+            "            stop\n"
+            "    print(total)\n"
+        ),
+        "externo_sobre_mapa": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2]\n"
+            "        each k in [\"x\": 5, \"y\": 6]\n"
+            "            total = total + a\n"
+            "    print(total)\n"
+        ),
+        "interno_vacio": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    vacia: [Int] = []\n"
+            "    each a in [1, 2]\n"
+            "        each b in vacia\n"
+            "            total = total + b\n"
+            "        total = total + a\n"
+            "    print(total)\n"
+        ),
+        "lista_pareada_real": (
+            "main(): none\n"
+            "    total: Real = 0.0\n"
+            "    each a in [1.5, 2.5]\n"
+            "        each b in [1, 2]\n"
+            "            total = total + a\n"
+            "    print(total)\n"
+        ),
+        "canal_deadlock_paridad": (
+            "main(): none\n"
+            "    c = channel(2)\n"
+            "    each a in [1, 2]\n"
+            "        each b in [10, 20]\n"
+            "            send(c, a + b)\n"
+            "    print(recv(c))\n"
+            "    print(recv(c))\n"
+        ),
+        "each_en_while": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    i: Int = 0\n"
+            "    while i < 3\n"
+            "        each b in [1, 2]\n"
+            "            total = total + b\n"
+            "        i = i + 1\n"
+            "    print(total)\n"
+        ),
+        "while_en_each": (
+            "main(): none\n"
+            "    total = 0\n"
+            "    each a in [1, 2, 3]\n"
+            "        j: Int = 0\n"
+            "        while j < 2\n"
+            "            total = total + a\n"
+            "            j = j + 1\n"
+            "    print(total)\n"
+        ),
+    }
+
+    def test_nested_each_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestPrintTextTopLevel(RustBase):
     """T-0001: print(Text) usa render (RFC 0003 §7): entrecomillado."""
 

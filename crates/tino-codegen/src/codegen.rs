@@ -7213,6 +7213,12 @@ impl Asm {
                 }
                 self.emit(seq, frame, ctx, aliases)?;
                 self.pop_rax(); // rax = puntero de la secuencia
+                // T-0031: lp1/lp2 (cursor/fin) son slots fijos de
+                // todo `each`; salvar los del bucle envolvente en
+                // la pila al entrar y restaurarlos al salir (la
+                // salida siempre pasa por l_done: fin o `stop`).
+                self.b.extend(&[0xFF, 0x75, frame.lp1 as u8]); // push [rbp+lp1]
+                self.b.extend(&[0xFF, 0x75, frame.lp2 as u8]); // push [rbp+lp2]
                 // listas: [len][e0]... (paso 8, base +8);
                 // mapas: [cap][n][k0][v0]... (claves a +16, paso 16)
                 let seq_eff = eff_ty(seq, frame, aliases);
@@ -7288,6 +7294,9 @@ impl Asm {
                 ctx.loops = save;
                 self.jmp(&l_top);
                 self.mark(&l_done);
+                // T-0031: restaurar cursor/fin del bucle envolvente
+                self.b.extend(&[0x8F, 0x45, frame.lp2 as u8]); // pop [rbp+lp2]
+                self.b.extend(&[0x8F, 0x45, frame.lp1 as u8]); // pop [rbp+lp1]
             }
             Kind::While { cond, body } => {
                 let l_top = self.label();
