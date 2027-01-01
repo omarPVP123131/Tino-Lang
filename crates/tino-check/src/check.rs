@@ -41,6 +41,15 @@ struct Checker<'a> {
     chan_sends: std::cell::RefCell<HashMap<(usize, String), Vec<Ty>>>,
     /// (generación, nombre) -> elemento refinado (pasada 2)
     chan_refine: std::cell::RefCell<HashMap<(usize, String), Ty>>,
+    /// T-0033: (generación, nombre) -> (función, índice, elemento
+    /// declarado) al pasar un canal inferido como argumento
+    /// directo a un parámetro `Chan(T)`.
+    chan_param_aliases:
+        std::cell::RefCell<HashMap<(usize, String), Vec<(String, usize, Ty)>>>,
+    /// T-0033: cuerpos de función clonados antes de checar, para
+    /// verificar que un parámetro `Chan(T)` del callee solo se
+    /// usa como canal de `send`/`recv` (no se reenvía).
+    func_bodies: std::cell::RefCell<HashMap<String, Vec<Node>>>,
 }
 
 type Env = HashMap<String, Ty>;
@@ -1756,6 +1765,40 @@ impl<'a> Checker<'a> {
                 }
                 Trit::Yes => {}
             }
+            // T-0033: canal inferido pasado directo a un
+            // parametro `Chan(T)` declarado de una funcion
+            // nombrada: se registra el alias para el refinado
+            // del cuerpo llamante (ver chan_refine_map).
+            if let Kind::Var(n) = &f.kind {
+                let named = !env.types.contains_key(n)
+                    && env.funcs.get(n).map_or(false, |info| {
+                        !info.builtin_print
+                            && info.builtin_conc.is_none()
+                            && info.builtin_lib.is_none()
+                    });
+                if named {
+                    if let Kind::Var(cn) = &a.kind {
+                        if let Some(g) =
+                            self.chan_decl_gen.borrow().get(cn).copied()
+                        {
+                            if let Ty::Chan(el, ..) =
+                                resolve(want, self.aliases)
+                            {
+                                if !matches!(
+                                    resolve(&el, self.aliases),
+                                    Ty::Any
+                                ) {
+                                    self.chan_param_aliases
+                                        .borrow_mut()
+                                        .entry((g, cn.clone()))
+                                        .or_default()
+                                        .push((n.clone(), i, (*el).clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // RFC 0005: probar el 'requires' del callee contra los argumentos
         if let Some(info) = &contracted {
@@ -2686,35 +2729,14 @@ impl<'a> Checker<'a> {
             }
             mine
         };
-        let compute_refine =
-            |mine: &[(String, Vec<Ty>)]| -> HashMap<(usize, String), Ty> {
-                let mut refine: HashMap<(usize, String), Ty> = HashMap::new();
-                for (name, tvs) in mine {
-                    if tvs.is_empty() || user_builtin {
-                        continue;
-                    }
-                    if tvs.iter().any(|t| {
-                        matches!(resolve(t, self.aliases), Ty::Any)
-                    }) {
-                        continue;
-                    }
-                    if chan_var_escapes(body, name) {
-                        continue;
-                    }
-                    let mut it = tvs.iter();
-                    let first = it.next().unwrap().clone();
-                    let elem = it.fold(first, |a, t| Ty::union(a, t.clone()));
-                    refine.insert((gen, name.clone()), elem);
-                }
-                refine
-            };
         // La pasada 1 puede traer errores de la compuerta `Any`
         // (p. ej. imprimir un `recv`): el refinado corre igual.
         // Punto fijo: un envio puede ser el `recv` de otro canal
         // refinado (`send(y, recv(x))`), asi que se re-chequea
         // hasta que el mapa de refinado deja de cambiar (tope de
         // iteraciones: sin convergencia se restaura la pasada 1).
-        let mut refine = compute_refine(&drain_sends(self));
+        let mut refine = self.chan_refine_map(
+            gen, body, drain_sends(self), user_builtin, &env.funcs);
         let result = if refine.is_empty() {
             Ok(ret1)
         } else {
@@ -2730,7 +2752,8 @@ impl<'a> Checker<'a> {
                 clear_pass_caches(body);
                 let mut scratch: Vec<StaticError> = Vec::new();
                 let r = self.check_block(body, env, &mut scratch);
-                let refine2 = compute_refine(&drain_sends(self));
+                let refine2 = self.chan_refine_map(
+                    gen, body, drain_sends(self), user_builtin, &env.funcs);
                 let stable = refine2 == refine;
                 refine = refine2;
                 if stable {
@@ -2777,6 +2800,122 @@ impl<'a> Checker<'a> {
         *self.chan_decl_gen.borrow_mut() = saved_decl;
         self.chan_gen.set(saved_gen);
         result
+    }
+
+    /// Mapa de refinado de `check_block2` para una pasada:
+    /// union de los tipos de los `send` directos por canal y,
+    /// cuando un canal inferido se pasa a parametros `Chan(T)`
+    /// (T-0033) de forma unica y cada callee solo usa ese
+    /// parametro como canal de `send`/`recv`, el elemento
+    /// declarado `T`. Sin envios ni parametros, sin refinado.
+    fn chan_refine_map(
+        &self,
+        gen: usize,
+        body: &[Node],
+        mine: Vec<(String, Vec<Ty>)>,
+        user_builtin: bool,
+        funcs: &HashMap<String, FnInfo>,
+    ) -> HashMap<(usize, String), Ty> {
+        let mut refine: HashMap<(usize, String), Ty> = HashMap::new();
+        if user_builtin {
+            return refine;
+        }
+        let mut by_name: HashMap<String, Vec<Ty>> = mine.into_iter().collect();
+        {
+            let aliases = self.chan_param_aliases.borrow();
+            for (g, nm) in aliases.keys() {
+                if *g == gen {
+                    by_name.entry(nm.clone()).or_default();
+                }
+            }
+        }
+        for (name, tvs) in &by_name {
+            if tvs.iter().any(|t| {
+                matches!(resolve(t, self.aliases), Ty::Any)
+            }) {
+                continue;
+            }
+            // T-0033: sitios (funcion, indice, elemento) que
+            // recibieron este canal inferido como argumento.
+            let mut param_elem: Option<Ty> = None;
+            let mut param_sites: Vec<(String, usize)> = Vec::new();
+            let mut param_bad = false;
+            {
+                let aliases = self.chan_param_aliases.borrow();
+                if let Some(list) = aliases.get(&(gen, name.clone())) {
+                    if !list.is_empty() {
+                        let mut sites: Vec<(String, usize, String)> =
+                            Vec::new();
+                        for (fname, idx, el) in list {
+                            let key = (
+                                fname.clone(),
+                                *idx,
+                                render_ty(el, self.aliases, false),
+                            );
+                            if !sites.contains(&key) {
+                                sites.push(key);
+                            }
+                        }
+                        let elems: HashSet<&String> =
+                            sites.iter().map(|site| &site.2).collect();
+                        if elems.len() != 1 {
+                            param_bad = true;
+                        } else {
+                            param_elem = Some(list[0].2.clone());
+                            for (fname, idx, _) in &sites {
+                                param_sites.push((fname.clone(), *idx));
+                                let ok = funcs.get(fname).map_or(
+                                    false,
+                                    |info| {
+                                        info.params.get(*idx).map_or(
+                                            false,
+                                            |prm| {
+                                                self.func_bodies
+                                                    .borrow()
+                                                    .get(fname)
+                                                    .map_or(false, |fb| {
+                                                        !chan_var_escapes(
+                                                            fb, &prm.name)
+                                                    })
+                                            },
+                                        )
+                                    },
+                                );
+                                if !ok {
+                                    param_bad = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if param_bad {
+                continue;
+            }
+            let escapes = if param_elem.is_some() {
+                let sites = &param_sites;
+                chan_var_escapes_param(body, name, &|cn, ix| {
+                    sites.iter().any(|(f2, i2)| f2 == cn && *i2 == ix)
+                })
+            } else {
+                chan_var_escapes(body, name)
+            };
+            if escapes {
+                continue;
+            }
+            let mut parts: Vec<Ty> = tvs.clone();
+            if let Some(el) = param_elem {
+                parts.push(el);
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let mut it = parts.into_iter();
+            let first = it.next().unwrap();
+            let elem = it.fold(first, |a, t| Ty::union(a, t));
+            refine.insert((gen, name.clone()), elem);
+        }
+        refine
     }
 
     fn check_block(
@@ -4480,6 +4619,26 @@ pub struct Checked {
 /// `send`/`recv`? Sirve a la inferencia de canal de
 /// `check_block2`: con escape no hay refinado sano.
 fn chan_var_escapes(stmts: &[Node], name: &str) -> bool {
+    chan_var_escapes_p(stmts, name, None)
+}
+
+/// Como `chan_var_escapes`, pero un uso como argumento directo
+/// de una llamada a funcion nombrada tambien cuenta como
+/// seguro si `param_ok`(funcion, indice) lo aprueba (T-0033:
+/// parametros `Chan(T)` cuyo callee no reenvia el canal).
+fn chan_var_escapes_param(
+    stmts: &[Node],
+    name: &str,
+    param_ok: &dyn Fn(&str, usize) -> bool,
+) -> bool {
+    chan_var_escapes_p(stmts, name, Some(param_ok))
+}
+
+fn chan_var_escapes_p(
+    stmts: &[Node],
+    name: &str,
+    param_ok: Option<&dyn Fn(&str, usize) -> bool>,
+) -> bool {
     fn declares(st: &Node, name: &str) -> bool {
         match &st.kind {
             Kind::VarDecl { name: n, .. } => n == name,
@@ -4487,10 +4646,15 @@ fn chan_var_escapes(stmts: &[Node], name: &str) -> bool {
             _ => false,
         }
     }
-    fn walk_stmts(stmts: &[Node], name: &str, shadow: bool) -> bool {
+    fn walk_stmts(
+        stmts: &[Node],
+        name: &str,
+        shadow: bool,
+        param_ok: Option<&dyn Fn(&str, usize) -> bool>,
+    ) -> bool {
         let mut shadow = shadow;
         for st in stmts {
-            if walk(st, name, shadow, false) {
+            if walk(st, name, shadow, false, param_ok) {
                 return true;
             }
             if declares(st, "send") || declares(st, "recv") {
@@ -4502,7 +4666,13 @@ fn chan_var_escapes(stmts: &[Node], name: &str) -> bool {
         }
         false
     }
-    fn walk(n: &Node, name: &str, shadow: bool, ok_arg0: bool) -> bool {
+    fn walk(
+        n: &Node,
+        name: &str,
+        shadow: bool,
+        ok_arg0: bool,
+        param_ok: Option<&dyn Fn(&str, usize) -> bool>,
+    ) -> bool {
         if shadow {
             return false;
         }
@@ -4511,72 +4681,76 @@ fn chan_var_escapes(stmts: &[Node], name: &str) -> bool {
             Kind::Old(v) if v == name => true,
             Kind::Call { f, args } => {
                 let builtin = matches!(&f.kind, Kind::Var(b) if b == "send" || b == "recv");
-                if walk(f, name, shadow, false) {
+                if walk(f, name, shadow, false, param_ok) {
                     return true;
                 }
                 args.iter().enumerate().any(|(i, a)| {
-                    walk(a, name, shadow, builtin && i == 0)
+                    let ok = (builtin && i == 0) || match (&f.kind, param_ok) {
+                        (Kind::Var(cn), Some(p)) => p(cn, i),
+                        _ => false,
+                    };
+                    walk(a, name, shadow, ok, param_ok)
                 })
             }
             Kind::Fnlit { params, body, .. } => {
                 let sh = params.iter().any(|p| p.name == name);
-                walk_stmts(body, name, sh)
+                walk_stmts(body, name, sh, param_ok)
             }
-            Kind::VarDecl { init, .. } => walk(init, name, shadow, false),
-            Kind::Assign { init, .. } => walk(init, name, shadow, false),
+            Kind::VarDecl { init, .. } => walk(init, name, shadow, false, param_ok),
+            Kind::Assign { init, .. } => walk(init, name, shadow, false, param_ok),
             Kind::Bin { a, b, .. } => {
-                walk(a, name, shadow, false) || walk(b, name, shadow, false)
+                walk(a, name, shadow, false, param_ok) || walk(b, name, shadow, false, param_ok)
             }
-            Kind::Un { a } | Kind::Neg { a } => walk(a, name, shadow, false),
-            Kind::In { a, .. } => walk(a, name, shadow, false),
+            Kind::Un { a } | Kind::Neg { a } => walk(a, name, shadow, false, param_ok),
+            Kind::In { a, .. } => walk(a, name, shadow, false, param_ok),
             Kind::Index { a, idx } => {
-                walk(a, name, shadow, false) || walk(idx, name, shadow, false)
+                walk(a, name, shadow, false, param_ok) || walk(idx, name, shadow, false, param_ok)
             }
-            Kind::Field { a, .. } => walk(a, name, shadow, false),
+            Kind::Field { a, .. } => walk(a, name, shadow, false, param_ok),
             Kind::Ctor { args, .. } => {
-                args.iter().any(|a| walk(&a.v, name, shadow, false))
+                args.iter().any(|a| walk(&a.v, name, shadow, false, param_ok))
             }
             Kind::List { elems } => {
-                elems.iter().any(|e| walk(e, name, shadow, false))
+                elems.iter().any(|e| walk(e, name, shadow, false, param_ok))
             }
             Kind::Map { pairs } => pairs.iter().any(|(k, v)| {
-                walk(k, name, shadow, false) || walk(v, name, shadow, false)
+                walk(k, name, shadow, false, param_ok) || walk(v, name, shadow, false, param_ok)
             }),
-            Kind::ExprStmt { e } => walk(e, name, shadow, false),
-            Kind::Spawn { e } => walk(e, name, shadow, false),
+            Kind::ExprStmt { e } => walk(e, name, shadow, false, param_ok),
+            Kind::Spawn { e } => walk(e, name, shadow, false, param_ok),
             Kind::If { cond, then, els, .. } => {
-                walk(cond, name, shadow, false)
-                    || walk_stmts(then, name, shadow)
-                    || els.as_ref().map_or(false, |e| walk_stmts(e, name, shadow))
+                walk(cond, name, shadow, false, param_ok)
+                    || walk_stmts(then, name, shadow, param_ok)
+                    || els.as_ref().map_or(false, |e| walk_stmts(e, name, shadow, param_ok))
             }
             Kind::Each { var, seq, body } => {
-                walk(seq, name, shadow, false)
-                    || walk_stmts(body, name, var == name)
+                walk(seq, name, shadow, false, param_ok)
+                    || walk_stmts(body, name, var == name, param_ok)
             }
             Kind::While { cond, body } => {
-                walk(cond, name, shadow, false) || walk_stmts(body, name, shadow)
+                walk(cond, name, shadow, false, param_ok) || walk_stmts(body, name, shadow, param_ok)
             }
-            Kind::Loop { body } => walk_stmts(body, name, shadow),
+            Kind::Loop { body } => walk_stmts(body, name, shadow, param_ok),
             Kind::Cases { scrut, arms, other } => {
-                if walk(scrut, name, shadow, false) {
+                if walk(scrut, name, shadow, false, param_ok) {
                     return true;
                 }
                 for arm in arms {
                     let pat_var = matches!(&arm.pat.kind, Kind::Var(v) if v == name);
-                    if !pat_var && walk(&arm.pat, name, shadow, false) {
+                    if !pat_var && walk(&arm.pat, name, shadow, false, param_ok) {
                         return true;
                     }
-                    if walk_stmts(&arm.body, name, shadow || pat_var) {
+                    if walk_stmts(&arm.body, name, shadow || pat_var, param_ok) {
                         return true;
                     }
                 }
-                other.as_ref().map_or(false, |o| walk_stmts(o, name, shadow))
+                other.as_ref().map_or(false, |o| walk_stmts(o, name, shadow, param_ok))
             }
-            Kind::Return { e } => walk(e, name, shadow, false),
+            Kind::Return { e } => walk(e, name, shadow, false, param_ok),
             _ => false,
         }
     }
-    walk_stmts(stmts, name, false)
+    walk_stmts(stmts, name, false, param_ok)
 }
 
 /// Limpia las anotaciones `ty`/`guard` que `check_block2` dejo
@@ -4730,7 +4904,17 @@ fn run_items(
         chan_decl_gen: std::cell::RefCell::new(HashMap::new()),
         chan_sends: std::cell::RefCell::new(HashMap::new()),
         chan_refine: std::cell::RefCell::new(HashMap::new()),
+        chan_param_aliases: std::cell::RefCell::new(HashMap::new()),
+        func_bodies: std::cell::RefCell::new(HashMap::new()),
     };
+    for it in items.iter() {
+        if let Item::Fundef { name, body, .. } = it {
+            checker
+                .func_bodies
+                .borrow_mut()
+                .insert(name.clone(), body.clone());
+        }
+    }
     for (idx, it) in items.iter().enumerate() {
         if let Item::Decl { ty, line, col, .. } = it {
             let before = statics.len();

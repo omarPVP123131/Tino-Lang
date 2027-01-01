@@ -775,6 +775,35 @@ class TestChannelInference(RustBase):
             "    print(recv(x))\n"
             "    print(recv(x))\n"
         ),
+        # T-0033: canal inferido pasado a un parametro `Chan(T)`
+        # declarado (directo o `spawn`): el refinado incorpora
+        # el elemento declarado del parametro.
+        "canal_via_llamada_directa": (
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 3)\n"
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    emisor(c)\n"
+            "    print(recv(c))\n"
+        ),
+        "canal_directo_y_parametro": (
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 3)\n"
+            "main(): none\n"
+            "    c = channel(2)\n"
+            "    send(c, 7)\n"
+            "    emisor(c)\n"
+            "    print(recv(c))\n"
+            "    print(recv(c))\n"
+        ),
+        "canal_via_spawn": (
+            "emisor(c: Chan(Int)): none\n"
+            "    send(c, 3)\n"
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    spawn emisor(x)\n"
+            "    print(recv(x))\n"
+        ),
     }
 
     def test_channel_inference_parity(self):
@@ -810,18 +839,36 @@ class TestChannelInference(RustBase):
             "    send(x, recv(z))\n"
             "    print(recv(x))\n"
         ),
-        "canal_via_spawn": (
-            "emisor(c: Chan(Int)): none\n"
-            "    send(c, 3)\n"
-            "main(): none\n"
-            "    x = channel(1)\n"
-            "    spawn emisor(x)\n"
-            "    print(recv(x))\n"
-        ),
         "sin_envios": (
             "main(): none\n"
             "    x = channel(1)\n"
             "    print(recv(x))\n"
+        ),
+        # T-0033: el callee reenvia el parametro a otro canal:
+        # su elemento ya no acota lo que puede llegar, asi que
+        # no hay refinado (rc 2 honesto, nunca salida falsa).
+        "parametro_reenviado": (
+            "otro(d: Chan(Text)): none\n"
+            "    send(d, \"a\")\n"
+            "emisor(c: Chan(Int)): none\n"
+            "    otro(c)\n"
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    emisor(c)\n"
+            "    print(recv(c))\n"
+        ),
+        # T-0033: el mismo canal va a parametros con elementos
+        # distintos: no hay un unico elemento que cerrar.
+        "parametros_de_elementos_distintos": (
+            "emisor_i(c: Chan(Int)): none\n"
+            "    send(c, 3)\n"
+            "emisor_t(c: Chan(Text)): none\n"
+            "    send(c, \"a\")\n"
+            "main(): none\n"
+            "    c = channel(2)\n"
+            "    emisor_i(c)\n"
+            "    emisor_t(c)\n"
+            "    print(recv(c))\n"
         ),
     }
 
@@ -887,6 +934,37 @@ class TestChannelInference(RustBase):
                 self.assertFalse(os.path.exists(exe))
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
+
+
+    def test_channel_param_refine_module(self):
+        # T-0033 via `use`: el callee vive en otro archivo
+        # (llamada directa y `spawn`).
+        lib = (
+            "emite(c: Chan(Int)): none\n"
+            "    send(c, 9)\n"
+        )
+        mains = {
+            "mod_directo": (
+                "use \"lib.tino\"\n"
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    emite(c)\n"
+                "    print(recv(c))\n"
+            ),
+            "mod_spawn": (
+                "use \"lib.tino\"\n"
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    spawn emite(c)\n"
+                "    print(recv(c))\n"
+            ),
+        }
+        for name, main in mains.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = self.run_both(
+                    {"main.tino": main, "lib.tino": lib})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
 
 
 class TestNestedEachT0031(RustBase):
