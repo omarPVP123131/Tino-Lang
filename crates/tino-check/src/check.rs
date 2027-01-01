@@ -761,7 +761,7 @@ fn pattern_render(pat: &Node) -> String {
 fn is_pattern_ok(pat: &Node) -> bool {
     match &pat.kind {
         Kind::Var(_) => true,
-        Kind::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Text(_)) => true,
+        Kind::Lit(_) => true,
         Kind::Neg { a } => matches!(&a.kind, Kind::Lit(Lit::Int(_))),
         _ => false,
     }
@@ -3491,18 +3491,24 @@ impl<'a> Checker<'a> {
         for arm in arms {
             let pat = &arm.pat;
             if !is_pattern_ok(pat) {
-                return Err(StaticError::new(
+                let mut err = StaticError::new(
                     "case pattern must be an atom, integer, boolean, or text literal".to_string(),
                     pat.line, pat.col, 1,
-                ));
+                );
+                err.help = Some(
+                    "use a variant name, a number, true/false, or text".to_string());
+                return Err(err);
             }
             let tp = match &pat.kind {
                 Kind::Var(n) => {
                     if env.types.contains_key(n) {
-                        return Err(StaticError::new(
+                        let mut err = StaticError::new(
                             "case pattern must be an atom, integer, boolean, or text literal".to_string(),
                             pat.line, pat.col, n.len(),
-                        ));
+                        );
+                        err.help = Some(
+                            "use a variant name such as 'Red'".to_string());
+                        return Err(err);
                     }
                     if !self.atoms.contains(n) {
                         let mut err = StaticError::new(

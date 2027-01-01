@@ -335,6 +335,20 @@ impl Asm {
         self.b.extend(&[0x48, 0xB9]);
         self.b.extend(&v.to_le_bytes());
     }
+    fn movabs_r9_imm(&mut self, v: i64) {
+        self.b.extend(&[0x49, 0xB9]);
+        self.b.extend(&v.to_le_bytes());
+    }
+    fn mov_rcx_label(&mut self, label: &str) {
+        self.b.extend(&[0x48, 0xB9]);
+        self.b.extend(&0u64.to_le_bytes());
+        self.abs.push((self.here() - 8, label.to_string()));
+    }
+    fn mov_r9_label(&mut self, label: &str) {
+        self.b.extend(&[0x49, 0xB9]);
+        self.b.extend(&0u64.to_le_bytes());
+        self.abs.push((self.here() - 8, label.to_string()));
+    }
     fn movabs_r10_imm(&mut self, v: i64) {
         self.b.extend(&[0x49, 0xBA]);
         self.b.extend(&v.to_le_bytes());
@@ -7569,25 +7583,233 @@ impl Asm {
                 for arm in arms.iter() {
                     arm_labels.push((self.label(), arm));
                 }
+                let ss = eq_shape_var(scrut, frame, aliases);
                 for (lbl, arm) in arm_labels.iter() {
                     self.load_rbp(frame.lp1, Reg::Rax);
-                    match &arm.pat.kind {
-                        Kind::Lit(Lit::Int(v)) => {
-                            self.movabs_rcx_imm(*v);
+                    let pv = match &arm.pat.kind {
+                        Kind::Lit(Lit::Int(v)) => Some(PatVal::Int(*v)),
+                        Kind::Lit(Lit::Float(f)) => Some(PatVal::Real(*f)),
+                        Kind::Lit(Lit::Bool(b)) => Some(PatVal::Bool(*b)),
+                        Kind::Lit(Lit::Text(t)) => Some(PatVal::Text(t.clone())),
+                        Kind::Lit(Lit::Bytes(bs)) => {
+                            Some(PatVal::Bytes(bs.clone()))
                         }
-                        Kind::Lit(Lit::Bool(b)) => {
+                        Kind::Neg { a }
+                            if matches!(&a.kind, Kind::Lit(Lit::Int(_))) =>
+                        {
+                            match &a.kind {
+                                Kind::Lit(Lit::Int(u)) => Some(PatVal::Int(-*u)),
+                                _ => None,
+                            }
+                        }
+                        Kind::Var(nm) => Some(PatVal::Atom(nm.clone())),
+                        _ => None,
+                    };
+                    let sty = arm
+                        .pat
+                        .guard
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| eff_ty(scrut, frame, aliases));
+                    // Guarda del patron (el chequeo la marca con
+                    // el tipo del scrutinee cuando la interseccion
+                    // es parcial): si el valor literal no cabe, el
+                    // espec falla en runtime al evaluarlo (rc 1).
+                    if arm.pat.guard.borrow().is_some() {
+                        if let Some(v) = &pv {
+                            let fits = match v {
+                                PatVal::Atom(nm) => {
+                                    let id = self.atom_id(nm) as i64;
+                                    Some(atom_id_fits(id, nm, &sty, aliases, 0))
+                                }
+                                _ => pat_lit_fits(v, &sty, aliases, 0),
+                            };
+                            match fits {
+                                Some(true) => {}
+                                Some(false) => {
+                                    self.emit_pat_dyn_fail(
+                                        v, &sty, &arm.pat, aliases,
+                                    );
+                                    // emit_dyn_fail sale con 1: el
+                                    // brazo no compara (y no debe ni
+                                    // compilar la comparacion: p. ej.
+                                    // un scrutinee Dyn daria rc 2)
+                                    continue;
+                                }
+                                None => {
+                                    return Err(unsupported(
+                                        &arm.pat,
+                                        "checking a case pattern against a where type is not compiled yet",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    match &pv {
+                        Some(PatVal::Int(v)) => {
+                            // `true` viaja como 1: si el tipo admite
+                            // Bool y (Int o Real), el payload crudo
+                            // no discrimina la forma (rc 2 honesto,
+                            // como `==` e imprimir Int | Bool). Sin
+                            // Bool, la comparacion numerica por
+                            // formas cubre Real y uniones numericas.
+                            if ty_admits_form(&sty, aliases, "Bool", 0)
+                                && (ty_admits_form(&sty, aliases, "Int", 0)
+                                    || ty_admits_form(&sty, aliases, "Real", 0))
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching an Int | Bool value against a number is not compiled yet",
+                                ));
+                            }
+                            if ty_is_atom_type(&sty, aliases, 0)
+                                || (ty_has_atom_leaf(&sty, aliases, 0)
+                                    && (ty_admits_base(&sty, aliases, "Int", 0)
+                                        || ty_admits_base(&sty, aliases, "Real", 0)
+                                        || ty_admits_base(&sty, aliases, "Bool", 0)))
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching an atom value against a number is not compiled yet",
+                                ));
+                            }
+                            if is_exact_real(&sty, aliases) {
+                                // dominio flotante, como el `==`
+                                // del espec: float(a) == float(b)
+                                self.movabs_rcx_imm(
+                                    (*v as f64).to_bits() as i64,
+                                );
+                                self.emit_eq_shape(
+                                    &arm.pat, &ss, &EqShape::Real, false,
+                                )?;
+                                self.test_rax();
+                                self.jcc(5, lbl); // jne: igual
+                            } else if ty_admits_form(&sty, aliases, "Real", 0) {
+                                // union numerica: la forma en
+                                // runtime decide el dominio; se
+                                // prueban ambos (entero y flotante)
+                                self.movabs_rcx_imm(*v);
+                                self.emit_eq_shape(
+                                    &arm.pat, &ss, &EqShape::Int, true,
+                                )?;
+                                self.test_rax();
+                                self.jcc(5, lbl); // jne: igual
+                                self.load_rbp(frame.lp1, Reg::Rax);
+                                self.movabs_rcx_imm(
+                                    (*v as f64).to_bits() as i64,
+                                );
+                                self.emit_eq_shape(
+                                    &arm.pat, &ss, &EqShape::Real, false,
+                                )?;
+                                self.test_rax();
+                                self.jcc(5, lbl); // jne: igual
+                            } else {
+                                self.movabs_rcx_imm(*v);
+                                self.emit_eq_shape(
+                                    &arm.pat, &ss, &EqShape::Int, true,
+                                )?;
+                                self.test_rax();
+                                self.jcc(5, lbl); // jne: igual
+                            }
+                            continue;
+                        }
+                        Some(PatVal::Real(f)) => {
+                            if (ty_admits_form(&sty, aliases, "Bool", 0)
+                                && ty_admits_form(&sty, aliases, "Real", 0))
+                                || (ty_has_atom_leaf(&sty, aliases, 0)
+                                    && ty_admits_base(&sty, aliases, "Real", 0))
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching a Bool | Real value against a number is not compiled yet",
+                                ));
+                            }
+                            // igualdad numerica (forma entera del
+                            // scrutinee incluida), como `==` de Real
+                            self.movabs_rcx_imm(f.to_bits() as i64);
+                            self.emit_eq_shape(
+                                &arm.pat, &ss, &EqShape::Real, false,
+                            )?;
+                            self.test_rax();
+                            self.jcc(5, lbl); // jne: igual
+                            continue;
+                        }
+                        Some(PatVal::Bool(b)) => {
+                            if ty_admits_form(&sty, aliases, "Bool", 0)
+                                && ty_admits_form(&sty, aliases, "Int", 0)
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching an Int | Bool value against true/false is not compiled yet",
+                                ));
+                            }
+                            if ty_is_atom_type(&sty, aliases, 0)
+                                || (ty_has_atom_leaf(&sty, aliases, 0)
+                                    && ty_admits_base(&sty, aliases, "Bool", 0))
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching an atom value against true/false is not compiled yet",
+                                ));
+                            }
+                            if matches!(ss, EqShape::Dyn) {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "equality of values without a static shape is not compiled yet",
+                                ));
+                            }
                             self.movabs_rcx_imm(*b as i64);
+                            // cae a la comparacion cruda comun
                         }
-                        Kind::Var(nm) => {
+                        Some(PatVal::Text(t)) => {
+                            let tl = self.text_blob(t);
+                            self.mov_rcx_label(&tl);
+                            self.emit_eq_shape(
+                                &arm.pat, &ss, &EqShape::Text, true,
+                            )?;
+                            self.test_rax();
+                            self.jcc(5, lbl); // jne: igual
+                            continue;
+                        }
+                        Some(PatVal::Bytes(bs)) => {
+                            let bl = self.bytes_blob(bs);
+                            self.mov_rcx_label(&bl);
+                            self.emit_eq_shape(
+                                &arm.pat, &ss, &EqShape::Bytes, true,
+                            )?;
+                            self.test_rax();
+                            self.jcc(5, lbl); // jne: igual
+                            continue;
+                        }
+                        Some(PatVal::Atom(nm)) => {
+                            // los atomos viajan como enteros: si el
+                            // tipo admite bases escalares planas, el
+                            // payload crudo no discrimina (rc 2, como
+                            // el `==` contra una variante)
+                            if ty_admits_base(&sty, aliases, "Int", 0)
+                                || ty_admits_base(&sty, aliases, "Real", 0)
+                                || ty_admits_base(&sty, aliases, "Bool", 0)
+                            {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "matching a numeric value against a variant is not compiled yet",
+                                ));
+                            }
+                            if matches!(ss, EqShape::Dyn) {
+                                return Err(unsupported(
+                                    &arm.pat,
+                                    "equality of values without a static shape is not compiled yet",
+                                ));
+                            }
                             let id = self.atom_id(nm);
-                            self.b.extend(&[0xB9]); // mov ecx, imm32
-                            self.b.extend(&(id as i32).to_le_bytes());
+                            self.movabs_rcx_imm(id as i64);
+                            // cae a la comparacion cruda comun
                         }
-                        _ => {
+                        None => {
                             return Err(unsupported(
                                 &arm.pat,
                                 "case pattern must be an atom, integer, boolean, or text literal",
-                            ))
+                            ));
                         }
                     }
                     self.cmp_rax_rcx();
@@ -7595,23 +7817,21 @@ impl Asm {
                 }
                 if let Some(ob) = other {
                     self.emit_block(ob, frame, want_value, ctx, aliases)?;
-                    if want_value {
-                        self.jmp(&l_end);
-                    }
+                    // sin el salto, el camino sin valor cae en
+                    // cascada sobre los cuerpos de los brazos
+                    self.jmp(&l_end);
                 } else {
                     // inalcanzable: el chequeo garantiza cobertura
                     self.mov_rax_imm32(0);
                     if want_value {
                         self.push_rax();
-                        self.jmp(&l_end);
                     }
+                    self.jmp(&l_end);
                 }
                 for (lbl, arm) in arm_labels.iter() {
                     self.mark(lbl);
                     self.emit_block(&arm.body, frame, want_value, ctx, aliases)?;
-                    if want_value {
-                        self.jmp(&l_end);
-                    }
+                    self.jmp(&l_end);
                 }
                 self.mark(&l_end);
             }
@@ -8211,6 +8431,32 @@ impl Asm {
     ) -> Result<(), StaticError> {
         let sa = eq_shape_var(a, frame, aliases);
         let sb = eq_shape_var(b, frame, aliases);
+        // Misma variable agregada en ambos lados: mismo objeto,
+        // iguales para el espec (identidad de objetos) aun con
+        // NaN dentro o sin forma estatica (T-0028). Solo
+        // agregados: un escalar Real NaN contra si mismo es
+        // falso en el espec (`_eq` numerico, sin atajo).
+        if matches!((&a.kind, &b.kind), (Kind::Var(x), Kind::Var(y)) if x == y)
+            && a.slot.get() != -1
+            && a.slot.get() == b.slot.get()
+        {
+            let agg = |t: &Ty| match resolve(t, aliases) {
+                Ty::List(..) | Ty::Map(..) | Ty::Struct(..) => true,
+                Ty::Union(..) => union_members(t, aliases, false)
+                    .iter()
+                    .all(|m| {
+                        matches!(
+                            resolve(m, aliases),
+                            Ty::List(..) | Ty::Map(..) | Ty::Struct(..)
+                        )
+                    }),
+                _ => false,
+            };
+            if agg(&a.ty()) {
+                self.mov_rax_imm32(1);
+                return Ok(());
+            }
+        }
         // T-0028 (PN8, alcance literal): con alguna forma `Dyn`
         // en juego, dos literales lista/mapa si comparan por
         // posicion con las formas estaticas de cada elemento
@@ -9951,6 +10197,53 @@ impl Asm {
     /// destinos planos: la copia de conversion los chequea en
     /// runtime por tag; la guarda del literal no debe rechazarlos
     /// rc 1 (el espec los acepta e imprime el `none`).
+    /// Falla runtime de la guarda de un patron de `cases`: el
+    /// valor literal no cabe en el tipo del scrutinee (el espec
+    /// marca `guard` con subset3 "unknown" y `eval_node` lo
+    /// aplica al evaluar el patron). Carga el valor en r9 y
+    /// delega en `emit_dyn_fail` (sale con 1).
+    fn emit_pat_dyn_fail(
+        &mut self,
+        v: &PatVal,
+        guard_ty: &Ty,
+        pat: &Node,
+        aliases: &Aliases,
+    ) {
+        let pty = match v {
+            PatVal::Int(_) => Ty::Base("Int".to_string()),
+            PatVal::Real(_) => Ty::Base("Real".to_string()),
+            PatVal::Bool(_) => Ty::Base("Bool".to_string()),
+            PatVal::Text(_) => Ty::Base("Text".to_string()),
+            PatVal::Bytes(_) => Ty::Base("Bytes".to_string()),
+            PatVal::Atom(n) => Ty::Name(n.clone(), pat.line, pat.col),
+        };
+        match v {
+            PatVal::Int(i) => self.movabs_r9_imm(*i),
+            PatVal::Real(f) => self.movabs_r9_imm(f.to_bits() as i64),
+            PatVal::Bool(b) => self.movabs_r9_imm(*b as i64),
+            PatVal::Atom(n) => {
+                let id = self.atom_id(n) as i64;
+                self.movabs_r9_imm(id);
+            }
+            PatVal::Text(t) => {
+                let tl = self.text_blob(t);
+                self.mov_r9_label(&tl);
+            }
+            PatVal::Bytes(bs) => {
+                let bl = self.bytes_blob(bs);
+                self.mov_r9_label(&bl);
+            }
+        }
+        register_print_ty(self, &pty, aliases);
+        // el valor del patron Real es definitivamente flotante:
+        // q_real_f (q_real discriminaria los bits de 0.0 como 0)
+        let printer = match v {
+            PatVal::Real(_) => "q_real_f".to_string(),
+            _ => q_printer_for(&pty, aliases),
+        };
+        self.emit_dyn_fail(&printer, guard_ty, pat.line, aliases);
+    }
+
     fn lit_presence_risk(
         n: &Node,
         frame: &Frame,
@@ -11316,6 +11609,333 @@ fn shape_contains_dyn(s: &EqShape) -> bool {
         EqShape::Pres(x) => shape_contains_dyn(x),
         EqShape::Mix(x, y) => shape_contains_dyn(x) || shape_contains_dyn(y),
         _ => false,
+    }
+}
+
+/// Valor literal de un patron de `cases`, para decidir en
+/// compilacion si cabe en el tipo del scrutinee (guarda del
+/// espec: `fit_in` estatico sobre literales).
+enum PatVal {
+    Int(i64),
+    Real(f64),
+    Bool(bool),
+    Text(String),
+    Bytes(Vec<u8>),
+    Atom(String),
+}
+
+/// ¿El tipo admite la forma en su nivel superior? (`Int` incluye
+/// rangos; `Any` admite todo.) Lo usan las compuertas de forma
+/// de los patrones de `cases`.
+fn ty_admits_form(t: &Ty, aliases: &Aliases, form: &str, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match resolve(t, aliases) {
+        Ty::Any => true,
+        Ty::Base(b) => b == form,
+        Ty::Range { .. } => form == "Int",
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            ty_admits_form(&a, aliases, form, depth + 1)
+                || ty_admits_form(&b, aliases, form, depth + 1)
+        }
+        Ty::Where { base, .. } => ty_admits_form(&base, aliases, form, depth + 1),
+        _ => false,
+    }
+}
+
+/// Espejo estatico de `fit_in` del espec para valores literales
+/// de patron. `None` = indecidible (predicado `where` fuera del
+/// subconjunto evaluable).
+fn pat_lit_fits(v: &PatVal, t: &Ty, aliases: &Aliases, depth: usize) -> Option<bool> {
+    if depth > 64 {
+        return Some(false);
+    }
+    match resolve(t, aliases) {
+        Ty::Any => Some(true),
+        Ty::Base(b) => Some(match (b.as_str(), v) {
+            ("Any", _) => true,
+            ("Int", PatVal::Int(_)) => true,
+            ("Real", PatVal::Int(_) | PatVal::Real(_)) => true,
+            ("Bool", PatVal::Bool(_)) => true,
+            ("Text", PatVal::Text(_)) => true,
+            ("Bytes", PatVal::Bytes(_)) => true,
+            _ => false,
+        }),
+        Ty::Range { lo, hi, closed } => Some(match v {
+            PatVal::Int(i) => {
+                if closed {
+                    lo <= *i && *i <= hi
+                } else {
+                    lo <= *i && *i < hi
+                }
+            }
+            PatVal::Real(f) => {
+                f.is_finite()
+                    && f.fract() == 0.0
+                    && if closed {
+                        *f >= lo as f64 && *f <= hi as f64
+                    } else {
+                        *f >= lo as f64 && *f < hi as f64
+                    }
+            }
+            _ => false,
+        }),
+        Ty::Union(a, b) => {
+            let x = pat_lit_fits(v, &a, aliases, depth + 1);
+            let y = pat_lit_fits(v, &b, aliases, depth + 1);
+            match (x, y) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
+        }
+        Ty::Inter(a, b) => {
+            let x = pat_lit_fits(v, &a, aliases, depth + 1);
+            let y = pat_lit_fits(v, &b, aliases, depth + 1);
+            match (x, y) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+        Ty::Name(n, _, _) => Some(matches!(v, PatVal::Atom(s) if s == &n)),
+        Ty::Where { var, base, pred } => match pat_lit_fits(v, &base, aliases, depth + 1) {
+            Some(false) => Some(false),
+            other => match eval_pred_const(&pred, &var, v) {
+                Some(p) => Some(other.unwrap_or(true) && p),
+                None => None,
+            },
+        },
+        _ => Some(false),
+    }
+}
+
+/// ¿Admite el tipo la base en su nivel superior (sin contar
+/// rangos)? Para las compuertas de forma de patrones atomicos:
+/// un tipo de variantes se representa con rangos de un punto,
+/// no con bases escalares.
+fn ty_admits_base(t: &Ty, aliases: &Aliases, form: &str, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match resolve(t, aliases) {
+        Ty::Base(b) => b == form,
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            ty_admits_base(&a, aliases, form, depth + 1)
+                || ty_admits_base(&b, aliases, form, depth + 1)
+        }
+        Ty::Where { base, .. } => ty_admits_base(&base, aliases, form, depth + 1),
+        _ => false,
+    }
+}
+
+/// ¿La expansion de un alias es un tipo de variantes (union de
+/// nombres de variante o de rangos de un punto)? Solo se invoca
+/// tras desplegar un nombre: un rango singleton suelto puede ser
+/// un entero literal (`x = 9` infiere 9..9), no un atomo.
+fn ty_atom_expansion(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match resolve(t, aliases) {
+        Ty::Range { lo, hi, .. } => lo == hi,
+        Ty::Name(..) => true,
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            ty_atom_expansion(&a, aliases, depth + 1)
+                && ty_atom_expansion(&b, aliases, depth + 1)
+        }
+        Ty::Where { base, .. } => ty_atom_expansion(&base, aliases, depth + 1),
+        _ => false,
+    }
+}
+
+/// ¿El tipo es un tipo de variantes con nombre (alias a una
+/// expansion de variantes, o un nombre de variante suelto)? Sus
+/// valores viajan como enteros 0..n.
+fn ty_is_atom_type(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match t {
+        Ty::Name(n, _, _) => {
+            if !aliases.contains_key(n) {
+                return true;
+            }
+            let inner = resolve(t, aliases);
+            ty_atom_expansion(&inner, aliases, depth + 1)
+        }
+        Ty::Where { base, .. } => ty_is_atom_type(base, aliases, depth + 1),
+        _ => false,
+    }
+}
+
+/// ¿El tipo tiene alguna hoja que es un tipo de variantes con
+/// nombre? (p. ej. `Int | Color`): los ids de variante pueden
+/// colisionar con payloads escalares planos de otras ramas.
+fn ty_has_atom_leaf(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match t {
+        Ty::Name(..) => ty_is_atom_type(t, aliases, 0),
+        Ty::Union(a, b) | Ty::Inter(a, b) => {
+            ty_has_atom_leaf(a, aliases, depth + 1)
+                || ty_has_atom_leaf(b, aliases, depth + 1)
+        }
+        Ty::Where { base, .. } => ty_has_atom_leaf(base, aliases, depth + 1),
+        _ => false,
+    }
+}
+
+/// `fit_in` del espec para un patron atomico: el id del atomo
+/// cae en algun rango de un punto del tipo (los tipos de
+/// variantes se palian como tales) o el nombre coincide.
+fn atom_id_fits(id: i64, name: &str, t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match resolve(t, aliases) {
+        Ty::Any => true,
+        Ty::Name(n, _, _) => n == name,
+        Ty::Range { lo, hi, closed } => {
+            if closed {
+                lo <= id && id <= hi
+            } else {
+                lo <= id && id < hi
+            }
+        }
+        Ty::Union(a, b) => {
+            atom_id_fits(id, name, &a, aliases, depth + 1)
+                || atom_id_fits(id, name, &b, aliases, depth + 1)
+        }
+        Ty::Inter(a, b) => {
+            atom_id_fits(id, name, &a, aliases, depth + 1)
+                && atom_id_fits(id, name, &b, aliases, depth + 1)
+        }
+        Ty::Where { base, .. } => atom_id_fits(id, name, &base, aliases, depth + 1),
+        _ => false,
+    }
+}
+
+enum CV {
+    I(i64),
+    F(f64),
+    B(bool),
+    S(String),
+}
+
+fn cv_binop(op: &str, x: &CV, y: &CV) -> Option<CV> {
+    let num = |c: &CV| match c {
+        CV::I(i) => Some((*i as f64, Some(*i))),
+        CV::F(f) => Some((*f, None)),
+        _ => None,
+    };
+    match op {
+        "and" => match (x, y) {
+            (CV::B(a), CV::B(b)) => Some(CV::B(*a && *b)),
+            _ => None,
+        },
+        "or" => match (x, y) {
+            (CV::B(a), CV::B(b)) => Some(CV::B(*a || *b)),
+            _ => None,
+        },
+        "==" | "<>" => {
+            let eq = match (x, y) {
+                (CV::B(a), CV::B(b)) => *a == *b,
+                (CV::S(a), CV::S(b)) => a == b,
+                _ => match (num(x), num(y)) {
+                    (Some((fa, _)), Some((fb, _))) => fa == fb,
+                    _ => return None,
+                },
+            };
+            Some(CV::B(if op == "==" { eq } else { !eq }))
+        }
+        "<" | ">" | "<=" | ">=" => {
+            let (fa, _) = num(x)?;
+            let (fb, _) = num(y)?;
+            Some(CV::B(match op {
+                "<" => fa < fb,
+                ">" => fa > fb,
+                "<=" => fa <= fb,
+                _ => fa >= fb,
+            }))
+        }
+        "+" | "-" | "*" | "/" | "%" => {
+            if let (CV::I(a), CV::I(b)) = (x, y) {
+                let r = match op {
+                    "+" => a.checked_add(*b),
+                    "-" => a.checked_sub(*b),
+                    "*" => a.checked_mul(*b),
+                    "/" => {
+                        if *b == 0 {
+                            None
+                        } else {
+                            a.checked_div(*b)
+                        }
+                    }
+                    _ => {
+                        if *b == 0 {
+                            None
+                        } else {
+                            a.checked_rem(*b)
+                        }
+                    }
+                };
+                return r.map(CV::I);
+            }
+            let (fa, _) = num(x)?;
+            let (fb, _) = num(y)?;
+            Some(CV::F(match op {
+                "+" => fa + fb,
+                "-" => fa - fb,
+                "*" => fa * fb,
+                "/" => fa / fb,
+                _ => fa % fb,
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn eval_cv(n: &Node, var: &str, v: &PatVal) -> Option<CV> {
+    match &n.kind {
+        Kind::Lit(Lit::Int(i)) => Some(CV::I(*i)),
+        Kind::Lit(Lit::Float(f)) => Some(CV::F(*f)),
+        Kind::Lit(Lit::Bool(b)) => Some(CV::B(*b)),
+        Kind::Lit(Lit::Text(s)) => Some(CV::S(s.clone())),
+        Kind::Var(nm) if nm == var => match v {
+            PatVal::Int(i) => Some(CV::I(*i)),
+            PatVal::Real(f) => Some(CV::F(*f)),
+            PatVal::Bool(b) => Some(CV::B(*b)),
+            PatVal::Text(s) => Some(CV::S(s.clone())),
+            _ => None,
+        },
+        Kind::Neg { a } => match eval_cv(a, var, v)? {
+            CV::I(i) => i.checked_neg().map(CV::I),
+            CV::F(f) => Some(CV::F(-f)),
+            _ => None,
+        },
+        Kind::Un { a } => match eval_cv(a, var, v)? {
+            CV::B(b) => Some(CV::B(!b)),
+            _ => None,
+        },
+        Kind::Bin { op, a, b } => {
+            let x = eval_cv(a, var, v)?;
+            let y = eval_cv(b, var, v)?;
+            cv_binop(op, &x, &y)
+        }
+        _ => None,
+    }
+}
+
+/// Evalua el predicado de un `where` sobre el valor literal del
+/// patron (solo el subconjunto directo: literales, la variable,
+/// negacion, `not` y operadores binarios escalares).
+fn eval_pred_const(pred: &Node, var: &str, v: &PatVal) -> Option<bool> {
+    match eval_cv(pred, var, v) {
+        Some(CV::B(b)) => Some(b),
+        _ => None,
     }
 }
 

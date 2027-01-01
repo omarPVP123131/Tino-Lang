@@ -656,6 +656,24 @@ class TestDynamicEqualityT0028(RustBase):
             "    ys = [4200000, \"a\"]\n"
             "    print(ys)\n"
         ),
+        "misma_variable_heterogenea": (
+            "main(): none\n"
+            "    xs = [1, \"a\", [2]]\n"
+            "    print(xs == xs)\n"
+            "    print(xs <> xs)\n"
+        ),
+        "misma_variable_mapa": (
+            "main(): none\n"
+            "    m = [\"a\": 1, \"b\": [2]]\n"
+            "    print(m == m)\n"
+            "    print(m <> m)\n"
+        ),
+        "misma_variable_nan": (
+            "main(): none\n"
+            "    x = 0.0 / 0.0\n"
+            "    print(x == x)\n"
+            "    print([x] == [x])\n"
+        ),
     }
 
     def test_dynamic_equality_parity(self):
@@ -690,11 +708,6 @@ class TestDynamicEqualityT0028(RustBase):
             "    xs = [1, \"a\", [2]]\n"
             "    print(xs)\n"
         ),
-        "heterogenea_xs_igual_xs": (
-            "main(): none\n"
-            "    xs = [1, \"a\", [2]]\n"
-            "    print(xs == xs)\n"
-        ),
         "literal_con_elemento_dinamico": (
             "main(): none\n"
             "    x: Text | [Int] = \"a\"\n"
@@ -716,6 +729,513 @@ class TestDynamicEqualityT0028(RustBase):
                 self.assertFalse(os.path.exists(exe))
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
+
+
+class TestCasesDispatchT0037(RustBase):
+    """T-0037: despacho de `cases`. Regresiones de la caida en
+    cascada entre brazos en posicion de sentencia (sin salto al
+    final del cuerpo cuando no se_hace falta el valor), patrones
+    numericos comparados por forma (Int contra Real y uniones
+    numericas, tambien con enteros grandes 2^53), patrones de
+    texto/bytes/atomos, y la guarda runtime del patron (el
+    chequeo marca `guard` con subset3 "unknown"; si el literal
+    no cabe en el tipo del scrutinee, rc 1 estilo dyn-fail).
+    Sin discriminacion de forma en runtime (Int | Bool, Any,
+    uniones con none o con ramas de variantes): rc 2 honesto."""
+
+    CASES = {
+        "variantes_en_funcion": (
+            "Color = Red | Blue | Green\n"
+            "m(c: Color): Text\n"
+            "    cases c\n"
+            "        Red\n"
+            "            \"r\"\n"
+            "        Blue\n"
+            "            \"b\"\n"
+            "        other\n"
+            "            \"g\"\n"
+            "main(): none\n"
+            "    print(m(Red))\n"
+            "    print(m(Blue))\n"
+            "    print(m(Green))\n"
+        ),
+        "bool_exhaustivo_sin_other": (
+            "t(b: Bool): Text\n"
+            "    cases b\n"
+            "        true\n"
+            "            \"si\"\n"
+            "        false\n"
+            "            \"no\"\n"
+            "main(): none\n"
+            "    print(t(true))\n"
+            "    print(t(false))\n"
+        ),
+        "int_en_main_sentencia": (
+            "main(): none\n"
+            "    x = 9\n"
+            "    cases x\n"
+            "        1\n"
+            "            print(\"uno\")\n"
+            "        other\n"
+            "            print(\"otro\")\n"
+        ),
+        "int_en_bucle": (
+            "main(): none\n"
+            "    i = 0\n"
+            "    while i < 3\n"
+            "        i = i + 1\n"
+            "        cases i\n"
+            "            1\n"
+            "                print(\"uno\")\n"
+            "            other\n"
+            "                print(\"varios\")\n"
+        ),
+        "int_valor_de_cola": (
+            "f(x: Int): Text\n"
+            "    cases x\n"
+            "        1\n"
+            "            \"uno\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+            "    print(f(9))\n"
+        ),
+        "patron_texto": (
+            "f(s: Text): Text\n"
+            "    cases s\n"
+            "        \"a\"\n"
+            "            \"es a\"\n"
+            "        other\n"
+            "            \"otra\"\n"
+            "main(): none\n"
+            "    print(f(\"a\"))\n"
+            "    print(f(\"b\"))\n"
+            "    print(f(\"\"))\n"
+        ),
+        "patron_bytes": (
+            "f(s: Bytes): Text\n"
+            "    cases s\n"
+            "        b\"a\"\n"
+            "            \"es a\"\n"
+            "        other\n"
+            "            \"otra\"\n"
+            "main(): none\n"
+            "    print(f(b\"a\"))\n"
+            "    print(f(b\"b\"))\n"
+        ),
+        "patron_float": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"uno y medio\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1.5))\n"
+            "    print(f(2.5))\n"
+        ),
+        "patron_negativo": (
+            "f(x: Int): Text\n"
+            "    cases x\n"
+            "        -1\n"
+            "            \"menos uno\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(-1))\n"
+            "    print(f(2))\n"
+        ),
+        "patron_int_en_real": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        2\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(2.0))\n"
+            "    print(f(3.0))\n"
+        ),
+        "patron_int_neg_en_real": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        -2\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(-2.0))\n"
+        ),
+        "patron_int_grande_en_real": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        9007199254740993\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(9007199254740992.0))\n"
+        ),
+        "union_patron_int_ambas_formas": (
+            "f(x: Int | Real): Text\n"
+            "    cases x\n"
+            "        2\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+            "    print(f(2.0))\n"
+            "    print(f(3))\n"
+        ),
+        "union_patron_float_ambas_formas": (
+            "f(x: Int | Real): Text\n"
+            "    cases x\n"
+            "        2.0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+            "    print(f(2.0))\n"
+            "    print(f(3.0))\n"
+        ),
+        "retorno_en_brazos": (
+            "f(x: Int): [Int]\n"
+            "    cases x\n"
+            "        1\n"
+            "            return [1]\n"
+            "        other\n"
+            "            return [2]\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+            "    print(f(9))\n"
+        ),
+        "return_dentro_de_brazo": (
+            "f(x: Int): Text\n"
+            "    cases x\n"
+            "        1\n"
+            "            return \"uno\"\n"
+            "        other\n"
+            "            return \"otro\"\n"
+            "    return \"nunca\"\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+            "    print(f(5))\n"
+        ),
+        "scrutinee_llamada": (
+            "g(): Int\n"
+            "    print(7)\n"
+            "    return 9\n"
+            "f(x: Int): Text\n"
+            "    cases g()\n"
+            "        1\n"
+            "            \"uno\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(0))\n"
+        ),
+        "where_patron_que_cabe": (
+            "Positivo = x: Int where x > 0\n"
+            "f(x: Positivo): Text\n"
+            "    cases x\n"
+            "        5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(5))\n"
+        ),
+        "rango_float_entero_que_cabe": (
+            "Age = 0..150\n"
+            "f(x: Age): Text\n"
+            "    cases x\n"
+            "        100.0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(100))\n"
+        ),
+    }
+
+    def test_cases_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
+
+    # La guarda del patron falla en runtime (rc 1) o el chequeo
+    # rechaza el patron (rc 2): tupla completa identica al espec.
+    CASES_RC = {
+        "guarda_float_en_int": (
+            "f(x: Int): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+        ),
+        "guarda_float_cero_en_int": (
+            "f(x: Int): none\n"
+            "    cases x\n"
+            "        0.0\n"
+            "            print(\"casa\")\n"
+            "        other\n"
+            "            print(\"otro\")\n"
+            "main(): none\n"
+            "    f(1)\n"
+        ),
+        "guarda_float_en_union_sin_real": (
+            "f(x: Int | Text): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+        ),
+        "guarda_float_en_rango": (
+            "Age = 0..150\n"
+            "f(x: Age): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(5))\n"
+        ),
+        "guarda_int_en_lista": (
+            "f(x: [Int]): Text\n"
+            "    cases x\n"
+            "        2\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f([2]))\n"
+        ),
+        "guarda_int_neg_en_lista": (
+            "f(x: [Int]): Text\n"
+            "    cases x\n"
+            "        -2\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f([-2]))\n"
+        ),
+        "guarda_texto_en_lista": (
+            "f(x: [Text]): Text\n"
+            "    cases x\n"
+            "        \"a\"\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f([\"a\"]))\n"
+        ),
+        "guarda_bytes_en_lista": (
+            "f(x: [Bytes]): Text\n"
+            "    cases x\n"
+            "        b\"a\"\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f([b\"a\"]))\n"
+        ),
+        "guarda_despues_de_primer_brazo": (
+            "f(x: Int): Text\n"
+            "    cases x\n"
+            "        2\n"
+            "            \"dos\"\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+            "    print(f(3))\n"
+        ),
+        "guarda_where_int_fuera": (
+            "Positivo = x: Int where x > 0\n"
+            "f(x: Positivo): Text\n"
+            "    cases x\n"
+            "        0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(5))\n"
+        ),
+        "guarda_where_real_cero": (
+            "Pos = x: Real where x > 0.0\n"
+            "f(x: Pos): Text\n"
+            "    cases x\n"
+            "        0.0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1.5))\n"
+        ),
+    }
+
+    def test_cases_parity_errores(self):
+        for name, text in self.CASES_RC.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 1)
+
+    # Patrones que el chequeo rechaza (rc 2): stderr completo
+    # identico al espec, con su linea `= help:`.
+    CASES_RC2 = {
+        "patron_negativo_flotante_invalido": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        -1.5\n"
+            "            \"neg\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(-1.5))\n"
+        ),
+        "patron_expresion_invalida": (
+            "f(x: Real): Text\n"
+            "    cases x\n"
+            "        0.0 / 0.0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1.5))\n"
+        ),
+    }
+
+    def test_cases_parity_rechazo(self):
+        for name, text in self.CASES_RC2.items():
+            with self.subTest(program=name):
+                src, _exe, _cert, rc_c, err_c = self.compile(
+                    {"main.tino": text})
+                rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+                self.assertEqual((rc_c, err_c), (rc_s, err_s))
+                self.assertEqual(rc_c, 2)
+                self.assertIn("= help: use a variant name, a number, "
+                              "true/false, or text", err_c)
+
+    # Sin discriminacion de forma en runtime para el scrutinee
+    # (Int | Bool, Bool | Real, Any, Real | none, Int | variantes):
+    # rc 2 honesto de compilacion, nunca salida falsa ni crash.
+    HONEST = {
+        "patron_int_en_int_bool": (
+            "f(x: Int | Bool): Text\n"
+            "    cases x\n"
+            "        1\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(true))\n"
+            "    print(f(1))\n"
+        ),
+        "patron_bool_en_int_bool": (
+            "f(x: Int | Bool): Text\n"
+            "    cases x\n"
+            "        true\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1))\n"
+            "    print(f(true))\n"
+        ),
+        "patron_int_en_bool_real": (
+            "f(x: Bool | Real): Text\n"
+            "    cases x\n"
+            "        1\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(true))\n"
+            "    print(f(1.0))\n"
+        ),
+        "patron_float_en_bool_real": (
+            "f(x: Bool | Real): Text\n"
+            "    cases x\n"
+            "        1.0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(true))\n"
+            "    print(f(1.0))\n"
+        ),
+        "scrutinee_any_texto": (
+            "f(x: Any): Text\n"
+            "    cases x\n"
+            "        \"a\"\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(2))\n"
+        ),
+        "scrutinee_any_real": (
+            "f(x: Any): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(1.5))\n"
+        ),
+        "patron_int_en_int_variantes": (
+            "Color = Red | Blue\n"
+            "f(x: Int | Color): Text\n"
+            "    cases x\n"
+            "        0\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(0))\n"
+            "    print(f(Red))\n"
+        ),
+        "patron_real_en_real_none": (
+            "f(x: Real | none): Text\n"
+            "    cases x\n"
+            "        1.5\n"
+            "            \"casa\"\n"
+            "        other\n"
+            "            \"otro\"\n"
+            "main(): none\n"
+            "    print(f(none))\n"
+            "    print(f(1.5))\n"
+        ),
+    }
+
+    def test_cases_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 0)
 
 
 class TestChannelInference(RustBase):

@@ -105,3 +105,10 @@ pasada los errores de la compuerta de imprimir `Any` (limitacion
 del compilador); los errores del espec sobre `Any` se conservan
 aunque la pasada refinada compile. Regresiones en
 `TestChannelInference::test_channel_any_arithmetic_static`.
+
+Nota (T-0037): la igualdad de una variable agregada contra si
+misma (`xs == xs`, `m == m`, `[x] == [x]` con NaN dentro) es
+ahora paridad: el espec compara por identidad de objeto
+dentro de contenedores. Variables distintas sin forma
+estatica (`xs == ys` con elementos dinamicos) siguen rc 2
+honesto. Regresiones en `TestDynamicEqualityT0028`.
