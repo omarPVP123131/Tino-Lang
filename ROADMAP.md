@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **396 tests, 621 subtests** (sin warnings en los crates
+- Suite verde: **396 tests, 625 subtests** (sin warnings en los crates
   de Rust); corpus oracle 89/89.
 - Cerrados: T-0001 a T-0030 salvo T-0028. Abierto:
   T-0028 (igualdad/impresión dinámica, residual honesto).
@@ -82,7 +82,8 @@ limitación declarada y el cambio de semántica numérica.
   asignado. La igualdad de uniones de listas (`[[1], ["a"]]`)
   cerró por fusión de forma (`39cfb2e`). Quedan honestos rc 2
   la impresión de la lista heterogénea con `Text` y lista
-  (PN7), su igualdad (PN8), los mapas de distinto stride por
+  (PN7) y su igualdad por variable (PN8 entre literales ya
+  compara por posicion en paridad), los mapas de distinto stride por
   variable (U1) y la impresión `Int | Bool`: todos necesitan
   tag de clase/stride en runtime. Es el mismo hueco de
   fondo que la impresión de contenedores heterogéneos planos

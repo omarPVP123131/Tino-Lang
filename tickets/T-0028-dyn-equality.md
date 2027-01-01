@@ -62,6 +62,28 @@ son indistinguibles por rango) e imprimir `Int | Bool` (el payload
 sigue abierto por ese residual. (Las de la misma clase cerraron
 por fusion; ver la nota 2027-01-01 al final.)
 
+### Avance: igualdad literal con dos clases puntero (PN8 parcial)
+
+Cuando alguna forma contiene `Dyn` y AMBOS operandos del `==`
+son literales lista/mapa, la comparacion desciende por posicion
+con las formas estaticas de cada subexpresion (como las
+impresoras por literal): hojas de distinta clase nunca son
+iguales (lo decide `emit_eq_shape`), las tags de presencia
+salen de la lista/mapa padre (pareadas o centinela), los mapas
+exigen claves constantes sin duplicados (mismo conjunto =
+misma comparacion por clave, en cualquier orden). Asi,
+`["a", [1]] == ["a", [1]]`, la anidada `[[1, "a"], ["b", [2]]]`
+y `["k": "a", "j": [1]] == ["j": [1], "k": "a"]` son PARITY.
+
+Sigue rc 2 honesto todo lo que fluye por variables (la clase
+esta en el valor, no en el nodo): `xs = ["a", [1]]; xs == xs`,
+y los literales con elementos dinamicos (`[x, 1]` con
+`x: Text | [Int]`). Cerrar eso exige tags de clase por
+elemento en runtime (ver residual original). El ticket sigue
+abierto por ese residual; regresiones en
+`TestDynamicEqualityT0028` (casos `dos_clases_*` en paridad y
+`literal_con_elemento_dinamico` honesto).
+
 ## Nota 2027-01-01 (fusiones de listas y de mapas)
 
 Las uniones de dos ramas contenedoras de la **misma clase**

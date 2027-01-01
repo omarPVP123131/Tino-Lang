@@ -8211,7 +8211,209 @@ impl Asm {
     ) -> Result<(), StaticError> {
         let sa = eq_shape_var(a, frame, aliases);
         let sb = eq_shape_var(b, frame, aliases);
+        // T-0028 (PN8, alcance literal): con alguna forma `Dyn`
+        // en juego, dos literales lista/mapa si comparan por
+        // posicion con las formas estaticas de cada elemento
+        // (como las impresoras por literal): ahi la clase de cada
+        // elemento ES conocida sin tag en el valor. Por variable
+        // sigue el rc 2 honesto de emit_eq_shape.
+        if (shape_contains_dyn(&sa) || shape_contains_dyn(&sb))
+            && matches!(
+                (&a.kind, &b.kind),
+                (Kind::List { .. }, Kind::List { .. })
+                    | (Kind::Map { .. }, Kind::Map { .. })
+            )
+        {
+            return self.emit_lit_eq(e, a, b, frame, aliases);
+        }
         self.emit_eq_shape(e, &sa, &sb, true)
+    }
+
+    /// T-0028 (PN8, alcance literal): compara dos valores ya
+    /// evaluados (rax = a, rcx = b -> rax = 1/0) cuando AMBOS
+    /// nodos son literales lista/mapa. Recurre por posicion:
+    /// en cada hoja decide `emit_eq_shape` con las formas de los
+    /// subnodos (disjuntas => nunca iguales, alli mismo); los
+    /// tags de presencia salen de la lista/mapa padre como en
+    /// los brazos List/Map de `emit_eq_shape`. Sin forma
+    /// cerrable en alguna hoja (elemento dinamico, mapa pareado,
+    /// claves no constantes o duplicadas): rc 2 honesto.
+    /// Pila balanceada en todos los caminos.
+    fn emit_lit_eq(
+        &mut self,
+        e: &Node,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        match (&a.kind, &b.kind) {
+            (Kind::List { elems: ea }, Kind::List { elems: eb }) => {
+                if ea.len() != eb.len() {
+                    // los operandos ya se evaluaron (efectos) y el
+                    // largo del literal es el largo en runtime
+                    self.mov_rax_imm32(0);
+                    return Ok(());
+                }
+                let pa = list_paired(&a.ty(), aliases);
+                let pb = list_paired(&b.ty(), aliases);
+                let false_l = self.label();
+                let end_l = self.label();
+                self.push_rax(); // a
+                self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
+                for i in 0..ea.len() {
+                    let (x, y) = (&ea[i], &eb[i]);
+                    let offa = (if pa { 8 + 16 * i } else { 8 + 8 * i }) as i32;
+                    let offb = (if pb { 8 + 16 * i } else { 8 + 8 * i }) as i32;
+                    let sa = eq_shape_var(x, frame, aliases);
+                    let sb = eq_shape_var(y, frame, aliases);
+                    if matches!(sa, EqShape::Pres(_)) {
+                        if pa {
+                            self.load_mem(Reg::R10, Reg::Rsp, 8);
+                            self.load_mem(Reg::R8, Reg::R10, offa + 8);
+                        } else {
+                            self.b.extend(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+                        }
+                    }
+                    if matches!(sb, EqShape::Pres(_)) {
+                        if pb {
+                            self.load_mem(Reg::R10, Reg::Rsp, 0);
+                            self.load_mem(Reg::R9, Reg::R10, offb + 8);
+                        } else {
+                            self.b.extend(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+                        }
+                    }
+                    self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                    self.load_mem(Reg::Rax, Reg::Rax, offa);
+                    self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                    self.load_mem(Reg::Rcx, Reg::Rcx, offb);
+                    self.emit_lit_eq(e, x, y, frame, aliases)?;
+                    self.test_rax();
+                    self.jcc(4, &false_l); // je: elemento distinto
+                }
+                self.pop_rcx(); // b
+                self.pop_rax(); // a
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&false_l);
+                self.pop_rcx();
+                self.pop_rax();
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+                Ok(())
+            }
+            (Kind::Map { pairs: pa }, Kind::Map { pairs: pb }) => {
+                // Claves constantes, sin duplicados por lado y
+                // mismo conjunto: el emparejado posicional por
+                // clave es exacto (el constructor deduplica por
+                // clave via q_mapset). Pareados: rc 2 honesto.
+                let bail = || {
+                    unsupported(
+                        e,
+                        "equality of values without a static shape is not compiled yet",
+                    )
+                };
+                let key_fmts = |pairs: &Vec<(Node, Node)>| {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out: Vec<String> = Vec::new();
+                    for (k, _) in pairs {
+                        match const_eval(k).map(|v| v.fmt()) {
+                            Some(f) if seen.insert(f.clone()) => out.push(f),
+                            _ => return None,
+                        }
+                    }
+                    Some(out)
+                };
+                let (fa, fb) = match (key_fmts(pa), key_fmts(pb)) {
+                    (Some(fa), Some(fb)) => (fa, fb),
+                    _ => return Err(bail()),
+                };
+                let kt_a = match resolve(&a.ty(), aliases) {
+                    Ty::Map(k, ..) => (*k).clone(),
+                    _ => return Err(bail()),
+                };
+                let kt_b = match resolve(&b.ty(), aliases) {
+                    Ty::Map(k, ..) => (*k).clone(),
+                    _ => return Err(bail()),
+                };
+                if map_paired(&a.ty(), aliases)
+                    || map_key_paired(&kt_a, aliases)
+                    || map_paired(&b.ty(), aliases)
+                    || map_key_paired(&kt_b, aliases)
+                {
+                    return Err(bail());
+                }
+                if pa.len() != pb.len()
+                    || fa.iter().any(|f| !fb.contains(f))
+                {
+                    // sin duplicados: largo/conjunto distintos de
+                    // claves constantes => mapas distintos (los
+                    // operandos ya se evaluaron)
+                    self.mov_rax_imm32(0);
+                    return Ok(());
+                }
+                // permutacion: indice j en b de la clave i de a
+                let perm: Vec<usize> = fa
+                    .iter()
+                    .map(|f| fb.iter().position(|g| g == f).unwrap())
+                    .collect();
+                // Sin resolve_map: el literal recien construido ya
+                // viaja como cabeza vigente en rax/rcx (y el scratch
+                // de resolve(Rcx) es rax: lo destruiria).
+                let false_l = self.label();
+                let end_l = self.label();
+                self.load_mem(Reg::R10, Reg::Rax, 16); // n a
+                self.load_mem(Reg::R11, Reg::Rcx, 16); // n b
+                self.cmp_rr(Reg::R10, Reg::R11);
+                self.jcc(5, &false_l); // jne: largos distintos
+                self.push_rax(); // a
+                self.push_reg(Reg::Rcx); // b: [rsp]=b, [rsp+8]=a
+                for (i, (ka, va)) in pa.iter().enumerate() {
+                    let _ = ka;
+                    let (_, vb) = &pb[perm[i]];
+                    let offa = (32 + 16 * i) as i32; // entrada+valor
+                    let offb = (32 + 16 * perm[i]) as i32;
+                    let sa = eq_shape_var(va, frame, aliases);
+                    let sb = eq_shape_var(vb, frame, aliases);
+                    if matches!(sa, EqShape::Pres(_)) {
+                        // mapa plano: sin vtag (centinela en la
+                        // comparacion Pres, como en el brazo Map)
+                        self.b.extend(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+                    }
+                    if matches!(sb, EqShape::Pres(_)) {
+                        self.b.extend(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+                    }
+                    self.load_mem(Reg::Rax, Reg::Rsp, 8);
+                    self.load_mem(Reg::Rax, Reg::Rax, offa);
+                    self.load_mem(Reg::Rcx, Reg::Rsp, 0);
+                    self.load_mem(Reg::Rcx, Reg::Rcx, offb);
+                    self.emit_lit_eq(e, va, vb, frame, aliases)?;
+                    self.test_rax();
+                    self.jcc(4, &false_l); // je: valor distinto
+                }
+                self.pop_rcx(); // b
+                self.pop_rax(); // a
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&false_l);
+                self.pop_rcx();
+                self.pop_rax();
+                self.mov_rax_imm32(0);
+                self.mark(&end_l);
+                Ok(())
+            }
+            _ => {
+                let sa = eq_shape_var(a, frame, aliases);
+                let sb = eq_shape_var(b, frame, aliases);
+                if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
+                    return Err(unsupported(
+                        e,
+                        "equality of values without a static shape is not compiled yet",
+                    ));
+                }
+                self.emit_eq_shape(e, &sa, &sb, false)
+            }
+        }
     }
 
     /// Emite la comparacion de dos valores cuyas formas son sa y sb
@@ -11099,6 +11301,24 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
 /// valor en runtime (id del constructor que lo construyo), asi
 /// que el seguimiento estatico de `ctor_names` solo afina la
 /// compatibilidad de formas; la comparacion decide por id.
+/// ¿La forma contiene `Dyn` en algun nivel? (dispara el alcance
+/// literal de la igualdad, T-0028 PN8).
+fn shape_contains_dyn(s: &EqShape) -> bool {
+    match s {
+        EqShape::Dyn => true,
+        EqShape::List(x, _) => shape_contains_dyn(x),
+        EqShape::Map(k, v, _, _) => {
+            shape_contains_dyn(k) || shape_contains_dyn(v)
+        }
+        EqShape::Struct(_, fs) => {
+            fs.iter().any(|(_, f, _)| shape_contains_dyn(f))
+        }
+        EqShape::Pres(x) => shape_contains_dyn(x),
+        EqShape::Mix(x, y) => shape_contains_dyn(x) || shape_contains_dyn(y),
+        _ => false,
+    }
+}
+
 fn eq_shape_var(n: &Node, frame: &Frame, aliases: &Aliases) -> EqShape {
     let sh = eq_shape(&eff_ty(n, frame, aliases), aliases, 0);
     if let Kind::Var(_) = &n.kind {

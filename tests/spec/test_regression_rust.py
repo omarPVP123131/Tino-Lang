@@ -628,6 +628,27 @@ class TestDynamicEqualityT0028(RustBase):
             "    print(xs == ys)\n"
             "    print(xs <> ys)\n"
         ),
+        "dos_clases_puntero_literal": (
+            "main(): none\n"
+            "    print([\"a\", [1]] == [\"a\", [1]])\n"
+            "    print([\"a\", [1]] == [[1], \"a\"])\n"
+            "    print([\"a\", [1]] <> [\"a\", [2]])\n"
+        ),
+        "dos_clases_puntero_anidado": (
+            "main(): none\n"
+            "    print([[\"a\", [1]]] == [[\"a\", [1]]])\n"
+            "    print([1, \"a\", [2]] == [1, \"a\", [2]])\n"
+            "    print([1, \"a\", [2]] == [1, \"a\", [3]])\n"
+        ),
+        "dos_clases_mapa_literal": (
+            "main(): none\n"
+            "    print([\"k\": \"a\", \"j\": [1]] == "
+            "[\"k\": \"a\", \"j\": [1]])\n"
+            "    print([\"k\": \"a\", \"j\": [1]] == "
+            "[\"j\": [1], \"k\": \"a\"])\n"
+            "    print([\"k\": \"a\", \"j\": [1]] == "
+            "[\"j\": [1], \"k\": \"b\"])\n"
+        ),
         "entero_grande_impresion": (
             "main(): none\n"
             "    xs = [10000000, \"a\"]\n"
@@ -673,6 +694,11 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    xs = [1, \"a\", [2]]\n"
             "    print(xs == xs)\n"
+        ),
+        "literal_con_elemento_dinamico": (
+            "main(): none\n"
+            "    x: Text | [Int] = \"a\"\n"
+            "    print([x, 1] == [\"a\", 1])\n"
         ),
         "imprimir_union_mapas_distinto_stride": (
             "main(): none\n"
