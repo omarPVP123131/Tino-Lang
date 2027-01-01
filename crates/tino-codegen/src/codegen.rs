@@ -10429,6 +10429,62 @@ fn nominal_struct_name(t: &Ty, aliases: &Aliases) -> Option<String> {
     }
 }
 
+/// Union de listas (PN5): si todos los miembros son listas con
+/// el mismo pareado de elemento, fusiona a una sola forma
+/// `List` cuyo elemento es la union de los elementos. Ambos
+/// operandos son listas en runtime (la union estatica lo
+/// garantiza), asi que la recursion por lista es sana; el
+/// elemento fusionado compara por su propia forma (p. ej.
+/// Mix Int|Text). Strides distintos o elemento sin forma: None.
+fn merged_list_eq_shape(
+    t: &Ty,
+    aliases: &Aliases,
+    depth: usize,
+) -> Option<EqShape> {
+    fn flatten(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>, d: usize) {
+        if d > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) => {
+                flatten(&a, aliases, out, d + 1);
+                flatten(&b, aliases, out, d + 1);
+            }
+            Ty::Where { base, .. } => flatten(&base, aliases, out, d + 1),
+            other => out.push(other),
+        }
+    }
+    let mut members = Vec::new();
+    flatten(t, aliases, &mut members, 0);
+    if members.is_empty() {
+        return None;
+    }
+    let mut elem_tys: Vec<Ty> = Vec::new();
+    let mut paired: Option<bool> = None;
+    for m in &members {
+        match m {
+            Ty::List(e, ..) => {
+                let pr = elem_paired(e, aliases);
+                match paired {
+                    None => paired = Some(pr),
+                    Some(p) if p == pr => {}
+                    _ => return None,
+                }
+                elem_tys.push((**e).clone());
+            }
+            _ => return None,
+        }
+    }
+    let mut it = elem_tys.into_iter();
+    let first = it.next()?;
+    let merged = it.fold(first, |a, b| Ty::union(a, b));
+    let elem = eq_shape(&merged, aliases, depth + 1);
+    if matches!(elem, EqShape::Dyn) {
+        return None;
+    }
+    Some(EqShape::List(Box::new(elem), paired.unwrap_or(false)))
+}
+
 fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
     if depth > 200 {
         return EqShape::Dyn;
@@ -10548,6 +10604,14 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                     EqShape::Dyn
                 } else {
                     EqShape::Mix(Box::new(scalar), Box::new(ptr))
+                }
+            } else if matches!(resolve(t, aliases), Ty::Union(..)) {
+                // Union de listas heterogeneas (PN5): fusion a
+                // una forma List si los strides y el elemento
+                // fusionado tienen forma cerrable.
+                match merged_list_eq_shape(t, aliases, depth) {
+                    Some(m) => m,
+                    None => EqShape::Dyn,
                 }
             } else {
                 EqShape::Dyn

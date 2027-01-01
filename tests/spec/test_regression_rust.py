@@ -588,6 +588,27 @@ class TestDynamicEqualityT0028(RustBase):
             "    print(m[\"b\"] == \"x\")\n"
             "    print(m[\"a\"] == 1)\n"
         ),
+        "contenedores_heterogeneos": (
+            "main(): none\n"
+            "    print([[1], [\"a\"]] == [[1], [\"a\"]])\n"
+        ),
+        "contenedores_heterogeneos_falso": (
+            "main(): none\n"
+            "    print([[1], [\"a\"]] == [[1], [2]])\n"
+            "    print([[1], [\"a\"]] == [[\"a\"], [1]])\n"
+            "    print([[1], [\"a\"]] <> [[1], [\"b\"]])\n"
+        ),
+        "contenedores_heterogeneos_vars": (
+            "main(): none\n"
+            "    xs = [[1], [\"a\"]]\n"
+            "    ys = [[1], [\"a\"]]\n"
+            "    print(xs == ys)\n"
+            "    print(xs <> ys)\n"
+        ),
+        "contenedores_heterogeneos_bool": (
+            "main(): none\n"
+            "    print([[true], [1]] == [[1], [true]])\n"
+        ),
         "entero_grande_impresion": (
             "main(): none\n"
             "    xs = [10000000, \"a\"]\n"
@@ -609,10 +630,6 @@ class TestDynamicEqualityT0028(RustBase):
     # que distinga Bool de Int al imprimir: rc 2 honesto de
     # compilacion, nunca salida falsa.
     HONEST = {
-        "contenedores_heterogeneos": (
-            "main(): none\n"
-            "    print([[1], [\"a\"]] == [[1], [\"a\"]])\n"
-        ),
         "imprimir_int_bool_lista": (
             "main(): none\n"
             "    xs: [Int | Bool] = [1, true]\n"
@@ -622,6 +639,21 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    xs: [Int | Bool] = [1, true]\n"
             "    print(xs[1])\n"
+        ),
+        "imprimir_lista_heterogenea": (
+            "main(): none\n"
+            "    xs = [1, \"a\", [2]]\n"
+            "    print(xs)\n"
+        ),
+        "heterogenea_xs_igual_xs": (
+            "main(): none\n"
+            "    xs = [1, \"a\", [2]]\n"
+            "    print(xs == xs)\n"
+        ),
+        "imprimir_union_mapas_distinto_stride": (
+            "main(): none\n"
+            "    xs = [[[\"a\": 1, \"b\": 2.5], [\"a\": 1]]]\n"
+            "    print(xs)\n"
         ),
     }
 

@@ -75,3 +75,29 @@ no tienen rama para uniones de mapas, a diferencia de las de
 listas). La construccion ya es plana uniforme en literales
 mixtos (`force_flat_literal` del checker); falta el impresor
 plano de la union o el rc 2 honesto.
+
+## Nota 2027-01-01 (fusion de listas en igualdad; residuales)
+
+Igualdad PN5 cerrada: `[[1], ["a"]] == [[1], ["a"]]` ahora es
+PARITY. `eq_shape` fusiona una union de listas con el mismo
+pareado de elemento a `List(union de elementos)`
+(`merged_list_eq_shape` en codegen): la union estatica garantiza
+listas en runtime y el elemento fusionado compara con su forma
+`Mix`. Strides de elemento distintos siguen `Dyn` (rc 2).
+
+Siguen honestos rc2 (necesitan tag de clase/stride en runtime,
+el layout plano no lo trae):
+
+- PN7: imprimir `[Int | Text | [Int]]` (miembros puntero `Text`
+  y lista indistinguibles por rango: un `Text` construido en
+  runtime fingiría lista).
+- PN8: igualdad de lista heterogenea `xs == xs` con `Text` y
+  lista en la misma union (mismo motivo al recursar).
+- U1 por variable/indice: imprimir un elemento union de mapas
+  de distinto stride (`[Text: Int | Real] | [Text: Int]`). El
+  literal directo si imprime bien (ruta de literales, PARITY);
+  la nota anterior de "basura en silencio" ya no reproduce en
+  ninguna forma sondada: o PARITY o rc 2 de compuerta.
+
+Regresiones: `TestDynamicEqualityT0028` (PN5 en CASES;
+PN7/PN8/U1-var en HONEST).
