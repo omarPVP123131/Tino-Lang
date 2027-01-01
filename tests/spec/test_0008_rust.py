@@ -341,6 +341,12 @@ class RustBase(unittest.TestCase):
         paths = self.write_all(files)
         src = paths[principal]
         exe = os.path.join(self.tmp, name)
+        # los subTests comparten el tempdir del metodo: sin esto,
+        # un exe de un subtest anterior que compilo haria pasar
+        # por fresco el fallo rc 2 del siguiente
+        for stale in (exe, exe + ".tinocert"):
+            if os.path.exists(stale):
+                os.unlink(stale)
         rc, _out, err = run([self.tino, src, "-o", exe])
         return src, exe, exe + ".tinocert", rc, err
 

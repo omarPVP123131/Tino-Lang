@@ -674,20 +674,9 @@ class TestDynamicEqualityT0028(RustBase):
             "    print(x == x)\n"
             "    print([x] == [x])\n"
         ),
-    }
-
-    def test_dynamic_equality_parity(self):
-        for name, text in self.CASES.items():
-            with self.subTest(program=name):
-                _src, _exe, _c, tuple_c, tuple_s = \
-                    self.run_both({"main.tino": text})
-                self.assertEqual(tuple_c, tuple_s)
-                self.assertEqual(tuple_s[0], 0)
-
-    # Sin forma estatica cerrable (ramas contenedoras) o sin tag
-    # que distinga Bool de Int al imprimir: rc 2 honesto de
-    # compilacion, nunca salida falsa.
-    HONEST = {
+        # T-0028 residual: el tag de forma distingue Bool (3)
+        # de Int (0) al imprimir y comparar valores que fluyen
+        # por variables, listas y mapas declarados `Int | Bool`.
         "imprimir_int_bool_lista": (
             "main(): none\n"
             "    xs: [Int | Bool] = [1, true]\n"
@@ -702,7 +691,49 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    x: Int | Bool = true\n"
             "    print(x)\n"
+            "    print(x == true)\n"
+            "    print(x == 1)\n"
         ),
+        "push_ensancha_a_pareado": (
+            "main(): none\n"
+            "    xs: [Int] = [1]\n"
+            "    ys = push(xs, true)\n"
+            "    print(ys)\n"
+            "    zs: [Bool] = [true]\n"
+            "    ws = push(zs, 5)\n"
+            "    print(ws)\n"
+        ),
+        "conversion_bool_plano_a_mezcla": (
+            "main(): none\n"
+            "    xs: [Bool] = [true, false]\n"
+            "    ys: [Int | Bool] = xs\n"
+            "    print(ys)\n"
+            "    print(ys[0] == true)\n"
+            "    print(ys[0] == 1)\n"
+        ),
+        "asignar_indice_bool_mezcla": (
+            "main(): none\n"
+            "    xs: [Int | Bool] = [1, 2]\n"
+            "    xs[0] = true\n"
+            "    print(xs)\n"
+            "    print(xs[0] == true)\n"
+            "    print(xs[0] == 1)\n"
+        ),
+    }
+
+    def test_dynamic_equality_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
+
+    # Sin forma estatica cerrable (ramas contenedoras de varias
+    # clases sin palabra de clase en el heap): rc 2 honesto de
+    # compilacion, nunca salida falsa. Lo escalar `Int | Bool`
+    # salio de aqui al tag 3 (T-0028 residual).
+    HONEST = {
         "imprimir_lista_heterogenea": (
             "main(): none\n"
             "    xs = [1, \"a\", [2]]\n"
@@ -3411,11 +3442,9 @@ class TestAuditTail(RustBase):
 
     def test_rejections_remaining(self):
         # Brechas vivas (sin tags no hay despacho por clase): rc 2
-        # honesto hoy; ver T-0029 en tickets/.
+        # honesto hoy; ver T-0029 en tickets/. El escalar
+        # `Int | Bool` salio de aqui al tag de forma Bool (3).
         cases = [
-            ("int_o_bool_escalar_escalar",
-             'main(): none\n    xs: [Int | Bool] = [1, true]\n'
-             '    print(xs)\n'),
             ("dos_ramas_puntero",
              'P = (x: Int)\nmain(): none\n'
              '    xs: [P | Text] = [P(x: 1), "a"]\n    print(xs)\n'),
@@ -3983,6 +4012,24 @@ class TestMixedRealUnionT0026(RustBase):
             "    y: Real | Text = 9007199254740993\n"
             "    print([y, \"b\", 1.5])\n"
         ),
+        # Copiar una lista `[Real]` a `[Real | Text]` baja los
+        # tags sin perder forma: todo elemento escalar es
+        # flotante (T-0028); lo entero sigue honesto abajo.
+        "copia_desde_lista_real": (
+            "h(x: [Real]): none\n"
+            "    ys: [Real | Text] = x\n"
+            "    print(ys)\n"
+            "main(): none\n"
+            "    h([1.5])\n"
+        ),
+        "push_desde_real_a_mixta": (
+            "main(): none\n"
+            "    ys = push([2.5], \"x\")\n"
+            "    print(ys)\n"
+            "    zs: [Real] = [2.5]\n"
+            "    ws: [Real | Text] = push(zs, \"x\")\n"
+            "    print(ws)\n"
+        ),
     }
 
     HONEST = {
@@ -4030,13 +4077,6 @@ class TestMixedRealUnionT0026(RustBase):
             "main(): none\n"
             "    m: [Real | Text: Int] = [3: 1]\n"
             "    print(m)\n"
-        ),
-        "copia_desde_lista_real": (
-            "h(x: [Real]): none\n"
-            "    ys: [Real | Text] = x\n"
-            "    print(ys)\n"
-            "main(): none\n"
-            "    h([1.5])\n"
         ),
     }
 

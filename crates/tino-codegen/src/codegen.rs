@@ -396,6 +396,15 @@ impl Asm {
             self.load_rbp(toff, Reg::Rcx);
             return;
         }
+        if matches!(init.kind, Kind::Lit(Lit::Bool(_)))
+            || is_plain_bool_ty(&eff_ty(init, frame, aliases), aliases)
+        {
+            // forma Bool (tag 3): un Bool pelon en un destino
+            // `Int | Bool` (o `Bool | Real`) debe distinguirse
+            // del entero 0/1 en runtime (T-0028)
+            self.b.extend(&[0xB9, 0x03, 0x00, 0x00, 0x00]); // mov ecx, 3
+            return;
+        }
         match form_of(init, frame) {
             NumForm::Float => {
                 self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
@@ -1237,6 +1246,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
             // con none la forma sigue sin viajar (residual 9)
             printable(k, aliases)
                 && printable(v, aliases)
+                && !bool_scalar_mix(k, aliases)
                 && !(numeric_union_real(k, aliases)
                     && ty_admits_none(k, aliases)
                     && presence_key_base(k, aliases).is_none())
@@ -1251,6 +1261,7 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
                 printable(&o, aliases)
             } else {
                 numeric_union_real(t, aliases)
+                    || bool_scalar_mix(t, aliases)
                     || union_list_elem(t, aliases).is_some()
                     || identical_map_sig(t, aliases)
                         .map(|(k, v, _)| {
@@ -2121,7 +2132,14 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
         let lp_done2 = a.label();
         a.b.extend(&[0x48, 0x83, 0xF8, 0x02]); // cmp rax, 2
         a.jcc(4, &lp_none); // je: ausente
-        if let Some(base) = presence_strip(elem, aliases) {
+        let pres_base = if bool_scalar_mix(elem, aliases) {
+            // Bool+escalar con `none`: la base tambien es mixta y
+            // su impresor no discrimina; despacho explicito por tag
+            None
+        } else {
+            presence_strip(elem, aliases)
+        };
+        if let Some(base) = pres_base {
             let pr = q_printer_nested(&base, aliases);
             a.push_reg(Reg::Rbx);
             a.push_reg(Reg::R12);
@@ -2134,6 +2152,9 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
             a.pop_reg(Reg::Rbx);
             a.jmp(&lp_done2);
         }
+        let lp_bool = a.label();
+        a.b.extend(&[0x48, 0x83, 0xF8, 0x03]); // cmp rax, 3
+        a.jcc(4, &lp_bool); // je: forma Bool (T-0028)
         a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
         let lp_int = a.label();
         a.jcc(4, &lp_int); // je: forma entera
@@ -2164,6 +2185,17 @@ fn emit_list_printer(a: &mut Asm, name: &str, elem: &Ty, aliases: &Aliases) {
         a.push_reg(Reg::R13);
         a.push_reg(Reg::R14);
         a.call("q_int");
+        a.pop_reg(Reg::R14);
+        a.pop_reg(Reg::R13);
+        a.pop_reg(Reg::R12);
+        a.pop_reg(Reg::Rbx);
+        a.jmp(&lp_done2);
+        a.mark(&lp_bool);
+        a.push_reg(Reg::Rbx);
+        a.push_reg(Reg::R12);
+        a.push_reg(Reg::R13);
+        a.push_reg(Reg::R14);
+        a.call("q_bool");
         a.pop_reg(Reg::R14);
         a.pop_reg(Reg::R13);
         a.pop_reg(Reg::R12);
@@ -2542,11 +2574,16 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
         let lp_fin = a.label();
         a.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
         a.jcc(4, &lp_none); // je: ausente
-        if let Some(base) = presence_strip(vt, aliases) {
+        if let Some(base) =
+            presence_strip(vt, aliases).filter(|_| !bool_scalar_mix(vt, aliases))
+        {
             let pr = q_printer_nested(&base, aliases);
             a.call(&pr);
             a.jmp(&lp_fin);
         }
+        let lp_bool = a.label();
+        a.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+        a.jcc(4, &lp_bool); // je: forma Bool (T-0028)
         a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
         let lp_int = a.label();
         a.jcc(4, &lp_int); // je: forma entera
@@ -2554,6 +2591,9 @@ fn emit_map_printer(a: &mut Asm, name: &str, kt: &Ty, vt: &Ty, aliases: &Aliases
         a.jmp(&lp_fin);
         a.mark(&lp_none);
         a.call("q_none");
+        a.jmp(&lp_fin);
+        a.mark(&lp_bool);
+        a.call("q_bool");
         a.jmp(&lp_fin);
         a.mark(&lp_int);
         a.call("q_int");
@@ -2902,7 +2942,9 @@ fn emit_struct_printer(
             let none_l = a.label();
             a.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
             a.jcc(4, &none_l); // je: ausente
-            if let Some(base) = presence_strip(ft, aliases) {
+            if let Some(base) = presence_strip(ft, aliases)
+                .filter(|_| !bool_scalar_mix(ft, aliases))
+            {
                 let pr = q_printer_nested(&base, aliases);
                 a.b.push(0x41);
                 a.b.push(0x54); // push r12
@@ -2911,6 +2953,9 @@ fn emit_struct_printer(
                 a.b.push(0x5C); // pop r12
                 a.jmp(&fin_l);
             }
+            let bool_l = a.label();
+            a.b.extend(&[0x49, 0x83, 0xF8, 0x03]); // cmp r8, 3
+            a.jcc(4, &bool_l); // je: forma Bool (T-0028)
             a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
             a.jcc(4, &int_l); // je: forma entera
             a.b.push(0x41);
@@ -2930,6 +2975,13 @@ fn emit_struct_printer(
             a.b.push(0x41);
             a.b.push(0x54); // push r12
             a.call("q_int");
+            a.b.push(0x41);
+            a.b.push(0x5C); // pop r12
+            a.jmp(&fin_l);
+            a.mark(&bool_l);
+            a.b.push(0x41);
+            a.b.push(0x54); // push r12
+            a.call("q_bool");
             a.b.push(0x41);
             a.b.push(0x5C); // pop r12
             a.mark(&fin_l);
@@ -4406,10 +4458,18 @@ impl Asm {
                             || sentinel_operand(a, frame, aliases)
                             || sentinel_operand(b, frame, aliases))
                             && (can_absent(a, frame, aliases)
-                                || can_absent(b, frame, aliases))))
+                                || can_absent(b, frame, aliases)))
+                        || bool_mix_eq_route(a, b, frame, aliases))
                 {
                     // sin return: el envoltorio empuja el rax final
                     self.emit_eq_presence(e, op, a, b, frame, ctx, aliases)?;
+                } else if matches!(op.as_str(), "<" | "<=" | ">" | ">=")
+                    && bool_mix_ord_route(a, b, frame, aliases)
+                {
+                    // orden con union Bool+escalar: el Bool cuenta
+                    // como su payload 0/1 (semantica del espec);
+                    // va antes que la ruta etiquetada numerica
+                    self.emit_bool_mix_ord(e, op, a, b, frame, ctx, aliases)?;
                 } else if matches!(
                     op.as_str(),
                     "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">="
@@ -5618,7 +5678,30 @@ impl Asm {
                                 // (rcx lleva la presencia)
                                 let int_l = self.label();
                                 let fin_l = self.label();
-                                if let Some(base) = presence_strip(&vt, aliases) {
+                                if bool_scalar_mix(&vt, aliases) {
+                                    // T-0028: tag del valor en r8
+                                    // (3 = Bool); rcx lleva la
+                                    // presencia de la clave
+                                    let none_v = self.label();
+                                    let bool_v = self.label();
+                                    self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
+                                    self.jcc(4, &none_v); // je: ausente
+                                    self.b.extend(&[0x49, 0x83, 0xF8, 0x03]); // cmp r8, 3
+                                    self.jcc(4, &bool_v); // je: forma Bool
+                                    self.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+                                    self.jcc(4, &int_l); // je: forma entera
+                                    self.call("q_real_f");
+                                    self.jmp(&fin_l);
+                                    self.mark(&bool_v);
+                                    self.call("q_bool");
+                                    self.jmp(&fin_l);
+                                    self.mark(&none_v);
+                                    self.call("q_none");
+                                    self.jmp(&fin_l);
+                                    self.mark(&int_l);
+                                    self.call("q_int");
+                                    self.mark(&fin_l);
+                                } else if let Some(base) = presence_strip(&vt, aliases) {
                                     let none_v = self.label();
                                     self.b.extend(&[0x49, 0x83, 0xF8, 0x02]); // cmp r8, 2
                                     self.jcc(4, &none_v); // je: ausente
@@ -5655,7 +5738,71 @@ impl Asm {
                             let arg_eff = eff_ty(arg, frame, aliases);
                             register_print_ty(self, &arg_eff, aliases);
                             let call_ret_tag = rcx_tagged(arg, frame, aliases);
-                            if let Some(ptr_ty) =
+                            if bool_scalar_mix(&arg_eff, aliases) {
+                                // T-0028: el tag de forma (3 = Bool,
+                                // 2 = ausente cuando admite `none`)
+                                // despacha la impresora escalar
+                                if let Some(toff) = var_tag_slot(arg, frame)
+                                {
+                                    self.load_rbp(toff, Reg::Rcx);
+                                } else if cap_tagged_var(arg, frame)
+                                    || paired_tag_read(arg, frame, aliases)
+                                    || call_ret_tag
+                                {
+                                    // rcx ya lleva el tag tras emitir
+                                } else if matches!(
+                                    arg.kind,
+                                    Kind::Lit(Lit::Bool(_))
+                                ) {
+                                    self.b.extend(&[0xB9, 0x03, 0x00, 0x00, 0x00]);
+                                } else if matches!(
+                                    arg.kind,
+                                    Kind::Lit(Lit::Int(_))
+                                ) {
+                                    self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                } else if matches!(
+                                    arg.kind,
+                                    Kind::Lit(Lit::Float(_))
+                                ) {
+                                    self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]);
+                                } else {
+                                    match form_of(arg, frame) {
+                                        NumForm::Int => {
+                                            self.b.extend(&[0x31, 0xC9])
+                                        }
+                                        NumForm::Float => {
+                                            self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00])
+                                        }
+                                        NumForm::Unknown => {
+                                            return Err(unsupported(
+                                                arg,
+                                                "printing a Bool | Int value without a form tag is not compiled yet",
+                                            ));
+                                        }
+                                    }
+                                }
+                                let none_l = self.label();
+                                let bool_l = self.label();
+                                let int_l = self.label();
+                                let done_l = self.label();
+                                self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                                self.jcc(4, &none_l); // je: ausente
+                                self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                                self.jcc(4, &bool_l); // je: forma Bool
+                                self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                                self.jcc(4, &int_l); // je: forma entera
+                                self.call("q_real_f");
+                                self.jmp(&done_l);
+                                self.mark(&bool_l);
+                                self.call("q_bool");
+                                self.jmp(&done_l);
+                                self.mark(&none_l);
+                                self.call("q_none");
+                                self.jmp(&done_l);
+                                self.mark(&int_l);
+                                self.call("q_int");
+                                self.mark(&done_l);
+                            } else if let Some(ptr_ty) =
                                 mixed_real_ptr(&arg_eff, aliases)
                             {
                                 if tagged_real(arg, frame, aliases).is_some()
@@ -6130,6 +6277,12 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
             }
             Kind::If { cond, then, els, .. } => {
+                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
+                    return Err(unsupported(
+                        cond,
+                        "conditions of type Int | Bool are not compiled yet",
+                    ));
+                }
                 self.emit(cond, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.test_rax();
@@ -6292,6 +6445,76 @@ impl Asm {
                             }
                             self.mov_rr(Reg::Rdi, Reg::R9);
                             self.call("q_real_t");
+                        }
+                        GuardPrint::TaggedBoolMix => {
+                            // tag del candidato (como en TaggedReal)
+                            // mas la forma Bool estatica (T-0028)
+                            self.mov_rax_r9();
+                            if matches!(e.kind, Kind::Lit(Lit::Bool(_))) {
+                                self.b.extend(&[0xB9, 0x03, 0x00, 0x00, 0x00]); // mov ecx, 3
+                            } else {
+                                match form_of(e, frame) {
+                                    NumForm::Float => {
+                                        self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00])
+                                    }
+                                    NumForm::Int => {
+                                        self.b.extend(&[0x31, 0xC9]) // xor ecx, ecx
+                                    }
+                                    NumForm::Unknown => {
+                                        if let Some(toff) =
+                                            var_tag_slot(e, frame)
+                                        {
+                                            self.load_rbp(toff, Reg::Rcx);
+                                        } else if rcx_tagged(
+                                            e, frame, aliases,
+                                        ) || paired_tag_read(
+                                            e, frame, aliases,
+                                        ) || cap_tagged_var(e, frame)
+                                        {
+                                            self.load_rbp(frame.cand_tag, Reg::Rcx);
+                                        } else if is_plain_bool_ty(
+                                            &eff_ty(e, frame, aliases),
+                                            aliases,
+                                        ) {
+                                            self.b.extend(&[0xB9, 0x03, 0x00, 0x00, 0x00])
+                                        } else {
+                                            let int_l = self.label();
+                                            let done_l = self.label();
+                                            self.jcc_intform(0, &int_l);
+                                            self.b.extend(&[0xB9, 0x01, 0x00, 0x00, 0x00]);
+                                            self.jmp(&done_l);
+                                            self.mark(&int_l);
+                                            self.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+                                            self.mark(&done_l);
+                                        }
+                                    }
+                                }
+                            }
+                            let none_l = self.label();
+                            let bool_l = self.label();
+                            let int_l = self.label();
+                            let fin_l = self.label();
+                            self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
+                            self.jcc(4, &none_l); // je: ausente
+                            self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                            self.jcc(4, &bool_l); // je: forma Bool
+                            self.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                            self.jcc(4, &int_l); // je: forma entera
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_real_f");
+                            self.jmp(&fin_l);
+                            self.mark(&bool_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_bool");
+                            self.jmp(&fin_l);
+                            self.mark(&none_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_none");
+                            self.jmp(&fin_l);
+                            self.mark(&int_l);
+                            self.mov_rr(Reg::Rdi, Reg::R9);
+                            self.call("q_int");
+                            self.mark(&fin_l);
                         }
                         GuardPrint::TaggedMixed { ptr_ty } => {
                             let pl = q_printer_nested(ptr_ty, aliases);
@@ -6695,9 +6918,25 @@ impl Asm {
                     self.b.extend(&[0x4D, 0x8B, 0x58, 0x08]); // mov r11,[r8+8] (tag)
                     if let Some(fl) = &drop_fail {
                         // descarte de tags: solo el tag 0 (entero o
-                        // presente) es fiel en el destino plano
+                        // presente) es fiel en el destino plano; el
+                        // 3 (forma Bool) tambien si el destino es
+                        // `Bool` pelon (mismo payload, T-0028); el 1
+                        // (forma Real) si el destino es un mixto
+                        // `Real | puntero`, cuyos bits ya viajan
+                        // planos y se despachan por clase.
+                        let ok_l = self.label();
                         self.b.extend(&[0x49, 0x83, 0xFB, 0x00]); // cmp r11, 0
-                        self.jcc(5, fl); // jne: no representable
+                        self.jcc(4, &ok_l); // je: representable
+                        if is_plain_bool_ty(&dst_elem, aliases) {
+                            self.b.extend(&[0x49, 0x83, 0xFB, 0x03]); // cmp r11, 3
+                            self.jcc(4, &ok_l); // je: forma Bool
+                        }
+                        if mixed_real_ptr(&dst_elem, aliases).is_some() {
+                            self.b.extend(&[0x49, 0x83, 0xFB, 0x01]); // cmp r11, 1
+                            self.jcc(4, &ok_l); // je: forma Real plana
+                        }
+                        self.jmp(fl);
+                        self.mark(&ok_l);
                     }
                 } else {
                     self.b.extend(&[0x4F, 0x8D, 0x44, 0xE6, 0x08]); // lea r8,[r14+r12*8+8]
@@ -6720,8 +6959,17 @@ impl Asm {
                 self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 if dst_paired {
                     if !src_paired {
-                        // origen plano: tag entero
-                        self.b.extend(&[0x4D, 0x31, 0xDB]); // xor r11, r11
+                        // origen plano: tag entero, salvo un
+                        // `Bool` pelon hacia un destino que
+                        // distingue la forma Bool (tag 3, T-0028)
+                        if is_plain_bool_ty(&elem, aliases)
+                            && (bool_scalar_mix(&dst_elem, aliases)
+                                || presence_union(&dst_elem, aliases))
+                        {
+                            self.b.extend(&[0x41, 0xBB, 0x03, 0x00, 0x00, 0x00]); // mov r11, 3
+                        } else {
+                            self.b.extend(&[0x4D, 0x31, 0xDB]); // xor r11, r11
+                        }
                     }
                     self.b.extend(&[0x4D, 0x89, 0x59, 0x08]); // mov [r9+8], r11
                 }
@@ -6935,13 +7183,15 @@ impl Asm {
                     );
                     self.b.extend(&[0x4D, 0x89, 0x01]); // mov [r9], r8
                 }
-                for (src_dp, dst_dp, src_off, dst_off, drop_l) in [
+                for (src_dp, dst_dp, src_off, dst_off, drop_l, dst_elem, src_elem) in [
                     (
                         src_paired_v,
                         dst_paired_v,
                         40u8,
                         40u8,
                         &drop_fail_v,
+                        &dst_vty,
+                        vty.as_ref(),
                     ),
                     (
                         src_pk,
@@ -6949,6 +7199,8 @@ impl Asm {
                         if src_paired_v { 48u8 } else { 40u8 },
                         if dst_paired_v { 48u8 } else { 40u8 },
                         &drop_fail_k,
+                        &dst_kty,
+                        kty.as_ref(),
                     ),
                 ] {
                     if src_dp || dst_dp {
@@ -6965,12 +7217,38 @@ impl Asm {
                             self.b.extend(&[0x4D, 0x8B, 0x00]); // mov r8, [r8]
                             if let Some(fl) = drop_l {
                                 // descarte: solo el tag 0 cabe en
-                                // el destino plano sin tag
+                                // el destino plano sin tag; el 3
+                                // (forma Bool) tambien si el destino
+                                // es `Bool` pelon (T-0028); el 1
+                                // (forma Real) si el destino es un
+                                // mixto `Real | puntero` plano.
+                                let ok_l = self.label();
                                 self.b.extend(&[
                                     0x49, 0x83, 0xF8, 0x00,
                                 ]); // cmp r8, 0
-                                self.jcc(5, fl); // jne: no representable
+                                self.jcc(4, &ok_l); // je: representable
+                                if is_plain_bool_ty(dst_elem, aliases) {
+                                    self.b.extend(&[
+                                        0x49, 0x83, 0xF8, 0x03,
+                                    ]); // cmp r8, 3
+                                    self.jcc(4, &ok_l); // je: forma Bool
+                                }
+                                if mixed_real_ptr(dst_elem, aliases).is_some() {
+                                    self.b.extend(&[
+                                        0x49, 0x83, 0xF8, 0x01,
+                                    ]); // cmp r8, 1
+                                    self.jcc(4, &ok_l); // je: forma Real plana
+                                }
+                                self.jmp(fl);
+                                self.mark(&ok_l);
                             }
+                        } else if is_plain_bool_ty(src_elem, aliases)
+                            && (bool_scalar_mix(dst_elem, aliases)
+                                || presence_union(dst_elem, aliases))
+                        {
+                            // `Bool` pelon hacia un destino que
+                            // distingue la forma Bool: tag 3 (T-0028)
+                            self.b.extend(&[0x49, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00]); // mov r8, 3
                         } else {
                             self.b.extend(&[0x4D, 0x31, 0xC0]); // xor r8, r8
                         }
@@ -7516,6 +7794,14 @@ impl Asm {
                 }
             }
             Kind::If { cond, then, els, .. } => {
+                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
+                    // T-0028: la guarda de fit del espec (rc 1 con
+                    // el valor) aun no compila; nunca rc 0 dudoso
+                    return Err(unsupported(
+                        cond,
+                        "conditions of type Int | Bool are not compiled yet",
+                    ));
+                }
                 self.emit(cond, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.test_rax();
@@ -7636,6 +7922,12 @@ impl Asm {
                 self.b.extend(&[0x8F, 0x45, frame.lp1 as u8]); // pop [rbp+lp1]
             }
             Kind::While { cond, body } => {
+                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
+                    return Err(unsupported(
+                        cond,
+                        "conditions of type Int | Bool are not compiled yet",
+                    ));
+                }
                 let l_top = self.label();
                 let l_done = self.label();
                 self.mark(&l_top);
@@ -8040,6 +8332,19 @@ impl Asm {
                 self.load_rbp(frame.pred_tag, Reg::Rcx);
             } else if !ctx.in_pred && presence_tagged_reg(n, frame, aliases) {
                 // rcx ya lleva el tag (convencion rcx_tagged)
+            } else if !ctx.in_pred
+                && matches!(n.kind, Kind::Call { .. })
+                && rcx_tagged(n, frame, aliases)
+                && needs_form_tag(&eff_ty(n, frame, aliases), aliases)
+            {
+                // retorno/recv etiquetado: el tag viaja en rcx
+            } else if matches!(n.kind, Kind::Lit(Lit::Bool(_)))
+                || (!ctx.in_pred
+                    && is_plain_bool_ty(&eff_ty(n, frame, aliases), aliases))
+            {
+                // forma Bool (tag 3): discriminacion Bool~Int en
+                // la igualdad del espec (T-0028)
+                self.b.extend(&[0xB9, 0x03, 0x00, 0x00, 0x00]); // mov ecx, 3
             } else if !ctx.in_pred && sentinel_operand(n, frame, aliases) {
                 // puntero|none: presencia por centinela (0 = ausente)
                 let pres_l = self.label();
@@ -8104,6 +8409,86 @@ impl Asm {
         }
         self.jmp(&done);
         self.mark(&both_present);
+        // T-0028: union Bool+escalar en algun lado: la igualdad
+        // del espec discrimina Bool de Int/Real (tag 3 = Bool);
+        // Bool solo iguala a Bool con el mismo payload; sin Bool
+        // manda la comparacion numerica exacta habitual. El
+        // resultado (0/1 en rax) entra por apply_l (invierte <>).
+        let bool_mix = bool_scalar_mix(&eff_ty(a, frame, aliases), aliases)
+            || bool_scalar_mix(&eff_ty(b, frame, aliases), aliases);
+        if bool_mix {
+            let ca = bool_mix_class(a, frame, aliases);
+            let cb = bool_mix_class(b, frame, aliases);
+            if ca == BoolMixClass::Other || cb == BoolMixClass::Other {
+                self.jmp(&unequal);
+            } else {
+                // normaliza el tag de cada lado a su clase estatica
+                match ca {
+                    BoolMixClass::Bool => {
+                        self.b.extend(&[0x49, 0xC7, 0xC1, 0x03, 0x00, 0x00, 0x00])
+                    } // mov r9, 3
+                    BoolMixClass::Int => {
+                        self.b.extend(&[0x45, 0x31, 0xC9])
+                    } // xor r9d, r9d
+                    BoolMixClass::Real => {
+                        self.b.extend(&[0x49, 0xC7, 0xC1, 0x01, 0x00, 0x00, 0x00])
+                    } // mov r9, 1
+                    _ => {}
+                }
+                match cb {
+                    BoolMixClass::Bool => {
+                        self.b.extend(&[0x49, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00])
+                    } // mov r8, 3
+                    BoolMixClass::Int => {
+                        self.b.extend(&[0x45, 0x31, 0xC0])
+                    } // xor r8d, r8d
+                    BoolMixClass::Real => {
+                        self.b.extend(&[0x49, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00])
+                    } // mov r8, 1
+                    _ => {}
+                }
+                let a_bool = self.label();
+                let a_real = self.label();
+                let mix_if = self.label();
+                let ff_l = self.label();
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x03]); // cmp r9, 3
+                self.jcc(4, &a_bool); // je: a es Bool
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x03]); // cmp r8, 3
+                self.jcc(4, &unequal); // je: b Bool, a no -> distintos
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x01]); // cmp r9, 1
+                self.jcc(4, &a_real); // je: a Real
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &mix_if); // je: b Real, a entero
+                // ambos enteros (Bool ya descartado en runtime)
+                self.cmp_rax_rcx();
+                self.setcc_al(4); // sete
+                self.movzx_rax_al();
+                self.jmp(&apply_l);
+                self.mark(&mix_if); // a entero, b float
+                self.emit_exact_mixed("==", false, &apply_l);
+                self.mark(&a_real); // a float
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &ff_l); // je: ambos float
+                self.emit_exact_mixed("==", true, &apply_l);
+                self.mark(&ff_l);
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+                self.b.extend(&[0x66, 0x48, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+                self.jcc(10, &unequal); // jp: NaN no iguala
+                self.setcc_al(4); // sete
+                self.movzx_rax_al();
+                self.jmp(&apply_l);
+                self.mark(&a_bool); // a Bool: exige b Bool y payload igual
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x03]); // cmp r8, 3
+                self.jcc(5, &unequal); // jne: b no es Bool
+                self.cmp_rax_rcx();
+                self.setcc_al(4); // sete
+                self.movzx_rax_al();
+                self.jmp(&apply_l);
+            }
+            self.jmp(&done); // inalcanzable: todo camino entra por apply_l
+            self.mark(&done);
+        } else {
         // rax = a, rcx = b. Si un lado es lectura indexada
         // pareada, su forma manda por tag (r9/r8), no por rango:
         // la heuristica de rango confundiria el entero crudo
@@ -8210,6 +8595,7 @@ impl Asm {
             self.binop(e, op, a, b, frame, ctx, aliases)?;
         }
         self.mark(&done);
+        }
         Ok(())
     }
 
@@ -8408,6 +8794,138 @@ impl Asm {
             }
             _ => self.binop(e, op, a, b, frame, ctx, aliases),
         }
+    }
+
+    /// Orden con union Bool+escalar (T-0028): el espec ordena
+    /// como Python (Bool cuenta como su payload 0/1); un `none`
+    /// en runtime sale por el fallo de ausencia habitual.
+    /// rax = a, rcx = b, tags en r9/r8 tras recoger operandos.
+    fn emit_bool_mix_ord(
+        &mut self,
+        e: &Node,
+        op: &str,
+        a: &Node,
+        b: &Node,
+        frame: &Frame,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<(), StaticError> {
+        self.emit_operands_with_tags(a, b, frame, ctx, aliases)?;
+        self.pop_operands_with_tags();
+        let ca = can_absent(a, frame, aliases);
+        let cb = can_absent(b, frame, aliases);
+        if ca || cb {
+            self.emit_absent_fail(e, op, a, b, ca, cb, frame, aliases);
+        }
+        // Normaliza: Bool/Int estatico -> tag 0 (entero); Real
+        // estatico -> tag 1; Dyn conserva el suyo (1 = float,
+        // 3/0 = entero a efectos de orden).
+        let norm = |asm: &mut Asm, cls: BoolMixClass, reg9: bool| match cls {
+            BoolMixClass::Bool | BoolMixClass::Int => {
+                if reg9 {
+                    asm.b.extend(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+                } else {
+                    asm.b.extend(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+                }
+            }
+            BoolMixClass::Real => {
+                if reg9 {
+                    asm.b.extend(&[0x49, 0xC7, 0xC1, 0x01, 0x00, 0x00, 0x00]);
+                } else {
+                    asm.b.extend(&[0x49, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]);
+                }
+            }
+            _ => {}
+        };
+        norm(self, bool_mix_class(a, frame, aliases), true);
+        norm(self, bool_mix_class(b, frame, aliases), false);
+        let fa = bool_mix_class(a, frame, aliases);
+        let fb = bool_mix_class(b, frame, aliases);
+        let form = |c: BoolMixClass| match c {
+            BoolMixClass::Real => 1u8, // float
+            BoolMixClass::Dyn => 2u8,  // por tag
+            _ => 0u8,                  // entero (Bool/Int)
+        };
+        let (ka, kb) = (form(fa), form(fb));
+        let done_l = self.label();
+        let int_l = self.label();
+        let ff_l = self.label();
+        let if_l = self.label();
+        let fi_l = self.label();
+        match (ka, kb) {
+            (0, 0) => self.jmp(&int_l),
+            (1, 1) => self.jmp(&ff_l),
+            (0, 1) => self.jmp(&if_l),
+            (1, 0) => self.jmp(&fi_l),
+            (2, 0) => {
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x01]); // cmp r9, 1
+                self.jcc(4, &fi_l); // je: a float
+                self.jmp(&int_l);
+            }
+            (0, 2) => {
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &if_l); // je: b float
+                self.jmp(&int_l);
+            }
+            (2, 1) => {
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x01]); // cmp r9, 1
+                self.jcc(4, &ff_l); // je: a float
+                self.jmp(&if_l);
+            }
+            (1, 2) => {
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &ff_l); // je: b float
+                self.jmp(&fi_l);
+            }
+            _ => {
+                // (Dyn, Dyn)
+                let a_int = self.label();
+                self.b.extend(&[0x49, 0x83, 0xF9, 0x01]); // cmp r9, 1
+                self.jcc(5, &a_int); // jne: a no float
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &ff_l); // je: ambos float
+                self.jmp(&fi_l);
+                self.mark(&a_int);
+                self.b.extend(&[0x49, 0x83, 0xF8, 0x01]); // cmp r8, 1
+                self.jcc(4, &if_l); // je: b float
+                self.jmp(&int_l);
+            }
+        }
+        self.mark(&int_l);
+        self.cmp_rax_rcx();
+        let cc = match op {
+            "<" => 12,
+            "<=" => 14,
+            ">" => 15,
+            _ => 13,
+        };
+        self.setcc_al(cc);
+        self.movzx_rax_al();
+        self.jmp(&done_l);
+        self.mark(&ff_l);
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        self.b.extend(&[0x66, 0x48, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+        let nan_l = self.label();
+        self.jcc(10, &nan_l); // jp: NaN no ordena (falso en el espec)
+        let cc = match op {
+            "<" => 2,
+            "<=" => 6,
+            ">" => 7,
+            _ => 3,
+        };
+        self.setcc_al(cc);
+        self.movzx_rax_al();
+        self.jmp(&done_l);
+        self.mark(&nan_l);
+        self.mov_rax_imm32(0);
+        self.jmp(&done_l);
+        self.mark(&if_l); // a entero, b float
+        self.emit_exact_mixed(op, false, &done_l);
+        self.mark(&fi_l); // a float, b entero
+        self.emit_exact_mixed(op, true, &done_l);
+        self.mark(&done_l);
+        Ok(())
     }
 
     /// Comparacion de formas mixtas escalar+puntero (T-0028):
@@ -10742,6 +11260,8 @@ impl Asm {
                 let cmps_l = self.label();
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x02]); // cmp rcx, 2
                 self.jcc(4, &false_l); // je: ausente
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                self.jcc(4, &false_l); // je: forma Bool (T-0028)
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
                 self.jcc(5, &int_l); // jne: forma entera
                 self.mov_rax_r9();
@@ -10776,6 +11296,10 @@ impl Asm {
                 // bajo BASE (residual sin tags, T-0002). Un tag
                 // flotante manda sobre la clase: un puntero
                 // legitimo nunca lleva tag 1.
+                let bool_l = self.label();
+                let fin_l = self.label();
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                self.jcc(4, &bool_l); // je: forma Bool (T-0028): no es Real
                 let ok_l = self.label();
                 let ptr_l = self.label();
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
@@ -10791,6 +11315,10 @@ impl Asm {
                 self.mark(&ok_l);
                 self.mov_rax_imm32(1);
                 self.mark(&end_l);
+                self.jmp(&fin_l);
+                self.mark(&bool_l);
+                self.mov_rax_imm32(0);
+                self.mark(&fin_l);
             }
             Ty::Base(b) if b == "Int" || b == "Bool" || b == "Text"
                 || b == "Bytes" => {
@@ -10809,6 +11337,23 @@ impl Asm {
                 {
                     self.mov_rax_imm32(0);
                 } else if b.as_str() == "Bool" {
+                // T-0028: tag 3 = forma Bool (cabe siempre); con
+                // pista Bool+escalar un tag 0 es Int (no cabe);
+                // sin pista decide el payload 0/1 como hasta ahora
+                let fits_l = self.label();
+                let pay_l = self.label();
+                self.load_rbp(frame.cand_tag, Reg::Rcx);
+                self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                self.jcc(4, &fits_l); // je: forma Bool
+                if hint.map_or(false, |h| bool_scalar_mix(h, aliases)) {
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                }
+                self.jmp(&pay_l);
+                self.mark(&fits_l);
+                self.mov_rax_imm32(1);
+                self.jmp(&end_l);
+                self.mark(&pay_l);
                 // el pre-chequeo ya descarto float/ausente: quedan
                 // los payloads 0/1 (un Int 5 etiquetado entero no
                 // es un Bool; fit_in exige bool de verdad)
@@ -10824,6 +11369,18 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.mark(&end_l);
                 } else {
+                if matches!(b.as_str(), "Int" | "Text" | "Bytes") {
+                    // T-0028: un candidato con tag 3 es Bool; no
+                    // pertenece a Int/Text/Bytes aunque el payload
+                    // sea 0/1 (fit_in del espec por forma)
+                    let notbool_l = self.label();
+                    self.load_rbp(frame.cand_tag, Reg::Rcx);
+                    self.b.extend(&[0x48, 0x83, 0xF9, 0x03]); // cmp rcx, 3
+                    self.jcc(5, &notbool_l); // jne: no es Bool
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                    self.mark(&notbool_l);
+                }
                 let want_ptr = matches!(b.as_str(), "Text" | "Bytes");
                 let mixed = hint.map(|h| {
                     erased_mix(h, aliases, want_ptr)
@@ -10859,6 +11416,9 @@ impl Asm {
                     self.mov_rax_imm32(1)
                 }
                 }
+                // convergencia del brazo (rax = pertenece): las
+                // rutas que saltan a `end_l` aterrizan aqui
+                self.mark(&end_l);
             }
             Ty::None_ => {
                 // solo el centinela (payload 0) con tag no
@@ -12383,31 +12943,39 @@ fn emit_pushfail_printer(a: &mut Asm, name: &str, rest: &str, last: &str, paired
     a.jcc(4, &lp_last); // je: es el ultimo (el anadido por push)
     if paired {
         // elemento existente de lista pareada: despacho por tag
+        // (0 = Int, 1 = Real, 2 = ausente, 3 = Bool; T-0028)
         a.b.extend(&[0x48, 0x8B, 0x43, 0x08]); // mov rax,[rbx+8]
-        a.b.extend(&[0x48, 0x85, 0xC0]); // test rax,rax
         let pf_int = a.label();
+        let pf_real = a.label();
+        let pf_bool = a.label();
+        let pf_none = a.label();
         let pf_done = a.label();
+        a.b.extend(&[0x48, 0x83, 0xF8, 0x03]); // cmp rax, 3
+        a.jcc(4, &pf_bool); // je: forma Bool
+        a.b.extend(&[0x48, 0x83, 0xF8, 0x02]); // cmp rax, 2
+        a.jcc(4, &pf_none); // je: ausente
+        a.b.extend(&[0x48, 0x85, 0xC0]); // test rax,rax
         a.jcc(4, &pf_int); // je: forma entera
-        a.push_reg(Reg::Rbx);
-        a.push_reg(Reg::R12);
-        a.push_reg(Reg::R13);
-        a.push_reg(Reg::R14);
-        a.call("q_real_f");
-        a.pop_reg(Reg::R14);
-        a.pop_reg(Reg::R13);
-        a.pop_reg(Reg::R12);
-        a.pop_reg(Reg::Rbx);
-        a.jmp(&pf_done);
-        a.mark(&pf_int);
-        a.push_reg(Reg::Rbx);
-        a.push_reg(Reg::R12);
-        a.push_reg(Reg::R13);
-        a.push_reg(Reg::R14);
-        a.call("q_int");
-        a.pop_reg(Reg::R14);
-        a.pop_reg(Reg::R13);
-        a.pop_reg(Reg::R12);
-        a.pop_reg(Reg::Rbx);
+        a.jmp(&pf_real);
+        macro_rules! pf_call {
+            ($lbl:expr, $q:expr) => {
+                a.mark($lbl);
+                a.push_reg(Reg::Rbx);
+                a.push_reg(Reg::R12);
+                a.push_reg(Reg::R13);
+                a.push_reg(Reg::R14);
+                a.call($q);
+                a.pop_reg(Reg::R14);
+                a.pop_reg(Reg::R13);
+                a.pop_reg(Reg::R12);
+                a.pop_reg(Reg::Rbx);
+                a.jmp(&pf_done);
+            };
+        }
+        pf_call!(&pf_real, "q_real_f");
+        pf_call!(&pf_bool, "q_bool");
+        pf_call!(&pf_none, "q_none");
+        pf_call!(&pf_int, "q_int");
         a.mark(&pf_done);
     } else {
         a.call(rest);
@@ -12509,6 +13077,9 @@ enum GuardPrint {
     Mixed { scalar: String, ptr_ty: Ty },
     TaggedReal,
     TaggedMixed { ptr_ty: Ty },
+    /// Candidato `Bool`+escalar: el mensaje despacha por el tag
+    /// de forma (3 = Bool, 2 = ausente, 1 = Real, 0 = Int), T-0028
+    TaggedBoolMix,
 }
 
 /// Si `t` es una union de listas (o una lista), [union de elementos].
@@ -12630,6 +13201,11 @@ fn plan_guard_printer(a: &mut Asm, e: &Node, frame: &Frame, src: &Ty, dst: &Ty, 
             let label = register_mix_printer(a, &pt, "q_int", aliases);
             return Some(GuardPrint::Label(label));
         }
+    }
+    if bool_scalar_mix(src, aliases) {
+        // T-0028: el valor del mensaje se despacha por el tag
+        // del candidato (un `true` no se imprime `1`)
+        return Some(GuardPrint::TaggedBoolMix);
     }
     if is_exact_real(src, aliases)
         || numeric_union_real(src, aliases)
@@ -13152,6 +13728,7 @@ fn elem_paired(t: &Ty, aliases: &Aliases) -> bool {
     is_exact_real(t, aliases)
         || numeric_union_real(t, aliases)
         || presence_union(t, aliases)
+        || bool_scalar_mix(t, aliases)
 }
 
 /// Campo de struct pareado: `Real` exacto, union numerica con
@@ -13160,6 +13737,34 @@ fn field_paired(t: &Ty, aliases: &Aliases) -> bool {
     is_exact_real(t, aliases)
         || numeric_union_no_none(t, aliases)
         || presence_union(t, aliases)
+        || bool_scalar_mix(t, aliases)
+}
+
+/// Union escalar con `Bool` y algun numerico (`Int`, rango o
+/// `Real`), sin miembros puntero: el payload 0/1 del Bool es
+/// indistinguible del Int sin tag. La forma Bool viaja con el
+/// tag 3 (0 = entero, 1 = Real, 2 = ausente, 3 = Bool) en slots,
+/// contenedores pareados y retornos etiquetados (T-0028).
+fn bool_scalar_mix(t: &Ty, aliases: &Aliases) -> bool {
+    let mut has_bool = false;
+    let mut has_num = false;
+    for m in union_members(t, aliases, false) {
+        match resolve(&m, aliases) {
+            Ty::Base(ref b) if b.as_str() == "Bool" => has_bool = true,
+            Ty::Base(ref b) if matches!(b.as_str(), "Int" | "Real") => {
+                has_num = true
+            }
+            Ty::Range { .. } => has_num = true,
+            Ty::None_ => {}
+            _ => return false,
+        }
+    }
+    has_bool && has_num
+}
+
+/// ¿El tipo (desplegado) es `Bool` pelon (sin union)?
+fn is_plain_bool_ty(t: &Ty, aliases: &Aliases) -> bool {
+    matches!(resolve(t, aliases), Ty::Base(ref b) if b.as_str() == "Bool")
 }
 
 
@@ -13258,8 +13863,13 @@ fn copy_intform_risk(src: &Ty, dst: &Ty, aliases: &Aliases) -> bool {
     if print_sig_key_of(src, aliases) == print_sig_key_of(dst, aliases) {
         return false;
     }
+    // El riesgo es un valor de forma entera (tag 0) o ausente
+    // copiado plano: la impresora mixta lo leeria como bits
+    // flotantes. Un origen solo-`Real` no lo porta (todo bit
+    // escalar es un f64), asi que bajar sus tags es fiel
+    // (T-0028).
     union_members(src, aliases, false).iter().any(|m| {
-        matches!(m, Ty::Base(b) if matches!(b.as_str(), "Int" | "Real" | "Bool"))
+        matches!(m, Ty::Base(b) if matches!(b.as_str(), "Int" | "Bool"))
             || matches!(m, Ty::Range { .. } | Ty::None_ | Ty::Name(..))
     })
 }
@@ -13274,6 +13884,7 @@ fn needs_form_tag(t: &Ty, aliases: &Aliases) -> bool {
         || numeric_union_real(t, aliases)
         || presence_union(t, aliases)
         || mixed_real_ptr(t, aliases).is_some()
+        || bool_scalar_mix(t, aliases)
 }
 
 /// Candidato a slot de tag en locales/parametros: lo de
@@ -13888,6 +14499,105 @@ fn cmp_form(
     CmpForm::Amb
 }
 
+/// Clase de un operando frente a una union `Bool`+numerico
+/// (T-0028): `Bool`/`Int`/`Real` estaticas, `Dyn` (el tag en
+/// r9/r8 decide: 3 = Bool, 1 = Real, 0 = Int), `Other` (puntero
+/// u otro: nunca igual a un escalar Bool-mix; para orden, rc 2)
+/// o `Amb` (sin forma resoluble: el llamador no enruta aqui).
+#[derive(Clone, Copy, PartialEq)]
+enum BoolMixClass {
+    Bool,
+    Int,
+    Real,
+    Dyn,
+    Other,
+    Amb,
+}
+
+fn bool_mix_class(
+    n: &Node,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> BoolMixClass {
+    let eff = eff_ty(n, frame, aliases);
+    if bool_scalar_mix(&eff, aliases) {
+        return BoolMixClass::Dyn;
+    }
+    if is_plain_bool_ty(&eff, aliases) {
+        return BoolMixClass::Bool;
+    }
+    let trusted = var_tag_slot(n, frame).is_some()
+        || paired_tag_read(n, frame, aliases)
+        || cap_tagged_var(n, frame)
+        || rcx_tagged(n, frame, aliases);
+    if is_real_ty(&eff, aliases) {
+        return match form_of(n, frame) {
+            NumForm::Float => BoolMixClass::Real,
+            NumForm::Int => BoolMixClass::Int,
+            NumForm::Unknown => {
+                if trusted {
+                    BoolMixClass::Dyn
+                } else {
+                    BoolMixClass::Amb
+                }
+            }
+        };
+    }
+    if is_intlike_ty(&eff, aliases) {
+        return match form_of(n, frame) {
+            NumForm::Float => BoolMixClass::Real,
+            NumForm::Int => BoolMixClass::Int,
+            NumForm::Unknown => {
+                if trusted {
+                    BoolMixClass::Dyn
+                } else {
+                    BoolMixClass::Int
+                }
+            }
+        };
+    }
+    BoolMixClass::Other
+}
+
+/// ¿La igualdad `a == b` va por la ruta Bool-mix (tag 3)? Algun
+/// lado es union Bool+escalar y ambos tienen clase resoluble.
+fn bool_mix_eq_route(
+    a: &Node,
+    b: &Node,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> bool {
+    (bool_scalar_mix(&eff_ty(a, frame, aliases), aliases)
+        || bool_scalar_mix(&eff_ty(b, frame, aliases), aliases))
+        && bool_mix_class(a, frame, aliases) != BoolMixClass::Amb
+        && bool_mix_class(b, frame, aliases) != BoolMixClass::Amb
+}
+
+/// ¿El orden `a < b` va por la ruta Bool-mix? Sin clase `Other`.
+fn bool_mix_ord_route(
+    a: &Node,
+    b: &Node,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> bool {
+    (bool_scalar_mix(&eff_ty(a, frame, aliases), aliases)
+        || bool_scalar_mix(&eff_ty(b, frame, aliases), aliases))
+        && matches!(
+            bool_mix_class(a, frame, aliases),
+            BoolMixClass::Bool
+                | BoolMixClass::Int
+                | BoolMixClass::Real
+                | BoolMixClass::Dyn
+        )
+        && matches!(
+            bool_mix_class(b, frame, aliases),
+            BoolMixClass::Bool
+                | BoolMixClass::Int
+                | BoolMixClass::Real
+                | BoolMixClass::Dyn
+        )
+}
+
 fn cmp_kind(t: &Ty, aliases: &Aliases) -> u8 {
     match resolve(t, aliases) {
         Ty::Range { .. } => 0,
@@ -14128,12 +14838,25 @@ fn register_pushfail_printer(
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>()
     };
-    let paired = match &e.kind {
+    // el layout que se imprime es el que el `push` produjo:
+    // pareado si el resultado quedo ensanchado a forma pareada
+    // (`Int | Bool`, T-0028) o si la fuente lo era y el
+    // resultado no es un mixto plano `Real | puntero` (caso
+    // estrecho: la fuente se convierte bajando tags).
+    let res_paired = list_paired(&e.ty(), aliases);
+    let src_paired = match &e.kind {
         Kind::Call { args, .. } if args.len() == 2 => {
             list_paired(&args[0].ty(), aliases)
         }
         _ => false,
     };
+    let narrow = src_paired
+        && !res_paired
+        && match resolve(&e.ty(), aliases) {
+            Ty::List(et, ..) => mixed_real_ptr(&et, aliases).is_some(),
+            _ => false,
+        };
+    let paired = res_paired || (src_paired && !narrow);
     let name = if paired {
         format!("q_pushfailp_{}_{}", clean(&rest), clean(&last))
     } else {
@@ -14797,9 +15520,28 @@ impl Asm {
     ) -> Result<(), StaticError> {
         match name {
             "push" => {
-                if list_paired(&eff_ty(&args[0], frame, aliases), aliases) {
-                    // pareada (segun la lista fuente, cuyo layout es
-                    // el que se copia): rdi = lista, rsi = payload,
+                // el layout lo manda el tipo resultado: si el
+                // argumento ensancha el elemento a forma pareada
+                // (`push([1], true)`) la fuente se convierte
+                // subiendo tags; si la fuente era pareada y el
+                // resultado es un mixto plano `Real | puntero`
+                // (`push([2.5], "x")`) se convierte bajandolos
+                // (los bits del Real ya viajan planos, T-0028)
+                let src_lt = eff_ty(&args[0], frame, aliases);
+                let src_paired = list_paired(&src_lt, aliases);
+                let res_ty = e.ty();
+                let res_paired = list_paired(&res_ty, aliases);
+                let widen_to_paired = res_paired && !src_paired;
+                let narrow_to_plain = src_paired
+                    && !res_paired
+                    && match resolve(&res_ty, aliases) {
+                        Ty::List(et, ..) => {
+                            mixed_real_ptr(&et, aliases).is_some()
+                        }
+                        _ => false,
+                    };
+                if widen_to_paired || (src_paired && !narrow_to_plain) {
+                    // pareada: rdi = lista, rsi = payload,
                     // rdx = tag
                     self.emit(&args[0], frame, ctx, aliases)?;
                     self.pop_rax();
@@ -14807,20 +15549,25 @@ impl Asm {
                     // la lista ni con el valor del llamante
                     {
                         let t0 = eff_ty(&args[0], frame, aliases);
+                        let conv_dst = if widen_to_paired {
+                            e.ty()
+                        } else {
+                            t0.clone()
+                        };
                         if may_be_aggregate(&t0, aliases)
-                            && !is_fresh(&args[0].kind)
+                            && (!is_fresh(&args[0].kind) || widen_to_paired)
                             && !guard_always_fails(&args[0], frame, aliases)
                         {
                             self.emit_private_copy(
-                                &t0, &t0, frame, ctx, aliases)?;
+                                &t0, &conv_dst, frame, ctx, aliases)?;
                         }
                     }
                     self.push_rax();
                     self.emit(&args[1], frame, ctx, aliases)?;
                     self.pop_rax(); // valor
                     {
-                        let t0 = eff_ty(&args[0], frame, aliases);
-                        let dst = match resolve(&t0, aliases) {
+                        let rt = e.ty();
+                        let dst = match resolve(&rt, aliases) {
                             Ty::List(et, ..) => (*et).clone(),
                             _ => eff_ty(&args[1], frame, aliases),
                         };
@@ -14843,15 +15590,22 @@ impl Asm {
                     self.emit(&args[0], frame, ctx, aliases)?;
                     self.pop_rax();
                     // T-0034: el resultado no comparte heap ni con
-                    // la lista ni con el valor del llamante
+                    // la lista ni con el valor del llamante; en el
+                    // caso estrecho la copia convierte al layout
+                    // plano del resultado (T-0028)
                     {
                         let t0 = eff_ty(&args[0], frame, aliases);
+                        let conv_dst = if narrow_to_plain {
+                            e.ty()
+                        } else {
+                            t0.clone()
+                        };
                         if may_be_aggregate(&t0, aliases)
-                            && !is_fresh(&args[0].kind)
+                            && (!is_fresh(&args[0].kind) || narrow_to_plain)
                             && !guard_always_fails(&args[0], frame, aliases)
                         {
                             self.emit_private_copy(
-                                &t0, &t0, frame, ctx, aliases)?;
+                                &t0, &conv_dst, frame, ctx, aliases)?;
                         }
                     }
                     self.push_rax();
@@ -14859,9 +15613,16 @@ impl Asm {
                     self.pop_rax();
                     {
                         let t0 = eff_ty(&args[0], frame, aliases);
-                        let dst = match resolve(&t0, aliases) {
-                            Ty::List(et, ..) => (*et).clone(),
-                            _ => eff_ty(&args[1], frame, aliases),
+                        let dst = if narrow_to_plain {
+                            match resolve(&e.ty(), aliases) {
+                                Ty::List(et, ..) => (*et).clone(),
+                                _ => eff_ty(&args[1], frame, aliases),
+                            }
+                        } else {
+                            match resolve(&t0, aliases) {
+                                Ty::List(et, ..) => (*et).clone(),
+                                _ => eff_ty(&args[1], frame, aliases),
+                            }
                         };
                         let t1 = eff_ty(&args[1], frame, aliases);
                         if (may_be_aggregate(&t1, aliases)

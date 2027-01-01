@@ -112,3 +112,55 @@ ahora paridad: el espec compara por identidad de objeto
 dentro de contenedores. Variables distintas sin forma
 estatica (`xs == ys` con elementos dinamicos) siguen rc 2
 honesto. Regresiones en `TestDynamicEqualityT0028`.
+
+## Avance: tag de forma Bool (3) en `Int | Bool` por variable (2026-12-21)
+
+La mezcla escalar `Bool` + numérico ya no comparte tag con el
+entero: la forma `Bool` viaja con el tag **3** (0 = `Int`,
+1 = `Real`, 2 = ausente), distinta de la ausencia. Con eso,
+imprimir, comparar (igualdad estricta en raíz, orden por
+payload), guardar con `fit` y copiar entre layouts funcionan
+en paridad para valores `Int | Bool` / `Bool | Real` que
+fluyen por variables, elementos de lista y valores de mapa:
+`x: Int | Bool = true; print(x)` → `true`;
+`[1, true, 0, false]` se imprime tal cual;
+`m["a"] == 1` con `m: [Text: Int | Bool] = ["a": true]` es
+`false`; `xs[0] = true` guarda la forma (el checker marca
+`paired` en la asignación por índice/campo para estos
+elementos, como ya hacía para `Real`). Los mensajes de
+`fit` despachan por el tag también (`value true does not
+fit Int`, `TaggedBoolMix` en `plan_guard_printer`), y el
+impresor de fallo de `push` despacha el tag 3 como `Bool`.
+
+Dos arreglos de layout que el tag expuso:
+
+- `push` ahora convierte la fuente al layout del **tipo
+  resultado** en ambas direcciones: ensancha subiendo tags
+  (`push([1], true)` → `[Int | Bool]` pareado; antes salía
+  basura rc 0) y estrecha bajándolos ante un mixto plano
+  `Real | puntero` (`push([2.5], "x")`). Bajar el tag 1 pasó
+  a ser fiel cuando el origen solo porta `Real` (los bits ya
+  viajan planos): `copy_intform_risk` ya no dispara por el
+  miembro `Real`, y el descarte en runtime acepta el tag 1
+  hacia destinos mixtos. La copia plano→pareado sintetiza
+  el tag 3 para elementos `Bool` pelones hacia destinos que
+  distinguen la forma.
+- El arnés de tests borra el ejecutable viejo antes de
+  compilar (los `subTest` comparten tempdir; un rc 0 previo
+  dejaba un ejecutable rancio que hacía pasar un rc 2
+  siguiente como fresco o viceversa).
+
+Regresiones: `imprimir_int_bool_*`, `push_ensancha_a_pareado`,
+`conversion_bool_plano_a_mezcla`, `asignar_indice_bool_mezcla`
+en `TestDynamicEqualityT0028`; `copia_desde_lista_real` y
+`push_desde_real_a_mixta` en `TestMixedRealUnionT0026` (salieron
+de los honestos: ahora son paridad).
+
+Residual honesto (sin salida falsa): la condición `if x`
+con `x: Int | Bool` sigue rc 2 de compilación donde el espec
+da rc 1 (`value 0 does not fit Bool`); y PN7/PN8/U1 —
+imprimir e igualar por variable listas con **dos clases
+puntero** (`Text` y lista) o mapas de distinto stride —
+siguen rc 2: discriminar dos punteros exige una palabra de
+clase en el heap, cambio de layout fuera de este alcance.
+El ticket sigue abierto por ese residual.

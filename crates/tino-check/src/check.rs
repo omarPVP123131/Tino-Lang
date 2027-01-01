@@ -635,6 +635,25 @@ fn presence_key_ok_c(t: &Ty, aliases: &Aliases) -> bool {
     hn && ho
 }
 
+/// Espejo de `bool_scalar_mix` en codegen (T-0028): union
+/// escalar con `Bool` y algun numerico, sin miembros puntero.
+fn bool_scalar_mix_c(t: &Ty, aliases: &Aliases) -> bool {
+    let mut has_bool = false;
+    let mut has_num = false;
+    for m in union_members_c(t, aliases, false) {
+        match resolve(&m, aliases) {
+            Ty::Base(b) if b.as_str() == "Bool" => has_bool = true,
+            Ty::Base(b) if matches!(b.as_str(), "Int" | "Real") => {
+                has_num = true
+            }
+            Ty::Range { .. } => has_num = true,
+            Ty::None_ => {}
+            _ => return false,
+        }
+    }
+    has_bool && has_num
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -652,6 +671,7 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
             // rc 2 (residual 9); espejo de codegen
             printable_arg(&k, aliases)
                 && printable_arg(&v, aliases)
+                && !bool_scalar_mix_c(&k, aliases)
                 && !(numeric_real_c(&k, aliases)
                     && has_none(&k, aliases)
                     && !presence_key_ok_c(&k, aliases))
@@ -670,6 +690,7 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
                 printable_arg(&o, aliases)
             } else {
                 numeric_members_ok(t, aliases)
+                    || bool_scalar_mix_c(t, aliases)
                     || union_list_elem_ok(t, aliases)
                     || identical_map_sig_c(t, aliases)
                         .map(|(k, v)| {
@@ -5619,6 +5640,7 @@ impl<'a> Checker<'a> {
             Self::paired_collect(t, aliases);
         (num_ok && has_real)
             || (pres_ok && has_none && !(has_bool && has_real))
+            || bool_scalar_mix_c(t, aliases)
     }
 
     /// Campo de struct pareado: `Real` exacto, union numerica
@@ -5631,6 +5653,7 @@ impl<'a> Checker<'a> {
             Self::paired_collect(t, aliases);
         (num_ok && has_real && !has_none)
             || (pres_ok && has_none && !(has_bool && has_real))
+            || bool_scalar_mix_c(t, aliases)
     }
 
     /// ¿La lista tiene elemento Real exacto?

@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **403 tests, 686 subtests** (sin warnings en los crates
+- Suite verde: **403 tests, 689 subtests** (sin warnings en los crates
   de Rust); corpus oracle 89/89.
 - Cerrados: T-0001 a T-0038 salvo T-0028. Abierto:
   T-0028 (igualdad/impresión dinámica, residual honesto).
@@ -83,17 +83,20 @@ limitación declarada y el cambio de semántica numérica.
   cerró por fusión de forma (`39cfb2e`). Quedan honestos rc 2
   la impresión de la lista heterogénea con `Text` y lista
   (PN7) y su igualdad por variable (PN8 entre literales ya
-  compara por posicion en paridad), los mapas de distinto stride por
-  variable (U1) y la impresión `Int | Bool`: todos necesitan
-  tag de clase/stride en runtime. Es el mismo hueco de
-  fondo que la impresión de contenedores heterogéneos planos
-  (`[Int | Bool]`, `[P | Text]`, mapas de firmas distintas): sin
+  compara por posicion en paridad) y los mapas de distinto
+  stride por variable (U1): necesitan tag de clase en runtime
+  (palabra de clase en el heap). La impresión e igualdad
+  `Int | Bool` por variable cerraron con el tag de forma
+  `Bool` (3, distinto de la ausencia), con `push` convirtiendo
+  la fuente al layout del tipo resultado en ambas direcciones
+  y los mensajes de `fit` despachando por tag. Es el mismo
+  hueco de fondo que la impresión de contenedores heterogéneos
+  planos (`[P | Text]`, mapas de firmas distintas): sin
   tags por elemento, dos clases son indistinguibles en crudo.
   Matiz (`1d7bf3b`): las uniones de contenedores con la **misma
   clase de layout** ya imprimen y guardan en paridad con el tipo
   fusionado (`TestMergedContainerSigs`); quedan rc 2 honesto las
-  de clase distinta (mapas de 16 y 24 bytes) y los fusionados
-  con dos clases escalares (`Int | Bool`).
+  de clase distinta (mapas de 16 y 24 bytes).
 - **T-0029** (cerrado en `0db8831`): lo despachable despacha
   (firmas idénticas, escalar+puntero con una sola clase escalar,
   uniones solo-struct por id nominal); lo demás, rc 2 honesto.
