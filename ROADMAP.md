@@ -8,10 +8,10 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **385 tests** (sin warnings en los crates de Rust);
-  corpus oracle 89/89.
-- Cerrados: T-0001 a T-0025 y T-0027/T-0029/T-0030. Abiertos:
-  T-0026 (tags de `Real`, ver abajo) y T-0028 (igualdad dinámica).
+- Suite verde: **389 tests, 552 subtests** (sin warnings en los crates
+  de Rust); corpus oracle 89/89.
+- Cerrados: T-0001 a T-0030 salvo T-0028. Abierto:
+  T-0028 (igualdad/impresión dinámica, residual honesto).
 
 ## Prioridad 0 — hecho (2026-12-21)
 
@@ -55,7 +55,7 @@ limitación declarada y el cambio de semántica numérica.
 - [x] *Fase 2 — presencia en `T or none` escalar*: el bit viaja con el
   valor (variables, parámetros, contenedores, `or` de respaldo).
   Cerrado en `b2244fb` con `TestScalarPresenceT0027` (repo y Sheets).
-- [ ] Cierre de T-0026: auditoría por flujo hecha (2026-12-31);
+- [x] Cierre de T-0026 (2027-01-01): auditoría por flujo hecha (2026-12-31);
   la presencia en claves de mapa y en contenedores centinela
   quedó cerrada (residual 9); la conversión de copia
   pareado -> plano convierte en runtime (tag 0 en paridad;
@@ -66,7 +66,11 @@ limitación declarada y el cambio de semántica numérica.
   build); las claves `Real` hacia clave simple son rc 2
   honesto. Los payloads
   de canal etiquetados (residual 2) y las claves de mapa con
-  forma `Real` (residual 3) quedaron cerrados.
+  forma `Real` (residual 3) quedaron cerrados. El ticket cierra
+  con los residuales honestos de layout plano aceptados como
+  clase permanente (ver ticket); la compuerta de imprimir `Any`
+  de canales inferidos se cerró con la inferencia de elemento
+  de canal (`7ee3ca2`).
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 
@@ -75,8 +79,12 @@ limitación declarada y el cambio de semántica numérica.
   Avance (`Mix`): escalar+puntero con una sola clase escalar ya
   compara por clase en runtime, dentro y fuera de contenedores,
   y los rangos de puntero quedaron acotados a rodata real y heap
-  asignado. Quedan las uniones de dos ramas contenedoras y la
-  impresión `Int | Bool`. Es el mismo hueco de
+  asignado. La igualdad de uniones de listas (`[[1], ["a"]]`)
+  cerró por fusión de forma (`39cfb2e`). Quedan honestos rc 2
+  la impresión de la lista heterogénea con `Text` y lista
+  (PN7), su igualdad (PN8), los mapas de distinto stride por
+  variable (U1) y la impresión `Int | Bool`: todos necesitan
+  tag de clase/stride en runtime. Es el mismo hueco de
   fondo que la impresión de contenedores heterogéneos planos
   (`[Int | Bool]`, `[P | Text]`, mapas de firmas distintas): sin
   tags por elemento, dos clases son indistinguibles en crudo.
@@ -99,6 +107,12 @@ Lo que hoy está fuera de alcance por diseño (RFC 0008, §Fuera de alcance):
 FFI con C y bibliotecas compartidas, plataformas distintas de Linux
 x86-64, biblioteca mayor y red. Requieren su propio RFC con decisiones
 asesoradas (empaquetado, ABI, seguridad) antes de tocar código.
+El **RFC 0009** (`docs/rfc/0009-ffi-platforms-and-library.md`,
+borrador 2027-01-01) fija la dirección: FFI declarativo con
+frontera por copias y certificado v3, plataformas tras aislar el
+backend con puerta de paridad por plataforma (aarch64 Linux
+primero), biblioteca mayor por palabras del mecanismo del 0008
+y red pendiente de la decisión de modelo de bloqueo.
 
 ## Prioridad 4 — mantener lo ganado
 

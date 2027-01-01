@@ -1,6 +1,6 @@
 # T-0026 — `Real` sin tags: `+0.0` vía variable imprime `0` y los enteros ≥ 2^53 se reinterpretan como flotante
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: alta
 - Tipo: paridad
 - RFC relacionado: RFC 0002
@@ -709,3 +709,29 @@ ticket por ese residual y por la compuerta de imprimir
   activo (`in_walker_lit`) y la atribucion es a la raiz; con
   `Real` manda `check_elems` por elemento y el mensaje es el
   del nivel que falla.
+
+
+## Cierre (2027-01-01)
+
+Cerrado con los residuales de arriba aceptados como clase
+honesta permanente del layout plano:
+
+- La compuerta de imprimir `Any` (canales inferidos), segunda
+  razon de apertura del ticket, quedo cerrada en `7ee3ca2` con
+  la inferencia del elemento de canal desde los `send`
+  (`check_block2`, regresiones `TestChannelInference`).
+- Queda en rc 2 honesto de runtime solo lo no representable
+  sin tag en el destino plano: presencia `none` viva o forma
+  flotante viva copiadas/asignadas a slots sin tag (copia
+  pareado -> plano, claves, asignacion por indice, retorno,
+  argumento, campo). Nunca salida falsa: el destino se
+  construye en temporal y el error es de runtime con mensaje
+  `does not support this yet`.
+- La atribucion del mensaje de guarda anidada con `Real`
+  (NG2, `[[0.0]]` vs `[0.0]`) queda como residual cosmetico:
+  rc 1 y linea correctos en ambos.
+
+Barrido de verificacion 2027-01-01 (NL1/PKB/IA20/NG2): cada
+residual reproduce exactamente lo documentado (rc 2 honesto o
+rc 1 con texto de nivel interior), sin ninguna salida falsa.
+Suite 389 / 552 subtests y oracle 89/89 en verde al cierre.

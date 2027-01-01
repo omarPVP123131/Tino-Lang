@@ -640,6 +640,11 @@ class TestDynamicEqualityT0028(RustBase):
             "    xs: [Int | Bool] = [1, true]\n"
             "    print(xs[1])\n"
         ),
+        "imprimir_int_bool_variable": (
+            "main(): none\n"
+            "    x: Int | Bool = true\n"
+            "    print(x)\n"
+        ),
         "imprimir_lista_heterogenea": (
             "main(): none\n"
             "    xs = [1, \"a\", [2]]\n"
