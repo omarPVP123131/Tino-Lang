@@ -1192,6 +1192,84 @@ class TestValueSemanticsT0034(RustBase):
                 self.assertEqual(tuple_s[0], 0)
 
 
+class TestOverflowMsgT0035(RustBase):
+    """T-0035: el mensaje de overflow binario con operandos no
+    constantes se formatea en runtime (a/b apilados antes del
+    op, impresos a stderr por el bloque de fallo dedicado);
+    antes rendia `?`. Tuplas completas (rc, stdout, stderr)
+    contra el espec."""
+
+    CASES = {
+        "resta_min_variable": (
+            "main(): none\n"
+            "    m = -9223372036854775808\n"
+            "    print(0 - m)\n"
+        ),
+        "suma_max_variable": (
+            "main(): none\n"
+            "    m = 9223372036854775807\n"
+            "    print(m + 1)\n"
+        ),
+        "mult_variable": (
+            "main(): none\n"
+            "    m = 4611686018427387904\n"
+            "    print(m * 2)\n"
+        ),
+        "ambas_variables": (
+            "main(): none\n"
+            "    a = 9223372036854775807\n"
+            "    b = 1\n"
+            "    print(a + b)\n"
+        ),
+        "mezcla_const_variable": (
+            "main(): none\n"
+            "    m = 1\n"
+            "    print(9223372036854775807 + m)\n"
+        ),
+        "operando_de_llamada": (
+            "grande(): Int\n"
+            "    return 9223372036854775807\n"
+            "main(): none\n"
+            "    print(grande() + 1)\n"
+        ),
+        "underflow_variable": (
+            "main(): none\n"
+            "    a = -9223372036854775808\n"
+            "    print(a - 1)\n"
+        ),
+        "dentro_de_funcion": (
+            "doble(x: Int): Int\n"
+            "    return x * 2\n"
+            "main(): none\n"
+            "    print(doble(4611686018427387904))\n"
+        ),
+        "stdout_previo": (
+            "main(): none\n"
+            "    print(1)\n"
+            "    m = -9223372036854775808\n"
+            "    print(0 - m)\n"
+        ),
+        "anidado_sin_overflow": (
+            "main(): none\n"
+            "    x = 40\n"
+            "    y = 2\n"
+            "    print((x + 1) * (y + 3))\n"
+            "    print(x * y + 1)\n"
+        ),
+        "constantes_intactas": (
+            "main(): none\n"
+            "    print(9223372036854775807 + 1)\n"
+        ),
+    }
+
+    def test_overflow_msg_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
+
 class TestDivOverflowT0036(RustBase):
     """T-0036: `MIN / -1` atrapa overflow como el espec (antes
     envolvia en silencio a `MIN`); `MIN % -1 = 0` cabe y se

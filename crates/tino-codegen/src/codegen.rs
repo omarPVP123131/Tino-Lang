@@ -187,6 +187,16 @@ struct Fail {
     label: String,
     str_label: String,
     msg_len: usize,
+    /// T-0035: fallo de overflow binario con operandos en runtime
+    /// (pila al saltar: [rsp] = b, [rsp+8] = a); piezas de texto
+    /// (etiqueta, largo) pre/medio/post.
+    ovf: Option<OvfFail>,
+}
+
+struct OvfFail {
+    pre: (String, usize),
+    mid: (String, usize),
+    post: (String, usize),
 }
 
 struct Asm {
@@ -531,6 +541,14 @@ impl Asm {
         self.b.extend(&[0x49, 0xC7, 0xC0]);
         self.b.extend(&v.to_le_bytes());
     }
+    /// write(2, etiqueta, len): pieza de un mensaje de error.
+    fn write_stderr(&mut self, label: &str, len: usize) {
+        self.mov_rsi_label(label);
+        self.mov_edx(len as i32);
+        self.mov_edi(2);
+        self.mov_eax(1);
+        self.syscall();
+    }
     fn syscall(&mut self) {
         self.b.extend(&[0x0F, 0x05]);
     }
@@ -664,6 +682,27 @@ impl Asm {
             label: label.clone(),
             str_label,
             msg_len: bytes.len(),
+            ovf: None,
+        });
+        label
+    }
+    /// T-0035: fallo de overflow cuyo mensaje formatea los
+    /// operandos (a en [rsp+8], b en [rsp]) en runtime, como el
+    /// espec. Sin `?` para operandos no constantes.
+    fn new_fail_ovf(&mut self, op: &str, size_name: &str, line: usize) -> String {
+        let label = self.label();
+        let pre_b = b"error: overflow: ".to_vec();
+        let mid_b = format!(" {op} ").into_bytes();
+        let post_b =
+            format!(" does not fit {size_name} (line {line})\n").into_bytes();
+        let pre = (self.str_blob(pre_b.clone()), pre_b.len());
+        let mid = (self.str_blob(mid_b.clone()), mid_b.len());
+        let post = (self.str_blob(post_b.clone()), post_b.len());
+        self.fails.push(Fail {
+            label: label.clone(),
+            str_label: String::new(),
+            msg_len: 0,
+            ovf: Some(OvfFail { pre, mid, post }),
         });
         label
     }
@@ -3196,11 +3235,24 @@ pub fn compile(
     let fails = std::mem::take(&mut a.fails);
     for f in fails {
         a.mark(&f.label);
-        a.mov_rsi_label(&f.str_label);
-        a.mov_edx(f.msg_len as i32);
-        a.mov_edi(2);
-        a.mov_eax(1);
-        a.syscall();
+        if let Some(ov) = &f.ovf {
+            // T-0035: "error: overflow: " + a + " op " + b +
+            // " does not fit ..." en stderr; a/b salen de la pila
+            // ([rsp] = b, [rsp+8] = a, empujados en el binop).
+            a.write_stderr(&ov.pre.0, ov.pre.1);
+            a.b.extend(&[0x48, 0x8B, 0x7C, 0x24, 0x08]); // mov rdi, [rsp+8] (a)
+            a.call("q_int_err");
+            a.write_stderr(&ov.mid.0, ov.mid.1);
+            a.b.extend(&[0x48, 0x8B, 0x3C, 0x24]); // mov rdi, [rsp] (b)
+            a.call("q_int_err");
+            a.write_stderr(&ov.post.0, ov.post.1);
+        } else {
+            a.mov_rsi_label(&f.str_label);
+            a.mov_edx(f.msg_len as i32);
+            a.mov_edi(2);
+            a.mov_eax(1);
+            a.syscall();
+        }
         a.mov_edi(1);
         a.mov_eax(60);
         a.syscall();
@@ -8863,6 +8915,20 @@ impl Asm {
                 } else {
                     None
                 };
+                // T-0035: si la guarda de tamaño va a fallar con
+                // mensaje en runtime (algun operando no constante),
+                // se apilan a (rax) y b (rcx) antes del op; el bloque
+                // de fallo los lee de la pila y el camino feliz los
+                // descarta en emit_size_guard. [rsp] = b, [rsp+8] = a.
+                {
+                    let sa0 = choose_size(&a.ty(), aliases);
+                    let sb0 = choose_size(&b.ty(), aliases);
+                    let runtime0 = !(sa0.0.max(sb0.0) == 64 && sa0.4 && sb0.4)
+                        && (const_eval(a).is_none() || const_eval(b).is_none());
+                    if runtime0 {
+                        self.b.extend(&[0x50, 0x51]); // push rax (a), push rcx (b)
+                    }
+                }
                 match op {
                     "+" => self.b.extend(&[0x48, 0x01, 0xC8]), // add
                     "-" => self.b.extend(&[0x48, 0x29, 0xC8]), // sub
@@ -9453,9 +9519,9 @@ impl Asm {
         let unsigned = sa.4 && sb.4;
         if bits == 64 {
             if !unsigned {
-                let msg = self.size_fail(e, a, b, aliases)?;
-                let fail = self.new_fail(&msg, ctx.upto);
+                let fail = self.ovf_fail(e, a, b, ctx, aliases)?;
                 self.jcc(0, &fail); // jo: desborde de la ALU
+                self.pop_ovf_operands(a, b, aliases);
             }
             // u64: el rango cubre todo patron de bits; limites evitados
             return Ok(());
@@ -9465,8 +9531,7 @@ impl Asm {
         } else {
             (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
         };
-        let msg = self.size_fail(e, a, b, aliases)?;
-        let fail = self.new_fail(&msg, ctx.upto);
+        let fail = self.ovf_fail(e, a, b, ctx, aliases)?;
         self.cmp_rax_imm(lo);
         if unsigned {
             self.jcc(2, &fail); // jb
@@ -9479,7 +9544,51 @@ impl Asm {
         } else {
             self.jcc(15, &fail); // jg
         }
+        self.pop_ovf_operands(a, b, aliases);
         Ok(())
+    }
+
+    /// T-0035: ¿el mensaje de overflow de este binop necesita
+    /// formateo en runtime? (la guarda no es u64 y algun operando
+    /// no es constante). Debe coincidir con el calculo de pushes
+    /// en `binop`.
+    fn ovf_runtime(&self, a: &Node, b: &Node, aliases: &Aliases) -> bool {
+        let sa = choose_size(&a.ty(), aliases);
+        let sb = choose_size(&b.ty(), aliases);
+        !(sa.0.max(sb.0) == 64 && sa.4 && sb.4)
+            && (const_eval(a).is_none() || const_eval(b).is_none())
+    }
+
+    /// Descarta las copias apiladas de a/b (camino sin overflow).
+    fn pop_ovf_operands(&mut self, a: &Node, b: &Node, aliases: &Aliases) {
+        if self.ovf_runtime(a, b, aliases) {
+            self.b.push(0x59); // pop rcx (copia de b)
+            self.b.extend(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8 (copia de a)
+        }
+    }
+
+    /// Etiqueta del fallo de overflow de un binop: runtime
+    /// (operandos formateados al fallar) si algun operando no es
+    /// constante; constante en caso contrario (exacto y barato).
+    fn ovf_fail(
+        &mut self,
+        e: &Node,
+        a: &Node,
+        b: &Node,
+        ctx: &mut Ctx,
+        aliases: &Aliases,
+    ) -> Result<String, StaticError> {
+        if self.ovf_runtime(a, b, aliases) {
+            let op = match &e.kind {
+                Kind::Bin { op, .. } => op.clone(),
+                _ => "+".into(),
+            };
+            let sn = self.int_size_name(a, b, aliases);
+            Ok(self.new_fail_ovf(&op, &sn, e.line))
+        } else {
+            let msg = self.size_fail(e, a, b, aliases)?;
+            Ok(self.new_fail(&msg, ctx.upto))
+        }
     }
 
     fn size_fail(
@@ -15250,6 +15359,41 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0x29, 0xF2]); // sub rdx, rsi
     a.mov_eax(1);
     a.mov_edi(1);
+    a.syscall();
+    a.b.push(0xC3); // ret
+
+    // q_int_err: como q_int pero a stderr (fd 2) y sin salto:
+    // operandos del mensaje de overflow de runtime (T-0035).
+    a.mark("q_int_err");
+    a.mov_rax_rdi();
+    a.mov_r8_imm(1);
+    a.test_rax();
+    let pos3 = a.label();
+    a.jcc(9, &pos3);
+    a.mov_r8_imm(0);
+    a.b.extend(&[0x48, 0xF7, 0xD8]); // neg rax
+    a.mark(&pos3);
+    a.lea_rbp(frame.buf_end, Reg::Rsi);
+    a.movabs_rcx_imm(10);
+    let loop3 = a.label();
+    a.mark(&loop3);
+    a.b.extend(&[0x48, 0x31, 0xD2]); // xor rdx, rdx
+    a.b.extend(&[0x48, 0xF7, 0xF1]); // div rcx
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x30]); // add rdx, '0'
+    a.b.extend(&[0x48, 0xFF, 0xCE]); // dec rsi
+    a.b.extend(&[0x88, 0x16]); // mov [rsi], dl
+    a.test_rax();
+    a.jcc(5, &loop3);
+    let no_sign3 = a.label();
+    a.b.extend(&[0x4D, 0x85, 0xC0]); // test r8, r8
+    a.jcc(5, &no_sign3);
+    a.b.extend(&[0x48, 0xFF, 0xCE]);
+    a.b.extend(&[0xC6, 0x06, 0x2D]); // mov byte [rsi], '-'
+    a.mark(&no_sign3);
+    a.lea_rbp(frame.buf_end, Reg::Rdx);
+    a.b.extend(&[0x48, 0x29, 0xF2]); // sub rdx, rsi
+    a.mov_eax(1);
+    a.mov_edi(2);
     a.syscall();
     a.b.push(0xC3); // ret
 
