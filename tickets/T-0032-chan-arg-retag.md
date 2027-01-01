@@ -1,6 +1,6 @@
 # T-0032 — Pasar un canal inferido a un parámetro `Chan(T)` con la cola incompatible segfaulta
 
-- Estado: abierto
+- Estado: cerrado
 - Prioridad: alta
 - Tipo: bug (crash) / paridad
 - RFC relacionado: RFC 0007 §2 (canales), T-0025
@@ -44,3 +44,35 @@ contra el elemento destino tambien cuando el tipo origen es
 declaracion y por argumento de llamada/spawn. Regresión: el caso
 de arriba con rc 1 y mensaje de ajuste, sin crash; y el caso sano
 (cola compatible) en paridad.
+
+## Resolución
+
+Cerrado. Causa raíz triple: (1) `includes(Chan(Any), Chan(T))`
+es `Yes` incondicional, asi que el checker no ponia guarda en
+declaraciones, argumentos, envios, `set`, retornos ni asignaciones
+con ese origen; (2) el fast-path de `emit_guard` aceptaba ese
+`Yes` sin caminar; (3) la caminata misma llamaba a `emit_fits_h`
+con pista `Any`, que discrimina por construccion ("pertenece"
+siempre) y dejaba pasar escalares contra destinos puntero, que
+luego reventaban al leer el heap por el payload.
+
+Correcciones: `chan_any_needs_guard` en el checker pone la
+guarda tambien en el caso `Yes` ciego (origen `Chan(Any)` hacia
+cualquier `Chan(_)`) en los siete sitios que la emiten por
+`Unknown`; el fast-path de `emit_guard` ya no basta con el
+`Yes` cuando el elemento origen es `Any`; y la caminata de la
+cola, para ese caso, corta por clase de puntero antes de entrar
+a `emit_fits_h` (un no-puntero nunca pertenece a un destino
+puntero; el tag de forma del valor se aparta en la pila porque
+el chequeo usa rcx de scratch) y fuerza la discriminacion por
+clase con una pista mezclada `Int|Text`.
+
+Resultado: retag con la cola incompatible = rc 1 con
+`value <channel> does not fit Chan(T)` y stdout vacio (nunca
+crash); retag con la cola compatible o vacia = paridad rc 0.
+El espec imprime el valor real en los incompatibles (es
+dinamico): queda como divergencia honesta documentada.
+Regresiones en `TestChannelInference`: tres casos PARITY
+(`canal_decl_compatible`, `canal_decl_vacio`, `canal_arg_vacio`)
+y `test_chan_any_retag_fit_runtime` (declaracion, argumento
+con escape, retorno, lista y float).

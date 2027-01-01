@@ -9504,7 +9504,11 @@ impl Asm {
         }
         let dst_t = resolve(g, aliases);
         if let (Some(se), Some(ge)) = (chan_elem(&src_t), chan_elem(&dst_t)) {
-            if subset3(&se, &ge, aliases) == Trit::Yes {
+            // T-0032: con elemento origen `Any` el `Yes` de
+            // `includes` no basta; la cola manda (caminata).
+            if subset3(&se, &ge, aliases) == Trit::Yes
+                && !matches!(resolve(&se, aliases), Ty::Any)
+            {
                 self.mov_r9_rax();
                 self.mov_rax_imm32(1);
                 return Ok(());
@@ -9573,7 +9577,51 @@ impl Asm {
             self.mark(&range_l);
             self.emit_range_tag_rcx();
             self.mark(&tag_done);
-            self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases)?;
+            if matches!(resolve(&se, aliases), Ty::Any) {
+                // T-0032: sin elemento origen concreto, un
+                // escalar encolado contra un destino puntero
+                // haria leer el heap por las ramas contenedor
+                // de emit_fits_h (segfault): corte por clase
+                // de puntero antes de entrar. El tag del valor
+                // (en rcx, que emit_fits_h espera) se aparta en
+                // la pila porque el chequeo usa rcx de scratch.
+                // Destino escalar: la pista mezclada `Int|Text`
+                // fuerza la discriminacion por clase (erased_mix)
+                // en lugar del "pertenece" por construccion.
+                let ge_r = resolve(&ge, aliases);
+                let ge_ptr = matches!(
+                    &ge_r,
+                    Ty::Base(b) if matches!(b.as_str(), "Text" | "Bytes")
+                ) || matches!(
+                    &ge_r,
+                    Ty::List(..) | Ty::Map(..) | Ty::Struct(..)
+                        | Ty::Chan(..) | Ty::Shared(..)
+                        | Ty::Permit(..) | Ty::Func(..)
+                );
+                if ge_ptr {
+                    let ptr_l = self.label();
+                    let notptr_l = self.label();
+                    let cont_l = self.label();
+                    self.push_reg(Reg::Rcx); // tag del valor
+                    emit_ptr_class_jump(self, &ptr_l, &notptr_l, false);
+                    self.mark(&ptr_l);
+                    self.pop_reg(Reg::Rcx);
+                    self.jmp(&cont_l);
+                    self.mark(&notptr_l);
+                    self.pop_reg(Reg::Rcx);
+                    self.jmp(&false_l);
+                    self.mark(&cont_l);
+                }
+                let mix_hint = Ty::union(
+                    Ty::Base("Int".to_string()),
+                    Ty::Base("Text".to_string()),
+                );
+                self.emit_fits_h(
+                    Reg::Rax, &ge, Some(&mix_hint), Some(&se),
+                    frame, ctx, aliases)?;
+            } else {
+                self.emit_fits_h(Reg::Rax, &ge, Some(&se), Some(&se), frame, ctx, aliases)?;
+            }
             self.test_rax();
             self.jcc(4, &false_l); // je: no pertenece
             self.load_mem(Reg::Rax, Reg::Rsp, 0);

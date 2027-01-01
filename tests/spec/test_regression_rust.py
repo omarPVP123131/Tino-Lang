@@ -796,6 +796,31 @@ class TestChannelInference(RustBase):
             "    print(recv(c))\n"
             "    print(recv(c))\n"
         ),
+        # T-0032: reetiquetado de un canal inferido a `Chan(T)`
+        # con la cola compatible o vacia: paridad (la guarda
+        # camina la cola y acepta).
+        "canal_decl_compatible": (
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    send(c, \"a\")\n"
+            "    d: Chan(Text) = c\n"
+            "    print(recv(d))\n"
+        ),
+        "canal_decl_vacio": (
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    d: Chan(Text) = c\n"
+            "    send(d, \"a\")\n"
+            "    print(recv(d))\n"
+        ),
+        "canal_arg_vacio": (
+            "emisor(c: Chan(Text)): none\n"
+            "    send(c, \"a\")\n"
+            "    print(recv(c))\n"
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    emisor(c)\n"
+        ),
         "canal_via_spawn": (
             "emisor(c: Chan(Int)): none\n"
             "    send(c, 3)\n"
@@ -965,6 +990,69 @@ class TestChannelInference(RustBase):
                     {"main.tino": main, "lib.tino": lib})
                 self.assertEqual(tuple_c, tuple_s)
                 self.assertEqual(tuple_s[0], 0)
+
+
+    def test_chan_any_retag_fit_runtime(self):
+        # T-0032: un canal inferido (`Chan(Any)`) reetiquetado a
+        # `Chan(T)` por declaracion, argumento o retorno, con la
+        # cola de otra clase, NO debe segfaultar: la guarda
+        # camina la cola y falla rc 1 con el mensaje de ajuste
+        # antes de que nadie toque el payload. El espec, por
+        # dinamico, imprime el valor real (rc 0): divergencia
+        # honesta documentada, nunca crash ni salida falsa.
+        cases = {
+            "decl_entero_a_texto": (
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    send(c, 5)\n"
+                "    d: Chan(Text) = c\n"
+                "    print(recv(d))\n"
+            ),
+            "arg_con_escape": (
+                "emisor(c: Chan(Text)): none\n"
+                "    print(recv(c))\n"
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    y = c\n"
+                "    send(y, 5)\n"
+                "    emisor(c)\n"
+            ),
+            "retorno_entero_a_texto": (
+                "fabrica(): Chan(Text)\n"
+                "    c = channel(1)\n"
+                "    send(c, 5)\n"
+                "    y = c\n"
+                "    return c\n"
+                "main(): none\n"
+                "    d = fabrica()\n"
+                "    print(recv(d))\n"
+            ),
+            "decl_entero_a_lista": (
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    send(c, 5)\n"
+                "    d: Chan([Int]) = c\n"
+                "    print(recv(d))\n"
+            ),
+            "decl_float_a_texto": (
+                "main(): none\n"
+                "    c = channel(1)\n"
+                "    send(c, 1.5)\n"
+                "    d: Chan(Text) = c\n"
+                "    print(recv(d))\n"
+            ),
+        }
+        for name, text in cases.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 0, err)
+                rc_c, out_c, err_c = run([exe])
+                self.assertEqual(rc_c, 1, err_c)
+                self.assertEqual(out_c, "")
+                self.assertIn("does not fit Chan(", err_c)
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 0)
 
 
 class TestNestedEachT0031(RustBase):

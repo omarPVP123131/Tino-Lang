@@ -1763,7 +1763,13 @@ impl<'a> Checker<'a> {
                 Trit::Unknown => {
                     a.guard.replace(Some(want.clone()));
                 }
-                Trit::Yes => {}
+                Trit::Yes => {
+                    // T-0032: Chan(Any) -> Chan(T) es Yes
+                    // ciego; la cola manda.
+                    if chan_any_needs_guard(&ta, want, self.aliases) {
+                        a.guard.replace(Some(want.clone()));
+                    }
+                }
             }
             // T-0033: canal inferido pasado directo a un
             // parametro `Chan(T)` declarado de una funcion
@@ -1981,7 +1987,11 @@ impl<'a> Checker<'a> {
                     Trit::Unknown => {
                         args[1].guard.replace(Some(elem));
                     }
-                    Trit::Yes => {}
+                    Trit::Yes => {
+                        if chan_any_needs_guard(&tv, &elem, self.aliases) {
+                            args[1].guard.replace(Some(elem.clone()));
+                        }
+                    }
                 }
                 Ok(Ty::None_)
             }
@@ -2063,7 +2073,11 @@ impl<'a> Checker<'a> {
                     Trit::Unknown => {
                         args[1].guard.replace(Some(elem));
                     }
-                    Trit::Yes => {}
+                    Trit::Yes => {
+                        if chan_any_needs_guard(&tv, &elem, self.aliases) {
+                            args[1].guard.replace(Some(elem.clone()));
+                        }
+                    }
                 }
                 Ok(Ty::None_)
             }
@@ -2295,7 +2309,15 @@ impl<'a> Checker<'a> {
                                 node.guard.replace(Some(want));
                             }
                         }
-                        Trit::Yes => {}
+                        Trit::Yes => {
+                            if chan_any_needs_guard(
+                                &ret_ty, &want, self.aliases)
+                            {
+                                if let Some(node) = block_value_node(body) {
+                                    node.guard.replace(Some(want));
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(Ty::None_)
@@ -2642,7 +2664,13 @@ impl<'a> Checker<'a> {
                         node.guard.replace(Some(want));
                     }
                 }
-                Trit::Yes => {}
+                Trit::Yes => {
+                    if chan_any_needs_guard(&ret_ty, &want, self.aliases) {
+                        if let Some(node) = block_value_node(body) {
+                            node.guard.replace(Some(want));
+                        }
+                    }
+                }
             }
         }
         // RFC 0005: obligación de ensures al retorno implícito
@@ -3001,7 +3029,11 @@ impl<'a> Checker<'a> {
                     Trit::Unknown => {
                         init.guard.replace(Some(ty.clone()));
                     }
-                    Trit::Yes => {}
+                    Trit::Yes => {
+                        if chan_any_needs_guard(&ti, ty, self.aliases) {
+                            init.guard.replace(Some(ty.clone()));
+                        }
+                    }
                 }
                 if env.in_current_block(name) {
                     let mut err = StaticError::new(
@@ -3094,7 +3126,13 @@ impl<'a> Checker<'a> {
                         Trit::Unknown => {
                             init.guard.replace(Some(want.clone()));
                         }
-                        Trit::Yes => {}
+                        Trit::Yes => {
+                            if chan_any_needs_guard(
+                                &ti, &want, self.aliases)
+                            {
+                                init.guard.replace(Some(want.clone()));
+                            }
+                        }
                     }
                     if path.is_empty() {
                         let ctx = self.ctx();
@@ -3366,7 +3404,11 @@ impl<'a> Checker<'a> {
                     Trit::Unknown => {
                         e.guard.replace(Some(want.clone()));
                     }
-                    Trit::Yes => {}
+                    Trit::Yes => {
+                        if chan_any_needs_guard(&te, &want, self.aliases) {
+                            e.guard.replace(Some(want.clone()));
+                        }
+                    }
                 }
                 self.retype_to(e, &want);
                 // RFC 0005: obligacion de ensures en este retorno
@@ -4611,6 +4653,16 @@ pub struct Checked {
     pub atom_ids: HashMap<String, i64>,
     /// el usuario definio su propio 'print' (no usar el builtin)
     pub user_print: bool,
+}
+
+/// T-0032: `includes(Chan(Any), Chan(T))` es `Yes`
+/// incondicional, pero la cola de un canal `Any` puede traer
+/// payloads de otra clase: un destino `Chan(T)` debe caminar
+/// la cola (`emit_guard`) en vez de fiarse del `Yes`. Verdadero
+/// cuando el origen es `Chan(Any)` y el destino algun `Chan(_)`.
+fn chan_any_needs_guard(ta: &Ty, want: &Ty, aliases: &Aliases) -> bool {
+    matches!(resolve(ta, aliases), Ty::Chan(el, ..) if matches!(resolve(&el, aliases), Ty::Any))
+        && matches!(resolve(want, aliases), Ty::Chan(..))
 }
 
 /// ¿El nombre `name` se usa en `stmts` fuera de la posición
