@@ -380,6 +380,20 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    /// Como err_here pero subrayado de 1 caracter (los errores
+    /// "expected end of line after ..." del espec fijan largo 1).
+    fn err_here1(&self, msg: &str, t: &Token) -> StaticError {
+        StaticError {
+            file: None,
+            msg: msg.to_string(),
+            line: t.line,
+            col: t.col,
+            length: 1,
+            note: None,
+            help: None,
+        }
+    }
+
     fn err_here(&self, msg: &str, t: &Token) -> StaticError {
         StaticError {
             file: None,
@@ -491,12 +505,12 @@ impl<'a> Parser<'a> {
         }
         let t = self.next();
         if !matches!(t.t, Tok::Nl) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 "expected end of line after function header", &t));
         }
         let ind = self.next();
         if !matches!(ind.t, Tok::Indent) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 "expected an indented block after function header", &ind));
         }
         // RFC 0005: clausulas requires/ensures pegadas a la cabecera
@@ -517,7 +531,7 @@ impl<'a> Parser<'a> {
             }
             let nt = self.next();
             if !matches!(nt.t, Tok::Nl) {
-                return Err(self.err_here(
+                return Err(self.err_here1(
                     &format!("expected end of line after '{kwname}'"), &nt));
             }
         }
@@ -624,12 +638,12 @@ impl<'a> Parser<'a> {
     fn expect_body(&mut self, header: &str) -> Result<Vec<Node>, StaticError> {
         let t = self.next();
         if !matches!(t.t, Tok::Nl) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 &format!("expected end of line after '{header}'"), &t));
         }
         let ind = self.next();
         if !matches!(ind.t, Tok::Indent) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 &format!("expected an indented block after '{header}'"),
                 &ind));
         }
@@ -876,11 +890,11 @@ impl<'a> Parser<'a> {
         let cond = self.parse_expr()?;
         let t = self.next();
         if !matches!(t.t, Tok::Nl) {
-            return Err(self.err_here("expected end of line after 'if'", &t));
+            return Err(self.err_here1("expected end of line after 'if'", &t));
         }
         let ind = self.next();
         if !matches!(ind.t, Tok::Indent) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 "expected an indented block under 'if'", &ind));
         }
         let then = self.parse_block()?;
@@ -889,12 +903,12 @@ impl<'a> Parser<'a> {
             self.next();
             let t2 = self.next();
             if !matches!(t2.t, Tok::Nl) {
-                return Err(self.err_here(
+                return Err(self.err_here1(
                     "expected end of line after 'else'", &t2));
             }
             let ind2 = self.next();
             if !matches!(ind2.t, Tok::Indent) {
-                return Err(self.err_here(
+                return Err(self.err_here1(
                     "expected an indented block under 'else'", &ind2));
             }
             els = Some(self.parse_block()?);
@@ -967,12 +981,12 @@ impl<'a> Parser<'a> {
         let scrut = self.parse_expr()?;
         let body_t = self.next();
         if !matches!(body_t.t, Tok::Nl) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 "expected end of line after 'cases'", &body_t));
         }
         let ind = self.next();
         if !matches!(ind.t, Tok::Indent) {
-            return Err(self.err_here(
+            return Err(self.err_here1(
                 "expected an indented block under 'cases'", &ind));
         }
         let mut arms: Vec<CaseArm> = Vec::new();
@@ -986,12 +1000,12 @@ impl<'a> Parser<'a> {
                 self.next();
                 let t_o = self.next();
                 if !matches!(t_o.t, Tok::Nl) {
-                    return Err(self.err_here(
+                    return Err(self.err_here1(
                         "expected end of line after 'other'", &t_o));
                 }
                 let ind_o = self.next();
                 if !matches!(ind_o.t, Tok::Indent) {
-                    return Err(self.err_here(
+                    return Err(self.err_here1(
                         "expected an indented block under 'other'", &ind_o));
                 }
                 other = Some(self.parse_block()?);
@@ -1002,7 +1016,7 @@ impl<'a> Parser<'a> {
             self.expect_end()?;
             let pind = self.next();
             if !matches!(pind.t, Tok::Indent) {
-                return Err(self.err_here(
+                return Err(self.err_here1(
                     "expected an indented block under the case", &pind));
             }
             let ablock = self.parse_block()?;

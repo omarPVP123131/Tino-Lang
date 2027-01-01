@@ -763,6 +763,11 @@ pub struct Frame {
     clos: i32,
     lp1: i32,
     lp2: i32,
+    /// T-0038: scrutinee de `cases`. Slot dedicado: `lp1` es el
+    /// cursor de `each` y compartirlo segfaultaba con `cases`
+    /// dentro del bucle (incluso con `skip`, que salta el
+    /// epilogo de restauracion del cursor).
+    lp3: i32,
     frame: i32,
     /// nombre del constructor que construyo el valor vigente de
     /// cada slot (la identidad nominal del espec sigue al
@@ -814,6 +819,12 @@ struct Binder {
     var_tys: HashMap<i32, Ty>,
     cap_tys: HashMap<usize, Ty>,
     aliases: Aliases,
+    /// T-0038: mientras se liga el init de una asignacion que
+    /// declara (`f = (n)... f(n-1)...`), el (nombre, slot) recien
+    /// asignado; la captura de ese nombre en el fnlit directo se
+    /// marca fuente (2, slot) = autocaptura a parchear tras guardar
+    /// (espejo de `_fill_caps` del espec).
+    pending_self: Option<(String, i32)>,
 }
 
 impl Binder {
@@ -831,6 +842,7 @@ impl Binder {
             var_tys: HashMap::new(),
             cap_tys: HashMap::new(),
             aliases,
+            pending_self: None,
         }
     }
     fn alloc(&mut self, name: &str) -> Binding {
@@ -896,7 +908,7 @@ impl Binder {
     fn finish(&mut self, _buf: i32) -> Frame {
         let frame = (self.n + 15) & !15;
         // layout desde rbp: buf[-8..-72] clos -80 pred -88 lp1 -96 lp2 -104
-        // cand_tag -112 pred_tag -120; locales desde -136
+        // cand_tag -112 pred_tag -120 lp3 -128; locales desde -136
         Frame {
             pred: -88,
             pred_tag: -120,
@@ -905,6 +917,7 @@ impl Binder {
             clos: -80,
             lp1: -96,
             lp2: -104,
+            lp3: -128,
             frame,
             ctor_names: std::mem::take(&mut self.ctor_names),
             forms: std::mem::take(&mut self.forms),
@@ -3173,6 +3186,23 @@ pub fn compile(
             .ok_or_else(|| internal("marco de fnlit sin asignar"))?;
         a.mark(&format!("fn_{:x}", *ptr as usize));
         prologue(&mut a, frame.frame);
+        // T-0038: snapshot por llamada (espejo de `scope =
+        // dict(fd.caps)` del espec): las capturas viven en una
+        // copia superficial del objeto cierre; reasignar una
+        // captura muta la copia de esta llamada y no persiste,
+        // mientras los agregados capturados quedan compartidos
+        // (la mutacion por camino si persiste, como en el espec).
+        // heap_alloc preserva r10 y rbx.
+        if frame.ncap > 0 {
+            heap_alloc(&mut a, (8 + 16 * frame.ncap) as i64);
+            a.mov_rr(Reg::Rcx, Reg::Rax); // rcx = copia nueva
+            for i in 0..(2 * frame.ncap + 1) {
+                let off = 8 * i as i32;
+                a.load_mem(Reg::Rax, Reg::R10, off);
+                a.store_mem(Reg::Rcx, Reg::Rax, off);
+            }
+            a.mov_rr(Reg::R10, Reg::Rcx); // r10 = copia
+        }
         // el cierre llega en r10 (convencion de llamada): se guarda en
         // el slot fijo del marco para las lecturas de capturas
         a.store_rbp(frame.clos, Reg::R10);
@@ -3915,13 +3945,28 @@ fn bind_stmt(st: &Node, b: &mut Binder) {
             }
         }
         Kind::Assign { name, path, init } => {
-            bind_expr(init, b);
             // `y = expr` sin declaracion previa declara (Assign sin
-            // camino): si el valor es Real lleva tag como VarDecl
-            let declares = path.is_empty() && b.lookup(name).is_none();
+            // camino): si el valor es Real lleva tag como VarDecl.
+            // T-0038: declarando con fnlit directo, el nombre se liga
+            // ANTES de ligar el init (espejo del pre-registro del
+            // checker del espec): la autocaptura resuelve a este slot
+            // y el fnlit la marca (2, slot) para parchear al guardar.
+            let declares =
+                path.is_empty() && b.lookup(name).is_none();
+            let prealloc = declares
+                && matches!(init.kind, Kind::Fnlit { .. });
+            if prealloc {
+                if let Binding::Slot(off) = b.alloc(name) {
+                    b.pending_self = Some((name.clone(), off));
+                }
+            }
+            bind_expr(init, b);
+            b.pending_self = None;
             let eff_init = binder_eff_ty(init, b);
             if declares {
-                b.alloc(name);
+                if !prealloc {
+                    b.alloc(name);
+                }
                 if tag_candidate(&eff_init, &b.aliases) {
                     if let Some(Binding::Slot(off)) = b.lookup(name) {
                         let tag_binding =
@@ -4122,7 +4167,19 @@ fn bind_expr(e: &Node, b: &mut Binder) {
             for c in &caps {
                 match b.lookup(c) {
                     Some(Binding::Slot(off)) => {
-                        srcs.push((0, off));
+                        // T-0038: fuente 2 = autocaptura (el nombre se
+                        // esta declarando con este mismo literal): al
+                        // crear el cierre vale 0 y el Assign la
+                        // parchea con el puntero del propio objeto.
+                        let kind = if matches!(
+                            &b.pending_self,
+                            Some((nm, po)) if nm == c && *po == off
+                        ) {
+                            2
+                        } else {
+                            0
+                        };
+                        srcs.push((kind, off));
                         tags.push((
                             b.tag_slots.get(&off).copied().unwrap_or(0),
                             0,
@@ -5991,7 +6048,21 @@ impl Asm {
                     e.cap_tag.borrow().clone().unwrap_or_default();
                 let ncap = caps.len();
                 for (i, (kind, v)) in srcs.iter().enumerate() {
-                    if *kind == 0 {
+                    if *kind == 2 {
+                        // T-0038: autocaptura; el slot aun no guarda
+                        // el cierre. Vale 0 aqui y el Assign que
+                        // declara lo parchea tras guardar (espejo de
+                        // `_fill_caps` del espec).
+                        self.mov_rax_imm32(0);
+                    } else if *kind == 0 {
+                        if *v == 0 {
+                            // sin enlace: cargar [rbp+0] era garbage
+                            // (SIGSEGV); rc 2 honesto, nunca crash
+                            return Err(unsupported(
+                                e,
+                                "a captured name without a binding is not compiled yet",
+                            ));
+                        }
                         self.load_rbp(*v, Reg::Rax);
                     } else {
                         self.load_rbp(frame.clos, Reg::Rax);
@@ -7095,6 +7166,23 @@ impl Asm {
                         return Err(internal("slot de asignacion sin asignar"));
                     }
                     self.store_rbp(off, Reg::Rax);
+                    // T-0038: autocaptura (`_fill_caps` del espec):
+                    // el cierre recien guardado se parchea a si
+                    // mismo en las capturas fuente 2. rax aun es el
+                    // puntero del objeto.
+                    if matches!(init.kind, Kind::Fnlit { .. }) {
+                        let srcs = init
+                            .cap_src
+                            .borrow()
+                            .clone()
+                            .unwrap_or_default();
+                        for (i, (kind, _v)) in srcs.iter().enumerate() {
+                            if *kind == 2 {
+                                let coff = 8 + 8 * i as i32;
+                                self.store_mem(Reg::Rax, Reg::Rax, coff);
+                            }
+                        }
+                    }
                     if let Some(toff) = frame.tag_slots.get(&off).copied() {
                         self.emit_tag_for(init, frame, aliases);
                         self.store_rbp(toff, Reg::Rcx);
@@ -7576,7 +7664,8 @@ impl Asm {
             Kind::Cases { scrut, arms, other } => {
                 self.emit(scrut, frame, ctx, aliases)?;
                 self.pop_rax();
-                self.store_rbp(frame.lp1, Reg::Rax);
+                // T-0038: slot dedicado (lp3), no el cursor de `each`
+                self.store_rbp(frame.lp3, Reg::Rax);
                 let l_end = self.label();
                 let mut arm_labels: Vec<(String, &tino_syntax::parser::CaseArm)> =
                     Vec::new();
@@ -7585,7 +7674,7 @@ impl Asm {
                 }
                 let ss = eq_shape_var(scrut, frame, aliases);
                 for (lbl, arm) in arm_labels.iter() {
-                    self.load_rbp(frame.lp1, Reg::Rax);
+                    self.load_rbp(frame.lp3, Reg::Rax);
                     let pv = match &arm.pat.kind {
                         Kind::Lit(Lit::Int(v)) => Some(PatVal::Int(*v)),
                         Kind::Lit(Lit::Float(f)) => Some(PatVal::Real(*f)),
@@ -7694,7 +7783,7 @@ impl Asm {
                                 )?;
                                 self.test_rax();
                                 self.jcc(5, lbl); // jne: igual
-                                self.load_rbp(frame.lp1, Reg::Rax);
+                                self.load_rbp(frame.lp3, Reg::Rax);
                                 self.movabs_rcx_imm(
                                     (*v as f64).to_bits() as i64,
                                 );

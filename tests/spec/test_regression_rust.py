@@ -1238,6 +1238,251 @@ class TestCasesDispatchT0037(RustBase):
                 self.assertEqual(rc_s, 0)
 
 
+class TestAudit14T0038(RustBase):
+    """T-0038 (auditoria audit14): `cases` dentro de `each`
+    segfaultaba (el scrutinee compartia `lp1` con el cursor del
+    bucle; ahora slot dedicado `lp3`); la clausura recursiva por
+    autocaptura segfaultaba (captura sin enlace cargaba [rbp+0];
+    espejo de `_fill_caps`: se liga antes y se parchea al guardar);
+    la mutacion de una captura persistia entre llamadas (snapshot
+    por llamada: copia superficial del objeto cierre al entrar,
+    como `dict(fd.caps)` del espec; la mutacion por camino de un
+    agregado capturado si persiste, como en el espec). De paso:
+    el error de fnlit multilinea subraya 1 caracter como el espec
+    y la compuerta de imprimir `Any` no aparece en cascada junto
+    a errores genuinos del checker."""
+
+    PARITY = {
+        "skip_en_cases": (
+            "main(): none\n"
+            "    each v in [1, 2, 3]\n"
+            "        cases v\n"
+            "            2\n"
+            "                skip\n"
+            "            other\n"
+            "                print(v)\n"
+        ),
+        "stop_en_cases_en_each": (
+            "main(): none\n"
+            "    each v in [1, 2, 3, 4]\n"
+            "        cases v\n"
+            "            3\n"
+            "                stop\n"
+            "            other\n"
+            "                print(v)\n"
+            "    print(\"done\")\n"
+        ),
+        "each_en_cases_anidado": (
+            "main(): none\n"
+            "    x = 2\n"
+            "    cases x\n"
+            "        2\n"
+            "            each v in [10, 20, 30]\n"
+            "                cases v\n"
+            "                    20\n"
+            "                        skip\n"
+            "                    other\n"
+            "                        print(v)\n"
+            "        other\n"
+            "            print(0)\n"
+        ),
+        "cases_en_each_real": (
+            "main(): none\n"
+            "    each v in [1.5, 2.0, 3.5]\n"
+            "        cases v\n"
+            "            2.0\n"
+            "                print(\"two\")\n"
+            "            other\n"
+            "                print(v)\n"
+        ),
+        "clausura_recursiva": (
+            "main(): none\n"
+            "    f = (n: Int): Int\n"
+            "        if n <= 1\n"
+            "            return 1\n"
+            "        return n * f(n - 1)\n"
+            "    print(f(15))\n"
+            "    print(f(5))\n"
+        ),
+        "autocaptura_reasignada_captura_la_anterior": (
+            "main(): none\n"
+            "    f = (n: Int): Int\n"
+            "        return 1000 + n\n"
+            "    f = (n: Int): Int\n"
+            "        if n <= 1\n"
+            "            return 1\n"
+            "        return n * f(n - 1)\n"
+            "    print(f(3))\n"
+        ),
+        "recursiva_en_lista": (
+            "main(): none\n"
+            "    f = (n: Int): Int\n"
+            "        if n <= 1\n"
+            "            return 1\n"
+            "        return n * f(n - 1)\n"
+            "    fs = [f]\n"
+            "    print(fs[0](5))\n"
+            "    g = fs[0]\n"
+            "    print(g(4))\n"
+        ),
+        "captura_mutacion_no_persiste": (
+            "main(): none\n"
+            "    n = 0\n"
+            "    inc = (): Int\n"
+            "        n = n + 1\n"
+            "        return n\n"
+            "    print(inc())\n"
+            "    print(n)\n"
+            "    n = 100\n"
+            "    print(inc())\n"
+        ),
+        "captura_mutacion_via_otra_clausura": (
+            "main(): none\n"
+            "    n = 0\n"
+            "    g = (): Int\n"
+            "        n = n + 1\n"
+            "        return n\n"
+            "    h = (): Int\n"
+            "        return g()\n"
+            "    print(h())\n"
+            "    print(h())\n"
+            "    print(g())\n"
+        ),
+        "captura_camino_si_persiste": (
+            "main(): none\n"
+            "    xs = [1, 2]\n"
+            "    g = (): Int\n"
+            "        xs[0] = xs[0] + 10\n"
+            "        return xs[0]\n"
+            "    print(g())\n"
+            "    print(g())\n"
+            "    print(xs[0])\n"
+        ),
+        "captura_real_mutada": (
+            "main(): none\n"
+            "    x = 2.5\n"
+            "    g = (): Real\n"
+            "        x = 3\n"
+            "        return x\n"
+            "    print(g())\n"
+            "    print(g())\n"
+            "    print(x)\n"
+        ),
+        "captura_real_forma_entera": (
+            "main(): none\n"
+            "    x: Real = 2.0\n"
+            "    g = (): Bool\n"
+            "        x = 7\n"
+            "        return x == 7.0\n"
+            "    print(g())\n"
+            "    print(g())\n"
+            "    print(x)\n"
+        ),
+        "recursiva_con_captura_mutada": (
+            "main(): none\n"
+            "    n = 0\n"
+            "    f = (k: Int): Int\n"
+            "        n = n + 1\n"
+            "        if k <= 0\n"
+            "            return n\n"
+            "        return f(k - 1)\n"
+            "    print(f(3))\n"
+            "    print(f(3))\n"
+            "    print(n)\n"
+        ),
+        "anidada_dentro_de_recursiva": (
+            "main(): none\n"
+            "    base = 100\n"
+            "    f = (k: Int): Int\n"
+            "        g = (m: Int): Int\n"
+            "            return base + m + k\n"
+            "        if k <= 0\n"
+            "            return g(1)\n"
+            "        return f(k - 1) + g(2)\n"
+            "    print(f(2))\n"
+            "    print(f(0))\n"
+        ),
+        "mutacion_y_luego_interna": (
+            "main(): none\n"
+            "    n = 10\n"
+            "    g = (): Int\n"
+            "        n = n + 5\n"
+            "        h = (): Int\n"
+            "            return n\n"
+            "        return h()\n"
+            "    print(g())\n"
+            "    print(g())\n"
+            "    print(n)\n"
+        ),
+    }
+
+    REJECTED = {
+        "autocaptura_tipada_es_desconocida": (
+            "main(): none\n"
+            "    f: (Int): Int = (n: Int): Int\n"
+            "        if n <= 1\n"
+            "            return 1\n"
+            "        return n * f(n - 1)\n"
+            "    print(f(5))\n"
+        ),
+        "fnlit_multilinea_en_lista": (
+            "main(): none\n"
+            "    fs = [(x: Int): Int\n"
+            "        return x + 1, (x: Int): Int\n"
+            "        return x * 2]\n"
+            "    print(fs[0](10))\n"
+        ),
+        "spawn_forma_call_canal": (
+            "prod(c: Chan([Int])): none\n"
+            "    send(c, [1, 2])\n"
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    spawn(prod(c))\n"
+            "    print(recv(c))\n"
+        ),
+        "spawn_forma_call_clausura": (
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    f = (): none\n"
+            "        send(c, 42)\n"
+            "    spawn(f())\n"
+            "    print(recv(c))\n"
+        ),
+    }
+
+    def test_parity(self):
+        for name, text in self.PARITY.items():
+            with self.subTest(program=name):
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_s[0], 0)
+                self.assertEqual(tuple_c, tuple_s)
+
+    def _both_errors(self, files):
+        src, _exe, _cert, rc_c, err_c = self.compile(files)
+        rc_s, _out_s, err_s = run([sys.executable, SPEC, src])
+        return rc_c, err_c, rc_s, err_s
+
+    def test_rejected_same_as_spec(self):
+        for name, text in self.REJECTED.items():
+            with self.subTest(program=name):
+                rc_c, err_c, rc_s, err_s = self._both_errors(
+                    {"main.tino": text})
+                self.assertEqual((rc_c, rc_s), (2, 2))
+                self.assertEqual(err_c, err_s)
+
+    def test_any_print_gate_alone_still_honest(self):
+        """Sin errores genuinos, la compuerta sigue siendo el
+        rechazo honesto (el espec si imprime `Any`)."""
+        _src, exe, _cert, rc, err = self.compile({"main.tino":
+            "main(): none\n"
+            "    c = channel(1)\n"
+            "    print(recv(c))\n"}, name="prog_recv_any")
+        self.assertEqual(rc, 2, err)
+        self.assertFalse(os.path.exists(exe))
+        self.assertIn("cannot print a value of type Any", err)
+
+
 class TestChannelInference(RustBase):
     """Inferencia del elemento de canal desde los `send`
     (check_block2): un canal inferido `Chan(Any)` se refina a

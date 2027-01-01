@@ -8,9 +8,9 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **400 tests, 667 subtests** (sin warnings en los crates
+- Suite verde: **403 tests, 686 subtests** (sin warnings en los crates
   de Rust); corpus oracle 89/89.
-- Cerrados: T-0001 a T-0030 salvo T-0028. Abierto:
+- Cerrados: T-0001 a T-0038 salvo T-0028. Abierto:
   T-0028 (igualdad/impresión dinámica, residual honesto).
 
 ## Prioridad 0 — hecho (2026-12-21)
@@ -101,6 +101,18 @@ limitación declarada y el cambio de semántica numérica.
 - **T-0030** (cerrado en `23d5904`): la identidad nominal viaja en
   la palabra 0 del struct (id del constructor); la igualdad y la
   impresión nominal la siguen por cualquier flujo.
+- **T-0038** (cerrado): la auditoría audit14 (64 programas, tuplas
+  completas) dejó tres crashes/salidas falsas: `cases` dentro de
+  `each` segfaultaba (el scrutinee compartía `lp1` con el cursor;
+  ahora slot dedicado `lp3` = -128), la clausura recursiva por
+  autocaptura segfaultaba (captura sin enlace; espejo de
+  `_fill_caps`: se liga antes y se parchea al guardar) y la
+  mutación de una captura persistía entre llamadas (snapshot por
+  llamada con copia superficial del objeto cierre, como
+  `dict(fd.caps)` del espec). De paso: subrayado de 1 caracter en
+  los errores de fin de línea del parser y la compuerta de
+  imprimir `Any` ya no aparece en cascada junto a errores
+  genuinos. Audit14+15+16: 85/85 en paridad.
 
 ## Prioridad 3 — escribir el RFC 0009 (dirección)
 

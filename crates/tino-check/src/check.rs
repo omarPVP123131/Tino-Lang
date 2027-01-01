@@ -5068,6 +5068,17 @@ fn run_items(
         }
     }
 
+    // T-0038: la compuerta de imprimir `Any` es una limitacion del
+    // compilador (el espec imprime Any y no tiene ese error): si la
+    // corrida ya trae errores genuinos del checker, el error de la
+    // compuerta es ruido en cascada (p. ej. un `spawn` mal formado
+    // que impide refinar el canal de un `recv` posterior) y se retira;
+    // sola, queda como el rechazo honesto rc 2 de siempre.
+    const GATE: &str = "the compiler cannot print a value of type";
+    if statics.iter().any(|e| !e.msg.starts_with(GATE)) {
+        statics.retain(|e| !e.msg.starts_with(GATE));
+    }
+
     let user_print = items
         .iter()
         .any(|it| matches!(it, Item::Fundef { name, .. } if name == "print"));
