@@ -8,7 +8,7 @@ cerrarse (reglas en `tickets/README.md`).
 
 - Núcleo estabilizado: espec y compilado coinciden en tuple (rc, stdout,
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
-- Suite verde: **389 tests, 552 subtests** (sin warnings en los crates
+- Suite verde: **390 tests, 560 subtests** (sin warnings en los crates
   de Rust); corpus oracle 89/89.
 - Cerrados: T-0001 a T-0030 salvo T-0028. Abierto:
   T-0028 (igualdad/impresión dinámica, residual honesto).

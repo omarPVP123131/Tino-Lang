@@ -56,8 +56,30 @@ vale para la igualdad `Mix`, las guardas de forma y los mensajes
 de guarda.
 
 Quedan rc 2 honesto (sin salida falsa): uniones de dos ramas
-contenedoras de distinta clase (`[[1], ["a"]] == [[1], ["a"]]`,
-sin forma cerrable: un puntero a lista y uno a texto son
-indistinguibles por rango) e imprimir `Int | Bool` (el payload
+contenedoras de distinta clase (un puntero a lista y uno a texto
+son indistinguibles por rango) e imprimir `Int | Bool` (el payload
 1 y `true` son el mismo sin un tag de forma booleana). El ticket
-sigue abierto por ese residual.
+sigue abierto por ese residual. (Las de la misma clase cerraron
+por fusion; ver la nota 2027-01-01 al final.)
+
+## Nota 2027-01-01 (fusiones de listas y de mapas)
+
+Las uniones de dos ramas contenedoras de la **misma clase**
+cerraron por fusion de forma en `eq_shape`
+(`merged_list_eq_shape`, `merged_map_eq_shape`): mismo stride
+y componentes fusionados con forma cerrable dan una sola forma
+`List`/`Map`. Asi, `[["a": 1], ["a": "b"]] == [["a": 1],
+["a": "b"]]` es PARITY, igual que PN5 con listas. Quedan
+honestos los strides distintos (U1, presencia contra plano,
+`Real` pareado contra plano) y las uniones con dos clases
+puntero distintas (`Text` y lista: PN7/PN8), que exigen tag de
+clase en runtime.
+
+Nota vecina (canales): la aritmetica y los unarios sobre el
+`recv` de un canal **inferido** refinado volvieron a ser el
+error estatico del espec (`Any cannot be a value of ...`, rc 2
+en ambos). `check_block2` ahora solo descarta de la primera
+pasada los errores de la compuerta de imprimir `Any` (limitacion
+del compilador); los errores del espec sobre `Any` se conservan
+aunque la pasada refinada compile. Regresiones en
+`TestChannelInference::test_channel_any_arithmetic_static`.

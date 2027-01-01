@@ -10485,6 +10485,67 @@ fn merged_list_eq_shape(
     Some(EqShape::List(Box::new(elem), paired.unwrap_or(false)))
 }
 
+/// Union de mapas (analogo PN5): si todos los miembros son
+/// mapas con el mismo pareado de clave y valor (mismo stride),
+/// fusiona a una sola forma `Map` con clave y valor unificados.
+/// Ambos operandos son mapas en runtime (la union estatica lo
+/// garantiza) y el stride comun permite recorrer las entradas
+/// con la forma fusionada; strides distintos (U1) quedan Dyn.
+fn merged_map_eq_shape(
+    t: &Ty,
+    aliases: &Aliases,
+    depth: usize,
+) -> Option<EqShape> {
+    fn flatten(t: &Ty, aliases: &Aliases, out: &mut Vec<Ty>, d: usize) {
+        if d > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) => {
+                flatten(&a, aliases, out, d + 1);
+                flatten(&b, aliases, out, d + 1);
+            }
+            Ty::Where { base, .. } => flatten(&base, aliases, out, d + 1),
+            other => out.push(other),
+        }
+    }
+    let mut members = Vec::new();
+    flatten(t, aliases, &mut members, 0);
+    if members.is_empty() {
+        return None;
+    }
+    let mut key_tys: Vec<Ty> = Vec::new();
+    let mut val_tys: Vec<Ty> = Vec::new();
+    let mut flags: Option<(bool, bool)> = None;
+    for m in &members {
+        match m {
+            Ty::Map(k, v, ..) => {
+                let fl = (elem_paired(v, aliases), map_key_paired(k, aliases));
+                match flags {
+                    None => flags = Some(fl),
+                    Some(f) if f == fl => {}
+                    _ => return None,
+                }
+                key_tys.push((**k).clone());
+                val_tys.push((**v).clone());
+            }
+            _ => return None,
+        }
+    }
+    let fold_union = |tys: Vec<Ty>| -> Option<Ty> {
+        let mut it = tys.into_iter();
+        let first = it.next()?;
+        Some(it.fold(first, |a, b| Ty::union(a, b)))
+    };
+    let ks = eq_shape(&fold_union(key_tys)?, aliases, depth + 1);
+    let vs = eq_shape(&fold_union(val_tys)?, aliases, depth + 1);
+    if matches!(ks, EqShape::Dyn) || matches!(vs, EqShape::Dyn) {
+        return None;
+    }
+    let (vp, kp) = flags.unwrap_or((false, false));
+    Some(EqShape::Map(Box::new(ks), Box::new(vs), vp, kp))
+}
+
 fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
     if depth > 200 {
         return EqShape::Dyn;
@@ -10606,10 +10667,12 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                     EqShape::Mix(Box::new(scalar), Box::new(ptr))
                 }
             } else if matches!(resolve(t, aliases), Ty::Union(..)) {
-                // Union de listas heterogeneas (PN5): fusion a
-                // una forma List si los strides y el elemento
-                // fusionado tienen forma cerrable.
-                match merged_list_eq_shape(t, aliases, depth) {
+                // Union de listas heterogeneas (PN5) o de mapas
+                // del mismo stride: fusion a una sola forma si
+                // strides y componentes fusionados son cerrables.
+                match merged_list_eq_shape(t, aliases, depth)
+                    .or_else(|| merged_map_eq_shape(t, aliases, depth))
+                {
                     Some(m) => m,
                     None => EqShape::Dyn,
                 }

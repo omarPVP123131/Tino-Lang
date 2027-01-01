@@ -2717,9 +2717,20 @@ impl<'a> Checker<'a> {
             *self.chan_refine.borrow_mut() = saved_refine;
             match r2 {
                 Ok(ret2) if scratch.is_empty() => {
-                    // Refinado sano: se retiran los errores de
-                    // la compuerta `Any` de la primera pasada.
-                    statics.truncate(n_err);
+                    // Refinado sano: se retiran solo los errores
+                    // de la compuerta de imprimir `Any` (limitacion
+                    // del compilador que el refinado cura; el espec
+                    // si imprime `Any`). Los demas errores de la
+                    // primera pasada son del espec sobre `Any`
+                    // (aritmetica, unarios: rc 2 en ambos) y el
+                    // refinado no los vuelve validos: se conservan.
+                    let tail: Vec<StaticError> =
+                        statics.drain(n_err..).collect();
+                    statics.extend(tail.into_iter().filter(|e| {
+                        !e.msg.starts_with(
+                            "the compiler cannot print a value of type",
+                        )
+                    }));
                     Ok(ret2)
                 }
                 _ => {

@@ -609,6 +609,25 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    print([[true], [1]] == [[1], [true]])\n"
         ),
+        "mapas_heterogeneos_union": (
+            "main(): none\n"
+            "    print([[\"a\": 1], [\"a\": \"b\"]] == "
+            "[[\"a\": 1], [\"a\": \"b\"]])\n"
+        ),
+        "mapas_heterogeneos_union_falso": (
+            "main(): none\n"
+            "    print([[\"a\": 1], [\"a\": \"b\"]] == "
+            "[[\"a\": 1], [\"a\": \"c\"]])\n"
+            "    print([[\"a\": 1], [\"a\": \"b\"]] <> "
+            "[[\"a\": 1], [\"a\": \"b\"]])\n"
+        ),
+        "mapas_heterogeneos_union_vars": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1], [\"a\": \"b\"]]\n"
+            "    ys = [[\"a\": 1], [\"a\": \"b\"]]\n"
+            "    print(xs == ys)\n"
+            "    print(xs <> ys)\n"
+        ),
         "entero_grande_impresion": (
             "main(): none\n"
             "    xs = [10000000, \"a\"]\n"
@@ -768,6 +787,59 @@ class TestChannelInference(RustBase):
             "    print(recv(x))\n"
         ),
     }
+
+    # El espec rechaza en estatico la aritmetica y los unarios
+    # sobre un `recv` de canal inferido (`Any`): el refinado no
+    # los vuelve validos. Paridad estatica exacta (rc 2 y
+    # primera linea de error identicas).
+    STATIC = {
+        "aritmetica_recv": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    print(recv(x) + 1)\n"
+        ),
+        "aritmetica_recv_via_var": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    y = recv(x)\n"
+            "    print(y + 1)\n"
+        ),
+        "negativo_recv": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, 5)\n"
+            "    print(-recv(x))\n"
+        ),
+        "not_recv": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    send(x, true)\n"
+            "    print(not recv(x))\n"
+        ),
+        "ambos_recv_aritmetica": (
+            "main(): none\n"
+            "    x = channel(1)\n"
+            "    z = channel(1)\n"
+            "    send(x, 5)\n"
+            "    send(z, 6)\n"
+            "    print(recv(x) + recv(z))\n"
+        ),
+    }
+
+    def test_channel_any_arithmetic_static(self):
+        for name, text in self.STATIC.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err_c = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err_c)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, out_s, err_s = run([sys.executable, SPEC, src])
+                self.assertEqual(rc_s, 2)
+                self.assertEqual(out_s, "")
+                self.assertEqual(err_c.splitlines()[0],
+                                 err_s.splitlines()[0])
 
     def test_channel_inference_honest_rc2(self):
         for name, text in self.HONEST.items():
