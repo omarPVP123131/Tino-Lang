@@ -70,8 +70,13 @@ limitación declarada y el cambio de semántica numérica.
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 
-- **T-0028** (abierto): igualdad de uniones dinámicas sin forma
-  estática (`rc 2` honesto, sin salida falsa). Es el mismo hueco de
+- **T-0028** (abierto, residual honesto): igualdad de uniones
+  dinámicas sin forma estática (`rc 2` honesto, sin salida falsa).
+  Avance (`Mix`): escalar+puntero con una sola clase escalar ya
+  compara por clase en runtime, dentro y fuera de contenedores,
+  y los rangos de puntero quedaron acotados a rodata real y heap
+  asignado. Quedan las uniones de dos ramas contenedoras y la
+  impresión `Int | Bool`. Es el mismo hueco de
   fondo que la impresión de contenedores heterogéneos planos
   (`[Int | Bool]`, `[P | Text]`, mapas de firmas distintas): sin
   tags por elemento, dos clases son indistinguibles en crudo.

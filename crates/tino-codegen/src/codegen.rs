@@ -2294,7 +2294,7 @@ impl Asm {
         if matches!(sk, EqShape::Pres(_)) {
             self.load_mem(Reg::R9, Reg::Rsp, 32); // r9 = tag buscado
         }
-        self.emit_eq_shape(e, &sk, &sk)?;
+        self.emit_eq_shape(e, &sk, &sk, false)?;
         self.test_rax();
         self.jcc(5, &found_l); // jne: encontrada
         self.b.extend(&[0x48, 0xFF, 0x04, 0x24]); // inc qword [rsp]
@@ -2574,7 +2574,7 @@ fn emit_map_setter(
     if matches!(sk, EqShape::Pres(_)) && paired_k {
         a.load_mem(Reg::R9, Reg::Rsp, 48); // r9 = ktag nuevo
     }
-    let _ = a.emit_eq_shape(e, &sk, &sk);
+    let _ = a.emit_eq_shape(e, &sk, &sk, false);
     a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
     a.jcc(5, &found_l); // jne
     a.b.extend(&[0x48, 0xFF, 0x44, 0x24, 0x28]); // inc qword [rsp+40]
@@ -3336,6 +3336,10 @@ pub fn compile(
     // ---- rodata: booleanos
     a.rodata.push((".Strue".into(), b"true".to_vec()));
     a.rodata.push((".Sfalse".into(), b"false".to_vec()));
+    // cota inferior de datos legitimos del segmento RX: lo que
+    // este por debajo es codigo (un entero con esos bits no es
+    // un puntero, T-0028/HX5)
+    a.mark(".rodata_lo");
     for (name, bytes) in std::mem::take(&mut a.rodata) {
         a.mark(&name);
         a.b.extend(&bytes);
@@ -4207,7 +4211,26 @@ impl Asm {
                         "or with a none fallback (maps) is not compiled yet",
                     ));
                 }
+                let (sha, shb) = (
+                    eq_shape_var(a, frame, aliases),
+                    eq_shape_var(b, frame, aliases),
+                );
                 if (op == "==" || op == "<>")
+                    && (matches!(sha, EqShape::Mix(..))
+                        || matches!(shb, EqShape::Mix(..)))
+                {
+                    // Igualdad con union mixta o Int~Bool: la
+                    // comparacion por formas (T-0028) manda sobre
+                    // las rutas etiquetadas/escalares.
+                    self.emit(a, frame, ctx, aliases)?;
+                    self.emit(b, frame, ctx, aliases)?;
+                    self.pop_rcx(); // b
+                    self.pop_rax(); // a
+                    self.emit_eq_values(e, a, b, frame, aliases)?;
+                    if op == "<>" {
+                        self.b.extend(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+                    }
+                } else if (op == "==" || op == "<>")
                     && (is_real_or_none_ty(&a.ty(), aliases)
                         || is_real_or_none_ty(&b.ty(), aliases)
                         || paired_tag_read(a, frame, aliases)
@@ -7602,7 +7625,7 @@ impl Asm {
         } else if let Some((sa, sb)) =
             stripped_eq_shapes(a, b, frame, aliases)
         {
-            self.emit_eq_shape(e, &sa, &sb)?;
+            self.emit_eq_shape(e, &sa, &sb, true)?;
         } else {
             self.binop(e, op, a, b, frame, ctx, aliases)?;
         }
@@ -7807,6 +7830,106 @@ impl Asm {
         }
     }
 
+    /// Comparacion de formas mixtas escalar+puntero (T-0028):
+    /// clasifica los payloads por rango (la misma
+    /// discriminacion de la impresora mixta); clases distintas
+    /// nunca iguales; misma clase, comparacion con las formas
+    /// de esa clase. rax = a, rcx = b a la entrada y en las
+    /// subcomparaciones; la pila queda balanceada en todo
+    /// camino. Un lado pelon tiene clase fija: no se clasifica.
+    fn emit_eq_mix(
+        &mut self,
+        e: &Node,
+        sa: &EqShape,
+        sb: &EqShape,
+        top: bool,
+    ) -> Result<(), StaticError> {
+        let (sa_sc, sa_pt) = mix_parts(sa);
+        let (sb_sc, sb_pt) = mix_parts(sb);
+        let admit = |pt: &Option<EqShape>| {
+            matches!(pt, Some(EqShape::Struct(..)))
+        };
+        let done_l = self.label();
+        let a_sc = self.label();
+        let a_pt = self.label();
+        let b_sc_a = self.label(); // a escalar, b escalar
+        let b_pt_a = self.label(); // a escalar, b puntero
+        let b_sc_b = self.label(); // a puntero, b escalar
+        let b_pt_b = self.label(); // a puntero, b puntero
+        let both_sc = self.label();
+        let both_pt = self.label();
+        self.push_reg(Reg::Rcx); // b: [rsp]=b (rcx es scratch al clasificar)
+        if sa_sc.is_some() && sa_pt.is_some() {
+            emit_ptr_class_jump(self, &a_pt, &a_sc, admit(&sa_pt));
+        } else if sa_sc.is_some() {
+            self.jmp(&a_sc);
+        } else {
+            self.jmp(&a_pt);
+        }
+        self.mark(&a_sc);
+        self.push_rax(); // a: [rsp]=a, [rsp+8]=b
+        self.load_mem(Reg::Rax, Reg::Rsp, 8); // b
+        if sb_sc.is_some() && sb_pt.is_some() {
+            emit_ptr_class_jump(self, &b_pt_a, &b_sc_a, admit(&sb_pt));
+        } else if sb_sc.is_some() {
+            self.jmp(&b_sc_a);
+        } else {
+            self.jmp(&b_pt_a);
+        }
+        self.mark(&b_sc_a);
+        self.load_mem(Reg::Rax, Reg::Rsp, 0); // a
+        self.load_mem(Reg::Rcx, Reg::Rsp, 8); // b
+        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+        self.jmp(&both_sc);
+        self.mark(&b_pt_a);
+        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]);
+        self.mov_rax_imm32(0);
+        self.jmp(&done_l);
+        self.mark(&a_pt);
+        self.push_rax();
+        self.load_mem(Reg::Rax, Reg::Rsp, 8);
+        if sb_sc.is_some() && sb_pt.is_some() {
+            emit_ptr_class_jump(self, &b_pt_b, &b_sc_b, admit(&sb_pt));
+        } else if sb_sc.is_some() {
+            self.jmp(&b_sc_b);
+        } else {
+            self.jmp(&b_pt_b);
+        }
+        self.mark(&b_pt_b);
+        self.load_mem(Reg::Rax, Reg::Rsp, 0);
+        self.load_mem(Reg::Rcx, Reg::Rsp, 8);
+        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]);
+        self.jmp(&both_pt);
+        self.mark(&b_sc_b);
+        self.b.extend(&[0x48, 0x83, 0xC4, 0x10]);
+        self.mov_rax_imm32(0);
+        self.jmp(&done_l);
+        self.mark(&both_sc);
+        match (&sa_sc, &sb_sc) {
+            (Some(x), Some(y)) => {
+                let (x, y) = (x.clone(), y.clone());
+                self.emit_eq_shape(e, &x, &y, top)?;
+            }
+            _ => {
+                // inalcanzable por el enrutado de clases
+                self.mov_rax_imm32(0);
+            }
+        }
+        self.jmp(&done_l);
+        self.mark(&both_pt);
+        match (&sa_pt, &sb_pt) {
+            (Some(x), Some(y)) => {
+                let (x, y) = (x.clone(), y.clone());
+                self.emit_eq_shape(e, &x, &y, top)?;
+            }
+            _ => {
+                self.mov_rax_imm32(0);
+            }
+        }
+        self.mark(&done_l);
+        Ok(())
+    }
+
     fn emit_eq_values(
         &mut self,
         e: &Node,
@@ -7817,7 +7940,7 @@ impl Asm {
     ) -> Result<(), StaticError> {
         let sa = eq_shape_var(a, frame, aliases);
         let sb = eq_shape_var(b, frame, aliases);
-        self.emit_eq_shape(e, &sa, &sb)
+        self.emit_eq_shape(e, &sa, &sb, true)
     }
 
     /// Emite la comparacion de dos valores cuyas formas son sa y sb
@@ -7829,6 +7952,7 @@ impl Asm {
         e: &Node,
         sa: &EqShape,
         sb: &EqShape,
+        top: bool,
     ) -> Result<(), StaticError> {
         if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
             // Sin forma estatica en un lado no hay comparacion
@@ -7908,8 +8032,26 @@ impl Asm {
             self.mov_rax_imm32(0);
             self.jmp(&done_l);
             self.mark(&rec_l);
-            self.emit_eq_shape(e, ia, ib)?;
+            self.emit_eq_shape(e, ia, ib, top)?;
             self.mark(&done_l);
+            return Ok(());
+        }
+        if matches!(sa, EqShape::Mix(..)) || matches!(sb, EqShape::Mix(..)) {
+            return self.emit_eq_mix(e, sa, sb, top);
+        }
+        if top
+            && matches!(
+                (sa, sb),
+                (EqShape::Int, EqShape::Bool)
+                    | (EqShape::Bool, EqShape::Int)
+                    | (EqShape::Real, EqShape::Bool)
+                    | (EqShape::Bool, EqShape::Real)
+            )
+        {
+            // _eq del espec en la raiz: Bool contra un no-Bool
+            // nunca es igual (dentro de contenedores manda el
+            // == de Python, donde True == 1)
+            self.mov_rax_imm32(0);
             return Ok(());
         }
         if sa != sb && merge_numeric_shapes(sa, sb).is_none() {
@@ -7927,6 +8069,8 @@ impl Asm {
             }
             (EqShape::Int, EqShape::Int)
             | (EqShape::Bool, EqShape::Bool)
+            | (EqShape::Int, EqShape::Bool)
+            | (EqShape::Bool, EqShape::Int)
             | (EqShape::Atom, EqShape::Atom)
             | (EqShape::None, EqShape::None) => {
                 self.cmp_rax_rcx();
@@ -7935,7 +8079,9 @@ impl Asm {
             }
             (EqShape::Real, EqShape::Real)
             | (EqShape::Real, EqShape::Int)
-            | (EqShape::Int, EqShape::Real) => {
+            | (EqShape::Int, EqShape::Real)
+            | (EqShape::Real, EqShape::Bool)
+            | (EqShape::Bool, EqShape::Real) => {
                 // Igualdad numerica: en cada lado, la forma entera
                 // cruda se convierte y los bits f64 van tal cual;
                 // NaN nunca es igual (como el espec).
@@ -8031,7 +8177,7 @@ impl Asm {
                         self.load_mem(Reg::Rax, Reg::Rax, oa);
                         self.load_mem(Reg::Rcx, Reg::Rsp, 0);
                         self.load_mem(Reg::Rcx, Reg::Rcx, ob);
-                        self.emit_eq_shape(e, fsa, fsb)?;
+                        self.emit_eq_shape(e, fsa, fsb, false)?;
                     } else if *pa && *pb {
                         // tags primero: r8 = tag a, r9 = tag b; la
                         // conversion numerica va por tag, no por rango
@@ -8070,7 +8216,7 @@ impl Asm {
                         self.load_mem(Reg::Rax, Reg::Rax, oa);
                         self.load_mem(Reg::Rcx, Reg::Rsp, 0);
                         self.load_mem(Reg::Rcx, Reg::Rcx, ob);
-                        self.emit_eq_shape(e, fsa, fsb)?;
+                        self.emit_eq_shape(e, fsa, fsb, false)?;
                     }
                     self.test_rax();
                     self.jcc(4, &false_l); // je: campo distinto
@@ -8144,7 +8290,7 @@ impl Asm {
                     }
                 }
                 self.load_mem(Reg::Rcx, Reg::Rcx, if pb { 8 } else { 0 }); // elem b
-                self.emit_eq_shape(e, ea, eb)?;
+                self.emit_eq_shape(e, ea, eb, false)?;
                 self.test_rax();
                 self.jcc(4, &false_l); // je: elemento distinto
                 self.load_mem(Reg::Rax, Reg::Rsp, 0);
@@ -8255,7 +8401,7 @@ impl Asm {
                         self.b.extend(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
                     }
                 }
-                self.emit_eq_shape(e, ka, kb)?;
+                self.emit_eq_shape(e, ka, kb, false)?;
                 self.test_rax();
                 self.jcc(5, &found_j); // jne: claves iguales
                 self.b.extend(&[0x48, 0xFF, 0x04, 0x24]); // inc qword [rsp]
@@ -8303,7 +8449,7 @@ impl Asm {
                         }
                     }
                 }
-                self.emit_eq_shape(e, va, vb)?;
+                self.emit_eq_shape(e, va, vb, false)?;
                 self.test_rax();
                 self.jcc(4, &false5_l); // je: valores distintos
                 self.b.extend(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16 (j, ka)
@@ -8346,6 +8492,19 @@ impl Asm {
             "and" => self.b.extend(&[0x48, 0x21, 0xC8]), // and rax, rcx
             "or" => self.b.extend(&[0x48, 0x09, 0xC8]),  // or rax, rcx
             "==" | "<>" => {
+                let (sha, shb) = (
+                    eq_shape_var(a, frame, aliases),
+                    eq_shape_var(b, frame, aliases),
+                );
+                if matches!(sha, EqShape::Mix(..))
+                    || matches!(shb, EqShape::Mix(..))
+                {
+                    self.emit_eq_values(e, a, b, frame, aliases)?;
+                    if op == "<>" {
+                        self.b.extend(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+                    }
+                    return Ok(());
+                }
                 let ta = resolve(&a.ty(), aliases);
                 let tb = resolve(&b.ty(), aliases);
                 let especial = |t: &Ty| {
@@ -9600,13 +9759,15 @@ impl Asm {
                 // flotante manda sobre la clase: un puntero
                 // legitimo nunca lleva tag 1.
                 let ok_l = self.label();
+                let ptr_l = self.label();
                 self.b.extend(&[0x48, 0x83, 0xF9, 0x01]); // cmp rcx, 1
                 self.jcc(4, &ok_l); // je: forma flotante etiquetada
                 self.mov_rax_r9();
-                self.cmp_rax_imm(BASE as i64);
-                self.jcc(2, &ok_l); // jb: escalar chico
-                self.cmp_rax_imm((HEAP_START + HEAP_SIZE) as i64);
-                self.jcc(3, &ok_l); // jae: pasado el heap -> numeral
+                // puntero legitimo (rodata o heap asignado) no
+                // es numeral; el resto (escalar chico o entero
+                // grande sobre el heap) si pertenece
+                emit_ptr_class_jump(self, &ptr_l, &ok_l, false);
+                self.mark(&ptr_l);
                 self.mov_rax_imm32(0);
                 self.jmp(&end_l);
                 self.mark(&ok_l);
@@ -9703,9 +9864,10 @@ impl Asm {
                 let mixed = hint.map(|h| erased_mix(h, aliases, true))
                     .unwrap_or(false);
                 if mixed {
+                    let ok_l = self.label();
                     self.mov_rax_r9();
-                    self.cmp_rax_imm(BASE as i64);
-                    self.jcc(12, &false_l); // jl: parece escalar
+                    emit_ptr_class_jump(self, &ok_l, &false_l, false);
+                    self.mark(&ok_l);
                     self.mov_rax_imm32(1);
                     self.jmp(&end_l);
                     self.mark(&false_l);
@@ -10051,9 +10213,12 @@ impl Asm {
                 // se re-tipa al declarado: `[P] = [1]`; sin este
                 // chequeo el id se lee de la direccion 1)
                 let ptr_l = self.label();
+                let sc_l = self.label();
                 self.mov_rax_r9();
-                self.cmp_rax_imm(BASE as i64);
-                self.jcc(13, &ptr_l); // jge (con signo): puntero
+                // el despacho por clase admite la pila (los
+                // structs pueden vivir en slots)
+                emit_ptr_class_jump(self, &ptr_l, &sc_l, true);
+                self.mark(&sc_l);
                 self.mov_rax_imm32(0);
                 self.jmp(&end_l);
                 self.mark(&ptr_l);
@@ -10188,7 +10353,33 @@ enum EqShape {
     /// como la forma base. Solo a profundidad > 0 (los escalares
     /// van por la ruta etiquetada de emit_eq).
     Pres(Box<EqShape>),
+    /// Union mixta escalar+puntero despachable por clase (la
+    /// misma discriminacion por rangos de la impresora mixta):
+    /// (clase escalar, forma de la rama puntero). En runtime: si
+    /// ambos payloads son de la clase escalar comparan como
+    /// escalares (crudo, o numerico si alguna rama es `Real`);
+    /// si ambos son puntero, recursa con las formas puntero; si
+    /// difieren, distintos. Mismo agujero de rangos que la
+    /// impresora: un entero con bits en rango de heap/codigo
+    /// finge puntero (limitacion T-0029).
+    Mix(Box<EqShape>, Box<EqShape>),
     Dyn,
+}
+
+/// Partes (escalar, puntero) de una forma para la comparacion
+/// mixta: un lado `Mix` aporta ambas; un escalar pelon solo la
+/// escalar; un puntero pelon solo la puntero.
+fn mix_parts(s: &EqShape) -> (Option<EqShape>, Option<EqShape>) {
+    match s {
+        EqShape::Mix(sc, pt) => (Some((**sc).clone()), Some((**pt).clone())),
+        EqShape::Int
+        | EqShape::Bool
+        | EqShape::Real
+        | EqShape::None
+        | EqShape::Atom
+        | EqShape::Never => (Some(s.clone()), None),
+        _ => (None, Some(s.clone())),
+    }
 }
 
 /// Nombre nominal de un tipo struct: el primer nombre de la
@@ -10287,6 +10478,19 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
             ) {
                 // Int | Real: igualdad numerica discriminada por valor
                 EqShape::Real
+            } else if matches!(
+                (&sa, &sb),
+                (EqShape::Int, EqShape::Bool) | (EqShape::Bool, EqShape::Int)
+            ) {
+                // Int | Bool dentro de un contenedor: el espec
+                // compara como Python (True == 1): el payload
+                // crudo decide (True viaja como 1)
+                EqShape::Int
+            } else if matches!(
+                (&sa, &sb),
+                (EqShape::Bool, EqShape::Real) | (EqShape::Real, EqShape::Bool)
+            ) {
+                EqShape::Real
             } else if depth > 0
                 && matches!(sa, EqShape::None)
                 && !matches!(sb, EqShape::Dyn)
@@ -10299,6 +10503,28 @@ fn eq_shape(t: &Ty, aliases: &Aliases, depth: usize) -> EqShape {
                 && !matches!(sa, EqShape::Dyn)
             {
                 EqShape::Pres(Box::new(sa))
+            } else if let Some((label, ptr_ty)) =
+                mixed_dispatch(t, aliases)
+            {
+                // Union escalar+puntero de una sola clase
+                // escalar (T-0028): comparacion por clase en
+                // runtime, como la impresora mixta.
+                let scalar = match label.as_str() {
+                    "q_int" => EqShape::Int,
+                    "q_bool" => EqShape::Bool,
+                    "q_real_f" => EqShape::Real,
+                    "q_none" => EqShape::None,
+                    "q_atom" => EqShape::Atom,
+                    _ => EqShape::Dyn,
+                };
+                let ptr = eq_shape(&ptr_ty, aliases, depth + 1);
+                if matches!(scalar, EqShape::Dyn)
+                    || matches!(ptr, EqShape::Dyn)
+                {
+                    EqShape::Dyn
+                } else {
+                    EqShape::Mix(Box::new(scalar), Box::new(ptr))
+                }
             } else {
                 EqShape::Dyn
             }
@@ -10760,15 +10986,24 @@ fn emit_ptr_class_jump(
 ) {
     a.cmp_rax_imm(BASE as i64);
     a.jcc(12, scalar_l); // jl: < BASE (o negativo) -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .rodata_lo via relocacion absoluta
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".rodata_lo".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, scalar_l); // jb: dentro del codigo -> escalar
     a.movabs_r64(Reg::Rcx, 0); // .etext via relocacion absoluta
     let pos = a.here() - 8;
     a.abs.push((pos, ".etext".into()));
     a.cmp_rr(Reg::Rax, Reg::Rcx);
-    a.jcc(6, ptr_l); // jbe: dentro del segmento de codigo/rodata
+    a.jcc(6, ptr_l); // jbe: dentro de rodata/atos -> puntero
     a.cmp_rax_imm(HEAP_START as i64);
     a.jcc(2, scalar_l); // jb: hueco sin mapear entre segmentos
-    a.cmp_rax_imm((HEAP_START + HEAP_SIZE) as i64);
-    a.jcc(2, ptr_l); // jb: dentro del heap
+    // heap vivo: solo por debajo del bump pointer actual (un
+    // entero grande por encima del heap asignado es escalar)
+    a.movabs_r64(Reg::Rcx, HEAP_PTR_ADDR);
+    a.b.extend(&[0x48, 0x8B, 0x09]); // mov rcx, [rcx]
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, ptr_l); // jb: dentro del heap asignado
     if admit_stack {
         // la rama puntero es struct: sus valores pueden vivir
         // en la pila (slot de ctor), no solo en el heap
@@ -11116,6 +11351,7 @@ fn stripped_eq_shapes(
         let e = eff_ty(n, frame, aliases);
         presence_strip(&e, aliases)
             .or_else(|| sentinel_strip(&e, aliases))
+            .or_else(|| strip_none_fold(&e, aliases))
             .unwrap_or(e)
     };
     let sa = eq_shape(&base(a), aliases, 0);
@@ -11364,6 +11600,41 @@ fn presence_strip(t: &Ty, aliases: &Aliases) -> Option<Ty> {
     } else {
         None
     }
+}
+
+/// Como `presence_strip` pero pliega varios miembros no-`none`
+/// en una union (p. ej. `(Int | none) | Text` -> `Int | Text`):
+/// para las formas de igualdad una vez despachada la presencia
+/// por tag. Sin `none` devuelve el tipo plegado tal cual.
+fn strip_none_fold(t: &Ty, aliases: &Aliases) -> Option<Ty> {
+    fn collect(
+        t: &Ty,
+        aliases: &Aliases,
+        out: &mut Vec<Ty>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match resolve(t, aliases) {
+            Ty::Union(a, b) | Ty::Inter(a, b) => {
+                collect(&a, aliases, out, depth + 1);
+                collect(&b, aliases, out, depth + 1);
+            }
+            Ty::Where { base, .. } => collect(&base, aliases, out, depth + 1),
+            Ty::None_ => {}
+            other => {
+                if !out.iter().any(|x| x == &other) {
+                    out.push(other);
+                }
+            }
+        }
+    }
+    let mut ms = Vec::new();
+    collect(t, aliases, &mut ms, 0);
+    let mut it = ms.into_iter();
+    let first = it.next()?;
+    Some(it.fold(first, |acc, x| Ty::union(acc, x)))
 }
 
 fn union_has_none(t: &Ty, aliases: &Aliases) -> bool {
@@ -11980,6 +12251,38 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
     if sa == sb {
         return Some(sa.clone());
     }
+    // Comparacion mixta por clase (T-0028): si algun lado es
+    // Mix, la compatibilidad siempre es posible en runtime
+    // (emit_eq_mix despacha por clase y cada subcomparacion
+    // reaplica su propia compuerta); aca solo se señala Some.
+    if matches!(sa, EqShape::Mix(..)) || matches!(sb, EqShape::Mix(..)) {
+        let (sa_sc, sa_pt) = mix_parts(sa);
+        let (sb_sc, sb_pt) = mix_parts(sb);
+        let sc = match (&sa_sc, &sb_sc) {
+            (Some(a), Some(b)) => {
+                merge_numeric_shapes(a, b).or_else(|| Some(a.clone()))
+            }
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let pt = match (&sa_pt, &sb_pt) {
+            (Some(a), Some(b)) => {
+                merge_numeric_shapes(a, b).or_else(|| Some(a.clone()))
+            }
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        return Some(match (sc, pt) {
+            (Some(sc), Some(pt)) => {
+                EqShape::Mix(Box::new(sc), Box::new(pt))
+            }
+            (Some(sc), None) => sc,
+            (None, Some(pt)) => pt,
+            (None, None) => sa.clone(),
+        });
+    }
     // Presencia contra forma pelona: compatibilidad por la base
     // (la presencia la decide el tag en los brazos contenedores)
     let (sa, sb) = (pres_unwrap(sa), pres_unwrap(sb));
@@ -11988,6 +12291,14 @@ fn merge_numeric_shapes(sa: &EqShape, sb: &EqShape) -> Option<EqShape> {
     }
     match (sa, sb) {
         (EqShape::Int, EqShape::Real) | (EqShape::Real, EqShape::Int) => {
+            Some(EqShape::Real)
+        }
+        (EqShape::Int, EqShape::Bool) | (EqShape::Bool, EqShape::Int) => {
+            // True == 1 en el espec (como Python): el payload
+            // crudo decide (True viaja como 1)
+            Some(EqShape::Int)
+        }
+        (EqShape::Bool, EqShape::Real) | (EqShape::Real, EqShape::Bool) => {
             Some(EqShape::Real)
         }
         (EqShape::List(a, pa), EqShape::List(b, pb)) => {

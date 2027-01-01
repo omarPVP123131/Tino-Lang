@@ -1,6 +1,6 @@
 # T-0028 — Igualdad de uniones dinámicas sin forma estática no compila (rc 2)
 
-- Estado: abierto
+- Estado: abierto (residual honesto; ver Avance)
 - Prioridad: media
 - Tipo: cobertura
 - RFC relacionado: RFC 0002
@@ -31,3 +31,33 @@ Las dos anteriores.
 
 Pendiente. Brecha de cobertura declarada (rc 2 limpio, nunca salida
 falsa).
+
+### Avance: despacho por clase `Mix` y rangos acotados (2026-12-21)
+
+Cerrada la igualdad dinámica escalar+puntero con una sola clase
+escalar (`Int | Text`, `Real | Text`, `Bool | Text`, `Int | Bytes`,
+también con `none` vía presencia), en escalares y dentro de
+contenedores (listas, mapas, structs). Nueva forma `EqShape::Mix`
+(escalar, puntero): en runtime se clasifica cada payload por
+rango —la misma discriminación de la impresora mixta— y se compara
+con las formas de su clase; clases distintas, nunca iguales. El
+cruce `Int ~ Bool` sigue la semántica del espec: estricto en la
+raíz (`_eq`: `true == 1` es falso) y de Python dentro de
+contenedores (`[0] == [false]`, `[1, true] == [true, 1]` son
+verdaderos). Casos en `TestDynamicEqualityT0028`.
+
+La discriminación por rangos quedó acotada a punteros legítimos:
+rodata entre `.rodata_lo` y `.etext` (un entero con bits en el
+código ya no finge puntero) y heap solo por debajo del bump
+pointer actual (un entero grande sobre el heap asignado es
+escalar). Esto cierra las salidas falsas y el crash de
+`[4200000, "a"]` / `[10000000, "a"]` al imprimir, y la misma cota
+vale para la igualdad `Mix`, las guardas de forma y los mensajes
+de guarda.
+
+Quedan rc 2 honesto (sin salida falsa): uniones de dos ramas
+contenedoras de distinta clase (`[[1], ["a"]] == [[1], ["a"]]`,
+sin forma cerrable: un puntero a lista y uno a texto son
+indistinguibles por rango) e imprimir `Int | Bool` (el payload
+1 y `true` son el mismo sin un tag de forma booleana). El ticket
+sigue abierto por ese residual.

@@ -523,6 +523,119 @@ class TestEqualityContent(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
 
 
+class TestDynamicEqualityT0028(RustBase):
+    """T-0028: igualdad dinamica por clase de payload en
+    contenedores (EqShape::Mix) y discriminacion por rangos
+    acotados de la impresora mixta. En la raiz manda `_eq` del
+    espec (Bool estricto contra no-Bool); dentro de un
+    contenedor manda el `==` de Python (True == 1)."""
+
+    CASES = {
+        "mezcla_int_texto_escalar": (
+            "main(): none\n"
+            "    x: Int | Text = 1\n"
+            "    print(x == 1)\n"
+            "    print(x == \"a\")\n"
+            "    print(x == x)\n"
+        ),
+        "mezcla_int_texto_en_lista": (
+            "main(): none\n"
+            "    x: Int | Text = \"a\"\n"
+            "    print(x == \"a\")\n"
+            "    print(x == 1)\n"
+            "    print([x] == [\"a\"])\n"
+            "    print([x] == [1])\n"
+        ),
+        "mezcla_real_texto": (
+            "main(): none\n"
+            "    x: Real | Text = 1.5\n"
+            "    print(x == 1.5)\n"
+            "    print(x == 1)\n"
+            "    print([x] == [1.5])\n"
+        ),
+        "mezcla_bool_raiz_y_contenedor": (
+            "main(): none\n"
+            "    x: Int | Text = 1\n"
+            "    print(x == true)\n"
+            "    print([x] == [true])\n"
+            "    print(true == 1)\n"
+            "    print([0] == [false])\n"
+            "    print([1, true] == [true, 1])\n"
+        ),
+        "mezcla_bool_texto": (
+            "main(): none\n"
+            "    x: Bool | Text = true\n"
+            "    print(x == true)\n"
+            "    print(x == 1)\n"
+            "    print([x] == [1])\n"
+        ),
+        "heterogenea_directa": (
+            "main(): none\n"
+            "    print([1, \"a\"] == [1, \"a\"])\n"
+            "    print([1, \"a\"] == [\"a\", 1])\n"
+            "    print([1, \"a\"] <> [1, \"a\"])\n"
+        ),
+        "mezcla_bytes": (
+            "main(): none\n"
+            "    x: Int | Bytes = 1\n"
+            "    print(x == 1)\n"
+            "    print(x == b\"a\")\n"
+        ),
+        "mezcla_valor_mapa": (
+            "main(): none\n"
+            "    m: [Text: Int | Text] = [\"a\": 1, \"b\": \"x\"]\n"
+            "    print(m == m)\n"
+            "    print(m[\"b\"] == \"x\")\n"
+            "    print(m[\"a\"] == 1)\n"
+        ),
+        "entero_grande_impresion": (
+            "main(): none\n"
+            "    xs = [10000000, \"a\"]\n"
+            "    print(xs)\n"
+            "    ys = [4200000, \"a\"]\n"
+            "    print(ys)\n"
+        ),
+    }
+
+    def test_dynamic_equality_parity(self):
+        for name, text in self.CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+                self.assertEqual(tuple_s[0], 0)
+
+    # Sin forma estatica cerrable (ramas contenedoras) o sin tag
+    # que distinga Bool de Int al imprimir: rc 2 honesto de
+    # compilacion, nunca salida falsa.
+    HONEST = {
+        "contenedores_heterogeneos": (
+            "main(): none\n"
+            "    print([[1], [\"a\"]] == [[1], [\"a\"]])\n"
+        ),
+        "imprimir_int_bool_lista": (
+            "main(): none\n"
+            "    xs: [Int | Bool] = [1, true]\n"
+            "    print(xs)\n"
+        ),
+        "imprimir_int_bool_escalar": (
+            "main(): none\n"
+            "    xs: [Int | Bool] = [1, true]\n"
+            "    print(xs[1])\n"
+        ),
+    }
+
+    def test_dynamic_equality_honest_rc2(self):
+        for name, text in self.HONEST.items():
+            with self.subTest(program=name):
+                src, exe, _cert, rc, err = self.compile(
+                    {"main.tino": text}, name="prog_" + name)
+                self.assertEqual(rc, 2, err)
+                self.assertFalse(os.path.exists(exe))
+                rc_s, _o, _e = run([sys.executable, SPEC, src])
+                self.assertNotEqual(rc_s, 2)
+
+
 class TestPrintTextTopLevel(RustBase):
     """T-0001: print(Text) usa render (RFC 0003 §7): entrecomillado."""
 
