@@ -212,6 +212,10 @@ struct Asm {
     /// T-0030: ids nominales de constructor (palabra 0 del valor)
     ctor_map: HashMap<String, i64>,
     atom_slots: Vec<Option<String>>,
+    /// T-0028: nombres de funcion para `<function nombre>` (la
+    /// palabra de clase de un cierre guarda 6 | id<<8; id 0 =
+    /// literal anonimo). Vec<(nombre, blob [len][bytes])>.
+    fn_names: Vec<(String, String)>,
     user_funcs: std::collections::HashSet<String>,
     /// T-0026 fase 1: tipos de parametro por funcion definida
     fn_param_tys: HashMap<String, Vec<Ty>>,
@@ -253,6 +257,7 @@ impl Asm {
             atom_map: HashMap::new(),
             ctor_map: HashMap::new(),
             atom_slots: Vec::new(),
+            fn_names: Vec::new(),
             user_funcs: std::collections::HashSet::new(),
             fn_param_tys: HashMap::new(),
             str_n: 0,
@@ -680,6 +685,21 @@ impl Asm {
         }
     }
 
+    /// Id (1-based) del nombre de una funcion definida usada
+    /// como valor; su blob `[len][bytes]` nace aqui para que la
+    /// tabla `.FNNAMES` pueda referenciarlo.
+    fn fn_name_id(&mut self, name: &str) -> i64 {
+        if let Some(i) = self.fn_names.iter().position(|(n, _)| n == name) {
+            return i as i64 + 1;
+        }
+        let mut v = Vec::new();
+        v.extend(&(name.len() as u64).to_le_bytes());
+        v.extend(name.as_bytes());
+        let lbl = self.str_blob(v);
+        self.fn_names.push((name.to_string(), lbl));
+        self.fn_names.len() as i64
+    }
+
     fn atom_id(&mut self, name: &str) -> i32 {
         let id = match self.atom_map.get(name) {
             Some(&i) => i,
@@ -981,6 +1001,9 @@ fn internal(msg: &str) -> StaticError {
 
 /// Variante de printer_for SIN salto de linea (para print builtin).
 fn q_printer_for(t: &Ty, aliases: &Aliases) -> String {
+    if dyn_printable(t, aliases) && !printable_static(t, aliases) {
+        return "q_dyn".into();
+    }
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
             if let Some(l) = mix_list_label(&e, aliases) {
@@ -1221,33 +1244,43 @@ fn printer_for(t: &Ty, aliases: &Aliases) -> String {
                 aliases,
             ) {
                 "p_st_any".into()
+            } else if dyn_printable(t, aliases) {
+                // mezcla escalar/puntero sin impresor estatico:
+                // despacho por la clase del valor (T-0028)
+                "p_dyn".into()
             } else {
                 "p_int".into()
             }
         }
-        _ => "p_int".into(),
+        _ => {
+            if dyn_printable(t, aliases) {
+                "p_dyn".into()
+            } else {
+                "p_int".into()
+            }
+        }
     }
 }
 
-fn printable(t: &Ty, aliases: &Aliases) -> bool {
+fn printable_static(t: &Ty, aliases: &Aliases) -> bool {
     match t {
         Ty::Name(n, _, _) => {
             if !aliases.contains_key(n) {
                 return true; // atomo
             }
-            printable(&resolve(t, aliases), aliases)
+            printable_static(&resolve(t, aliases), aliases)
         }
         Ty::Range { .. } | Ty::Never => true,
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
-        Ty::Where { base, .. } => printable(base, aliases),
-        Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable(ft, aliases)),
-        Ty::List(e, ..) => printable(e, aliases),
+        Ty::Where { base, .. } => printable_static(base, aliases),
+        Ty::Struct(fields) => fields.iter().all(|(_, ft)| printable_static(ft, aliases)),
+        Ty::List(e, ..) => printable_static(e, aliases),
         Ty::Map(k, v, ..) => {
             // clave Real exacta o union numerica con Real sin
             // none: va pareada (tag en la entrada) e imprimible;
             // con none la forma sigue sin viajar (residual 9)
-            printable(k, aliases)
-                && printable(v, aliases)
+            printable_static(k, aliases)
+                && printable_static(v, aliases)
                 && !bool_scalar_mix(k, aliases)
                 && !(numeric_union_real(k, aliases)
                     && ty_admits_none(k, aliases)
@@ -1257,29 +1290,29 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         Ty::None_ => true,
         Ty::Union(a, b) => {
             if let Some(o) = union_none_other(a, b) {
-                printable(o, aliases)
+                printable_static(o, aliases)
             } else if let Some(o) = union_none_other_flat(t, aliases) {
                 // ((T | none) | T): un solo miembro no-none
-                printable(&o, aliases)
+                printable_static(&o, aliases)
             } else {
                 numeric_union_real(t, aliases)
                     || bool_scalar_mix(t, aliases)
                     || union_list_elem(t, aliases).is_some()
                     || identical_map_sig(t, aliases)
                         .map(|(k, v, _)| {
-                            printable(&k, aliases)
-                                && printable(&v, aliases)
+                            printable_static(&k, aliases)
+                                && printable_static(&v, aliases)
                         })
                         .unwrap_or(false)
                     || identical_list_sig(t, aliases)
-                        .map(|e| printable(&e, aliases))
+                        .map(|e| printable_static(&e, aliases))
                         .unwrap_or(false)
                     || merged_container_sig(t, aliases)
                         .map(|s| match s {
-                            MergedSig::List(e) => printable(&e, aliases),
+                            MergedSig::List(e) => printable_static(&e, aliases),
                             MergedSig::Map(k, v) => {
-                                printable(&k, aliases)
-                                    && printable(&v, aliases)
+                                printable_static(&k, aliases)
+                                    && printable_static(&v, aliases)
                             }
                         })
                         .unwrap_or(false)
@@ -1312,6 +1345,40 @@ fn printable(t: &Ty, aliases: &Aliases) -> bool {
         // (espejo de printable_arg en check.rs).
         _ => false,
     }
+}
+
+/// Imprimible por despacho dinamico de clase (`q_dyn`, T-0028):
+/// los escalares son solo `Int`/rango (sin tag de forma, un
+/// `Real`/`Bool`/`none` seria indistinguible) y los punteros
+/// se despachan por la palabra de clase `[ptr-8]`. Las listas
+/// van planas (paso 8) para que `q_dyn_list` las recorra.
+fn dyn_printable(t: &Ty, aliases: &Aliases) -> bool {
+    fn go(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Base(b) => matches!(b.as_str(), "Int" | "Text" | "Bytes"),
+            Ty::Range { .. } => true,
+            Ty::Struct(fields) => fields.iter().all(|(_, ft)| {
+                go(ft, aliases, depth + 1) || printable_static(ft, aliases)
+            }),
+            Ty::List(e, ..) => {
+                !elem_paired(&e, aliases) && go(&e, aliases, depth + 1)
+            }
+            Ty::Union(a, b) => {
+                go(&a, aliases, depth + 1) && go(&b, aliases, depth + 1)
+            }
+            Ty::Func(..) | Ty::Chan(_, ..) => true,
+            Ty::Where { base, .. } => go(&base, aliases, depth + 1),
+            _ => false,
+        }
+    }
+    go(t, aliases, 0)
+}
+
+fn printable(t: &Ty, aliases: &Aliases) -> bool {
+    printable_static(t, aliases) || dyn_printable(t, aliases)
 }
 
 fn check_printable(t: &Ty, aliases: &Aliases, e: &Node) -> Result<(), StaticError> {
@@ -1839,6 +1906,16 @@ fn union_none_other<'x>(a: &'x Ty, b: &'x Ty) -> Option<&'x Ty> {
 fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
     match resolve(t, aliases) {
         Ty::List(e, ..) => {
+            if dyn_printable(&e, aliases) && !printable_static(&e, aliases) {
+                // elemento dinamico: la impresora de lista lo
+                // despacha elemento a elemento con q_dyn
+                let name = format!("p_list_{}", list_tag(&e, aliases));
+                if a.list_seen.insert(name.clone()) {
+                    a.list_printers.push((name, (*e).clone()));
+                }
+                register_print_ty(a, &e, aliases);
+                return;
+            }
             if let Some((scalar, pt)) = mixed_dispatch(&e, aliases) {
                 if !numeric_union_real(&e, aliases) && !is_or_none(&e, aliases) {
                     register_mix_printer(a, &pt, &scalar, aliases);
@@ -1858,7 +1935,11 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
             }
         }
         Ty::Union(ua, ub) => {
-            if let Some(o) = union_none_other_flat(t, aliases) {
+            if dyn_printable(t, aliases) && !printable_static(t, aliases) {
+                // q_dyn despacha por la clase del valor; nada que
+                // registrar (los structs se emiten para todos los
+                // alias y las listas anidadas van por q_dyn_list)
+            } else if let Some(o) = union_none_other_flat(t, aliases) {
                 // ((T | none) | T): impresora opt de la base unica
                 let name = format!("q_opt_{}", list_tag(&opt_base(&o, aliases), aliases));
                 if !a.opt_printers.iter().any(|(n, _)| *n == name) {
@@ -1981,6 +2062,9 @@ fn register_print_ty(a: &mut Asm, t: &Ty, aliases: &Aliases) {
 /// Impresora para un valor en posicion anidada (elemento de lista o campo
 /// de struct): el Text va entrecomillado, como en el fmt del interprete.
 fn q_printer_nested(t: &Ty, aliases: &Aliases) -> String {
+    if dyn_printable(t, aliases) && !printable_static(t, aliases) {
+        return "q_dyn".into();
+    }
     if matches!(resolve(t, aliases), Ty::Base(ref b) if b == "Text") {
         return "q_textq".into();
     }
@@ -3253,7 +3337,10 @@ pub fn compile(
         // heap_alloc preserva r10 y rbx.
         if frame.ncap > 0 {
             heap_alloc(&mut a, (8 + 16 * frame.ncap) as i64);
-            a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
+            // la copia hereda la palabra de clase del origen (r10):
+            // un cierre con nombre conserva su id tras la foto
+            a.b.extend(&[0x49, 0x8B, 0x4A, 0xF8]); // mov rcx, [r10-8]
+            a.b.extend(&[0x48, 0x89, 0x48, 0xF8]); // mov [rax-8], rcx
             a.mov_rr(Reg::Rcx, Reg::Rax); // rcx = copia nueva
             for i in 0..(2 * frame.ncap + 1) {
                 let off = 8 * i as i32;
@@ -3408,6 +3495,12 @@ pub fn compile(
             emit_struct_printer(&mut a, lbl, name, fts, aliases);
         }
     }
+    if st_list.is_empty() {
+        // q_dyn referencia p_st_any; sin structs declarados la
+        // clase 4 es inalcanzable y el cuerpo es un ret vacio
+        a.mark("p_st_any");
+        a.b.push(0xC3); // ret
+    }
     // ---- impresoras de listas (tipadas, recursivas)
     let mut li = 0;
     while li < a.list_printers.len() {
@@ -3520,6 +3613,14 @@ pub fn compile(
             }
             None => a.b.extend(&0u64.to_le_bytes()),
         }
+    }
+
+    // tabla de nombres de funcion (id-1 -> puntero a [len][bytes])
+    let fnames = a.fn_names.clone();
+    a.mark(".FNNAMES");
+    for (_n, lbl) in &fnames {
+        a.abs.push((a.here(), lbl.clone()));
+        a.b.extend(&0u64.to_le_bytes());
     }
 
     a.mark(".etext");
@@ -4418,7 +4519,11 @@ impl Asm {
                 } else {
                     // funcion global como valor: cierre {codigo, 0 capturas}
                     heap_alloc(self, 16);
-                    self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
+                    // clase Closure con el id del nombre: el
+                    // impresor escribe <function nombre>
+                    let cw: i32 = 6 | ((self.fn_name_id(name) as i32) << 8);
+                    self.b.extend(&[0x48, 0xC7, 0x40, 0xF8]);
+                    self.b.extend(&cw.to_le_bytes());
                     self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = obj
                     self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
                     self.abs.push((self.b.len(), format!("f_{name}")));
@@ -16964,6 +17069,182 @@ const REALFMT_BLOB: &[u8] = &[
 ];
 const REALFMT_ENTRY: usize = 0x230;
 
+/// q_dyn: rdi = valor; despacha por la palabra de clase
+/// `[ptr-8]` (etapa A): escalar -> q_int; Text -> q_textq;
+/// Bytes -> q_bytes; List -> q_dyn_list; Struct -> p_st_any
+/// (despacho maestro por ctor); Closure -> <function>;
+/// Chan -> <channel>. Solo se liga donde el tipo estatico
+/// garantiza escalares Int/rango (`dyn_printable`, T-0028).
+fn emit_dyn_printer(a: &mut Asm) {
+    let func_lbl = a.str_blob(b"<function>".to_vec());
+    let func_sp_lbl = a.str_blob(b"<function ".to_vec());
+    let chan_lbl = a.str_blob(b"<channel>".to_vec());
+    a.mark("p_dyn");
+    a.call("q_dyn");
+    a.jmp("nl");
+    a.mark("q_dyn");
+    a.push_reg(Reg::Rbx);
+    a.mov_rr(Reg::Rbx, Reg::Rdi);
+    a.mov_rr(Reg::Rax, Reg::Rbx);
+    a.cmp_rax_imm(BASE as i64);
+    let scalar_l = a.label();
+    a.jcc(12, &scalar_l); // jl: bajo la imagen -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .rodata_lo via relocacion absoluta
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".rodata_lo".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, &scalar_l); // jb: hueco bajo rodata -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .etext via relocacion absoluta
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".etext".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    let ptr_l = a.label();
+    a.jcc(6, &ptr_l); // jbe: dentro de rodata/atos -> puntero
+    a.cmp_rax_imm(HEAP_START as i64);
+    a.jcc(2, &scalar_l); // jb: hueco entre segmentos -> escalar
+    a.movabs_r64(Reg::Rcx, HEAP_PTR_ADDR);
+    a.b.extend(&[0x48, 0x8B, 0x09]); // mov rcx, [rcx] (bump actual)
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, &ptr_l); // jb: dentro del heap asignado -> puntero
+    a.cmp_rax_imm(STACK_FLOOR as i64);
+    let struct_l = a.label();
+    a.jcc(3, &struct_l); // jae: zona de pila -> struct
+    a.jmp(&scalar_l);
+    a.mark(&scalar_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("q_int");
+    a.mark(&ptr_l);
+    a.b.extend(&[0x48, 0x8B, 0x43, 0xF8]); // mov rax, [rbx-8] (clase)
+    a.b.extend(&[0x48, 0x81, 0xE0, 0xFF, 0x00, 0x00, 0x00]); // and rax, 0xFF (la clase baja; los ids van arriba)
+    let text_l = a.label();
+    let list_l = a.label();
+    let bytes_l = a.label();
+    let func_l = a.label();
+    let chan_l = a.label();
+    a.b.extend(&[0x48, 0x83, 0xF8, 1]);
+    a.jcc(4, &text_l); // clase Text
+    a.b.extend(&[0x48, 0x83, 0xF8, 2]);
+    a.jcc(4, &list_l); // clase List
+    a.b.extend(&[0x48, 0x83, 0xF8, 3]);
+    a.jcc(4, &bytes_l); // clase Bytes
+    a.b.extend(&[0x48, 0x83, 0xF8, 4]);
+    a.jcc(4, &struct_l); // clase Struct (heap)
+    a.b.extend(&[0x48, 0x83, 0xF8, 6]);
+    a.jcc(4, &func_l); // clase Closure
+    a.b.extend(&[0x48, 0x83, 0xF8, 7]);
+    a.jcc(4, &chan_l); // clase Chan
+    a.jmp(&scalar_l); // clase desconocida: entero
+    a.mark(&text_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("q_textq");
+    a.mark(&bytes_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("q_bytes");
+    a.mark(&list_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("q_dyn_list");
+    a.mark(&struct_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("p_st_any");
+    a.mark(&func_l);
+    // palabra de clase: 6 | id<<8 (id 0 = literal anonimo)
+    a.b.extend(&[0x48, 0x8B, 0x43, 0xF8]); // mov rax, [rbx-8]
+    a.b.extend(&[0x48, 0xC1, 0xE8, 0x08]); // shr rax, 8 (id)
+    let anon_l = a.label();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc(4, &anon_l); // je: anonimo -> <function>
+    a.movabs_rax_label(&func_sp_lbl);
+    a.mov_rr(Reg::Rsi, Reg::Rax);
+    a.mov_edx(10);
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    // rax ya es el id: nombre en .FNNAMES[id-1] aun por cargar;
+    // se recarga desde la clase porque el syscall piso rax
+    a.b.extend(&[0x48, 0x8B, 0x43, 0xF8]); // mov rax, [rbx-8]
+    a.b.extend(&[0x48, 0xC1, 0xE8, 0x08]); // shr rax, 8 (id)
+    a.b.extend(&[0x48, 0xFF, 0xC8]); // dec rax (indice)
+    a.movabs_r64(Reg::Rcx, 0); // .FNNAMES
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".FNNAMES".into()));
+    a.b.extend(&[0x48, 0x8B, 0x04, 0xC1]); // mov rax, [rcx+rax*8]
+    a.b.extend(&[0x48, 0x8B, 0x10]); // mov rdx, [rax] (largo)
+    a.b.extend(&[0x48, 0x8D, 0x70, 0x08]); // lea rsi, [rax+8]
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.b.extend(&[0xB1, 0x3E]); // mov cl, '>'
+    emit_write_byte(a);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+    a.mark(&anon_l);
+    a.movabs_rax_label(&func_lbl);
+    a.mov_rr(Reg::Rsi, Reg::Rax);
+    a.mov_edx(10);
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+    a.mark(&chan_l);
+    a.movabs_rax_label(&chan_lbl);
+    a.mov_rr(Reg::Rsi, Reg::Rax);
+    a.mov_edx(9);
+    a.mov_eax(1);
+    a.mov_edi(1);
+    a.syscall();
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// q_dyn_list: rdi = lista plana (paso 8); elementos por q_dyn.
+fn emit_dyn_list_printer(a: &mut Asm) {
+    a.mark("q_dyn_list");
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.mov_rr(Reg::Rbx, Reg::Rdi);
+    a.load_mem(Reg::R12, Reg::Rdi, 0); // n
+    a.b.extend(&[0x4C, 0x8D, 0x6B, 0x08]); // lea r13, [rbx+8] (primero)
+    a.mov_rr(Reg::R14, Reg::R12);
+    a.b.extend(&[0x49, 0xC1, 0xE6, 0x03]); // shl r14, 3
+    a.b.extend(&[0x4D, 0x01, 0xEE]); // add r14, r13 (fin)
+    a.mov_rr(Reg::Rbx, Reg::R13); // cursor
+    a.b.extend(&[0xB1, 0x5B]); // mov cl, '['
+    emit_write_byte(a);
+    let loop_l = a.label();
+    let done_l = a.label();
+    let first_l = a.label();
+    a.mark(&loop_l);
+    a.cmp_rr(Reg::Rbx, Reg::R14);
+    a.jcc(3, &done_l); // jae: fin
+    a.cmp_rr(Reg::Rbx, Reg::R13);
+    a.jcc(4, &first_l); // je: primero, sin separador
+    a.b.extend(&[0xB1, 0x2C]); // mov cl, ','
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // mov cl, ' '
+    emit_write_byte(a);
+    a.mark(&first_l);
+    a.load_mem(Reg::Rdi, Reg::Rbx, 0);
+    a.call("q_dyn");
+    a.add_ri32(Reg::Rbx, 8);
+    a.jmp(&loop_l);
+    a.mark(&done_l);
+    a.b.extend(&[0xB1, 0x5D]); // mov cl, ']'
+    emit_write_byte(a);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
 fn emit_helpers(a: &mut Asm, frame: &Frame) {
     // fail_index: rdi = idx, rsi = n, rdx = line; imprime el mismo
     // mensaje que el oraculo (RFC 0004, seccion 8) y sale con codigo 1.
@@ -16975,6 +17256,8 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
         b"only lists and maps can be indexed",
     );
     emit_textq(a);
+    emit_dyn_printer(a);
+    emit_dyn_list_printer(a);
     emit_text_cat(a);
     emit_text_len(a);
     emit_eq_bytes(a);

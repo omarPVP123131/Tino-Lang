@@ -126,10 +126,13 @@ class TestRejectionsHonest(RustBase):
             "error: the compiler cannot print a value of type")
 
     def test_fn_in_list(self):
-        self._rejects({"main.tino":
+        # T-0028 etapa B: el elemento funcion va por q_dyn
+        # (<function>), como en el espec.
+        _src, _exe, _c, tuple_c, tuple_s = self.run_both({"main.tino":
             "doble(n: Int): Int\n    return n * 2\n"
-            "main(): none\n    print([doble])\n"},
-            "error: the compiler cannot print a value of type")
+            "main(): none\n    print([doble])\n"})
+        self.assertEqual(tuple_c, tuple_s)
+        self.assertEqual(tuple_s[0], 0)
 
 
 class TestLiteralsAndDepth(RustBase):
@@ -747,11 +750,6 @@ class TestDynamicEqualityT0028(RustBase):
     # compilacion, nunca salida falsa. Lo escalar `Int | Bool`
     # salio de aqui al tag 3 (T-0028 residual).
     HONEST = {
-        "imprimir_lista_heterogenea": (
-            "main(): none\n"
-            "    xs = [1, \"a\", [2]]\n"
-            "    print(xs)\n"
-        ),
         "literal_con_elemento_dinamico": (
             "main(): none\n"
             "    x: Text | [Int] = \"a\"\n"
@@ -773,6 +771,17 @@ class TestDynamicEqualityT0028(RustBase):
                 self.assertFalse(os.path.exists(exe))
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
+
+
+    def test_dyn_print_parity(self):
+        # imprimir_lista_heterogenea salio de HONEST al despacho
+        # por clase (q_dyn, T-0028 etapa B): imprime como el espec.
+        _src, _exe, _c, tuple_c, tuple_s = self.run_both({"main.tino":
+            "main(): none\n"
+            "    xs = [1, \"a\", [2]]\n"
+            "    print(xs)\n"})
+        self.assertEqual(tuple_c, tuple_s)
+        self.assertEqual(tuple_s[0], 0)
 
 
 class TestCasesDispatchT0037(RustBase):
@@ -3458,34 +3467,15 @@ class TestAuditTail(RustBase):
             ("mapa_valor_union",
              'main(): none\n'
              '    m: [Text: Int | Text] = ["a": 1, "b": "x"]\n    print(m)\n'),
-        ]
-        for name, text in cases:
-            with self.subTest(program=name):
-                _src, _exe, _cert, tuple_c, tuple_s = \
-                    self.run_both({"main.tino": text})
-                self.assertEqual(tuple_c, tuple_s)
-
-    def test_rejections_remaining(self):
-        # Brechas vivas (sin tags no hay despacho por clase): rc 2
-        # honesto hoy; ver T-0029 en tickets/. El escalar
-        # `Int | Bool` salio de aqui al tag de forma Bool (3).
-        cases = [
             ("dos_ramas_puntero",
              'P = (x: Int)\nmain(): none\n'
              '    xs: [P | Text] = [P(x: 1), "a"]\n    print(xs)\n'),
         ]
         for name, text in cases:
             with self.subTest(program=name):
-                src, exe, _cert, rc, err = self.compile({"main.tino": text})
-                self.assertEqual(rc, 2, err)
-                self.assertFalse(os.path.exists(exe))
-                self.assertTrue(
-                    err.splitlines()[0].startswith(
-                        "error: the compiler cannot print a value of type"),
-                    err[:300])
-                rc_s, _o, _and = run([sys.executable, SPEC, src])
-                self.assertEqual(rc_s, 0)
-
+                _src, _exe, _cert, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
 
 class TestUndispatchableUnionsT0029(RustBase):
     """T-0029: las uniones sin despacho por clase ya no imprimen

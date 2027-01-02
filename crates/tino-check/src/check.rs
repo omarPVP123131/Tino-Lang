@@ -654,6 +654,33 @@ fn bool_scalar_mix_c(t: &Ty, aliases: &Aliases) -> bool {
     has_bool && has_num
 }
 
+/// Espejo de `dyn_printable` en codegen (T-0028): despacho por
+/// la clase del valor; escalares solo Int/rango, sin `none`.
+fn dyn_printable_c(t: &Ty, aliases: &Aliases) -> bool {
+    fn go(t: &Ty, aliases: &Aliases, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match resolve(t, aliases) {
+            Ty::Base(b) => matches!(b.as_str(), "Int" | "Text" | "Bytes"),
+            Ty::Range { .. } => true,
+            Ty::Struct(fields) => fields.iter().all(|(_, ft)| {
+                go(ft, aliases, depth + 1) || printable_arg(ft, aliases)
+            }),
+            Ty::List(e, ..) => {
+                !Checker::is_paired_elem_ty(&e, aliases) && go(&e, aliases, depth + 1)
+            }
+            Ty::Union(a, b) => {
+                go(&a, aliases, depth + 1) && go(&b, aliases, depth + 1)
+            }
+            Ty::Func(..) | Ty::Chan(_, ..) => true,
+            Ty::Where { base, .. } => go(&base, aliases, depth + 1),
+            _ => false,
+        }
+    }
+    go(t, aliases, 0)
+}
+
 pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
     match resolve(t, aliases) {
         Ty::Base(b) => matches!(b.as_str(), "Int" | "Real" | "Bool" | "Text" | "Bytes"),
@@ -712,9 +739,11 @@ pub(crate) fn printable_arg(t: &Ty, aliases: &Aliases) -> bool {
                         .unwrap_or(false)
                     || mixed_printable_ty(t, aliases)
                     || all_struct_members_c(t, aliases)
+                    || dyn_printable_c(t, aliases)
             }
         }
-        // Union/Any/Mapa/Func/Real: error estatico honesto (T-0002)
+        Ty::Func(..) => true, // anidado: q_dyn imprime <function>
+        // Union/Any/Mapa/Real: error estatico honesto (T-0002)
         _ => false,
     }
 }
