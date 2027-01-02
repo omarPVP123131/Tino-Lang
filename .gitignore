@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 target/
+
+*.bundle
+docs/*.bundle
+tino-a6f45e9.bundle
