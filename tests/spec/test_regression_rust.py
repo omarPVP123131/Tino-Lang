@@ -745,6 +745,71 @@ class TestDynamicEqualityT0028(RustBase):
                 self.assertEqual(tuple_c, tuple_s)
                 self.assertEqual(tuple_s[0], 0)
 
+    # Etapa C de la palabra de clase: un valor puntero de otra
+    # clase no pertenece al destino (el rango de punteros solo
+    # no discrimina: `[1]` colaba como Text y salia basura).
+    FITS_CASES = {
+        "fit_lista_a_texto": (
+            "main(): none\n"
+            "    x: Int | Text | [Int] = [1]\n"
+            "    y: Text = x\n"
+            "    print(y)\n"
+        ),
+        "fit_texto_a_lista": (
+            "main(): none\n"
+            "    x: Int | Text | [Int] = \"a\"\n"
+            "    y: [Int] = x\n"
+            "    print(y)\n"
+        ),
+        "fit_struct_a_texto": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    x: P | Text = P(x: 1)\n"
+            "    y: Text = x\n"
+            "    print(y)\n"
+        ),
+        "fit_funcion_a_texto": (
+            "doble(n: Int): Int\n    return n * 2\n"
+            "main(): none\n"
+            "    x: (Int): Int | Text = doble\n"
+            "    y: Text = x\n"
+            "    print(y)\n"
+        ),
+        "fit_bytes_a_texto": (
+            "main(): none\n"
+            "    x: Bytes | Text = b\"ab\"\n"
+            "    y: Text = x\n"
+            "    print(y)\n"
+        ),
+        "fit_lista_a_struct_id": (
+            "P = (x: Int)\n"
+            "main(): none\n"
+            "    x: Int | Text | [Int] = [1]\n"
+            "    y: P = x\n"
+            "    print(y)\n"
+        ),
+        "fit_ok_lista": (
+            "main(): none\n"
+            "    x: Int | Text | [Int] = [1]\n"
+            "    y: [Int] = x\n"
+            "    print(y)\n"
+        ),
+        "fit_param_lista_a_texto": (
+            "f(a: Int | Text | [Int]): none\n"
+            "    y: Text = a\n"
+            "    print(y)\n"
+            "main(): none\n"
+            "    f([1])\n"
+        ),
+    }
+
+    def test_fits_clase_dinamica(self):
+        for name, text in self.FITS_CASES.items():
+            with self.subTest(program=name):
+                _src, _exe, _c, tuple_c, tuple_s = \
+                    self.run_both({"main.tino": text})
+                self.assertEqual(tuple_c, tuple_s)
+
     # Sin forma estatica cerrable (ramas contenedoras de varias
     # clases sin palabra de clase en el heap): rc 2 honesto de
     # compilacion, nunca salida falsa. Lo escalar `Int | Bool`

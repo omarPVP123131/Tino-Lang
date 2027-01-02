@@ -11506,7 +11506,19 @@ impl Asm {
                 let mixed = hint.map(|h| {
                     erased_mix(h, aliases, want_ptr)
                 }).unwrap_or(false);
-                if mixed && matches!(b.as_str(), "Int" | "Text" | "Bytes") {
+                // clase dinamica exacta (T-0028 etapa C): si la
+                // pista admite punteros de otra clase, el rango de
+                // puntero no basta (`[1]` no es un Text aunque sea
+                // puntero): hay que leer la palabra de clase
+                let want_cls: u8 = match b.as_str() {
+                    "Text" => 1,
+                    "Bytes" => 3,
+                    _ => 0,
+                };
+                let class_check = want_cls != 0
+                    && hint.map(|h| hint_other_class(h, aliases, want_cls))
+                        .unwrap_or(false);
+                if (mixed || class_check) && matches!(b.as_str(), "Int" | "Text" | "Bytes") {
                     // clase por rangos de puntero (no solo >= BASE):
                     // un entero etiquetado >= 2^53 no es un puntero
                     // valido y debe caber en Int; uno chico en la
@@ -11531,7 +11543,20 @@ impl Asm {
                     self.mov_rax_imm32(if want_ptr { 0 } else { 1 });
                     self.jmp(&end_l);
                     self.mark(&ptr_l);
-                    self.mov_rax_imm32(if want_ptr { 1 } else { 0 });
+                    if class_check {
+                        let okc_l = self.label();
+                        self.cmp_rax_imm(STACK_FLOOR as i64);
+                        self.jcc(3, &sc_l); // jae: struct de pila -> no es Text/Bytes
+                        self.b.extend(&[0x48, 0x8B, 0x48, 0xF8]); // mov rcx, [rax-8] (clase)
+                        self.b.extend(&[0x48, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and rcx, 0xFF
+                        self.b.extend(&[0x48, 0x83, 0xF9, want_cls]); // cmp rcx, clase destino
+                        self.jcc(4, &okc_l); // je: clase destino
+                        self.jmp(&sc_l); // otra clase: no pertenece
+                        self.mark(&okc_l);
+                        self.mov_rax_imm32(1);
+                    } else {
+                        self.mov_rax_imm32(if want_ptr { 1 } else { 0 });
+                    }
                     self.mark(&end_l);
                 } else {
                     self.mov_rax_imm32(1)
@@ -11562,11 +11587,29 @@ impl Asm {
             Ty::Chan(_, ..) | Ty::Shared(_, ..) | Ty::Permit(_, ..) | Ty::Func(..) => {
                 let mixed = hint.map(|h| erased_mix(h, aliases, true))
                     .unwrap_or(false);
-                if mixed {
+                let want_cls: u8 = match &t {
+                    Ty::Func(..) => 6,
+                    Ty::Chan(..) => 7,
+                    _ => 0,
+                };
+                let class_check = want_cls != 0
+                    && hint.map(|h| hint_other_class(h, aliases, want_cls))
+                        .unwrap_or(false);
+                if mixed || class_check {
                     let ok_l = self.label();
                     self.mov_rax_r9();
                     emit_ptr_class_jump(self, &ok_l, &false_l, false);
                     self.mark(&ok_l);
+                    if class_check {
+                        let okc_l = self.label();
+                        self.b.extend(&[0x48, 0x8B, 0x48, 0xF8]); // mov rcx, [rax-8] (clase)
+                        self.b.extend(&[0x48, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and rcx, 0xFF
+                        self.b.extend(&[0x48, 0x83, 0xF9, want_cls]); // cmp rcx, clase destino
+                        self.jcc(4, &okc_l); // je: clase destino
+                        self.mov_rax_imm32(0);
+                        self.jmp(&end_l);
+                        self.mark(&okc_l);
+                    }
                     self.mov_rax_imm32(1);
                     self.jmp(&end_l);
                     self.mark(&false_l);
@@ -11653,6 +11696,24 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.jmp(&end_l);
                 self.mark(&nz_l);
+                // clase dinamica (T-0028 etapa C): sin pista de
+                // layout concluyente, un puntero ajeno se lee como
+                // [len][e0..] y la pertenencia sale falsa
+                if hint.map(|h| hint_other_class(h, aliases, 2)).unwrap_or(false) {
+                    let bad_l = self.label();
+                    let okc_l = self.label();
+                    self.mov_rax_r9();
+                    self.cmp_rax_imm(STACK_FLOOR as i64);
+                    self.jcc(3, &bad_l); // jae: pila -> no es lista
+                    self.b.extend(&[0x48, 0x8B, 0x48, 0xF8]); // mov rcx, [rax-8] (clase)
+                    self.b.extend(&[0x48, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and rcx, 0xFF
+                    self.b.extend(&[0x48, 0x83, 0xF9, 2]); // cmp rcx, clase destino
+                    self.jcc(4, &okc_l); // je: clase List
+                    self.mark(&bad_l);
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                    self.mark(&okc_l);
+                }
                 // T-0023: recorrer [len][e0..] probando cada elemento
                 // contra elem. [rsp]=i, [rsp+8]=ptr (r9 se restaura al
                 // salir: el contrato de emit_fits preserva R9).
@@ -11733,6 +11794,22 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.jmp(&end_l);
                 self.mark(&nz_l);
+                // clase dinamica (T-0028 etapa C): como en List
+                if hint.map(|h| hint_other_class(h, aliases, 5)).unwrap_or(false) {
+                    let bad_l = self.label();
+                    let okc_l = self.label();
+                    self.mov_rax_r9();
+                    self.cmp_rax_imm(STACK_FLOOR as i64);
+                    self.jcc(3, &bad_l); // jae: pila -> no es mapa
+                    self.b.extend(&[0x48, 0x8B, 0x48, 0xF8]); // mov rcx, [rax-8] (clase)
+                    self.b.extend(&[0x48, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and rcx, 0xFF
+                    self.b.extend(&[0x48, 0x83, 0xF9, 5]); // cmp rcx, clase destino
+                    self.jcc(4, &okc_l); // je: clase Map
+                    self.mark(&bad_l);
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                    self.mark(&okc_l);
+                }
                 // pertenencia par a par: clave contra k, valor
                 // contra v (como List, con paso de 16 por par, o 24
                 // si el valor va pareado segun el layout real;
@@ -11921,6 +11998,21 @@ impl Asm {
                 self.mov_rax_imm32(0);
                 self.jmp(&end_l);
                 self.mark(&ptr_l);
+                // clase dinamica (T-0028 etapa C): el id nominal
+                // de una palabra ajena (el len de una lista) puede
+                // colar por coincidencia; en heap la clase manda
+                if hint.map(|h| hint_other_class(h, aliases, 4)).unwrap_or(false) {
+                    let okc_l = self.label();
+                    self.cmp_rax_imm(STACK_FLOOR as i64);
+                    self.jcc(3, &okc_l); // jae: struct en pila, manda el id
+                    self.b.extend(&[0x48, 0x8B, 0x48, 0xF8]); // mov rcx, [rax-8] (clase)
+                    self.b.extend(&[0x48, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and rcx, 0xFF
+                    self.b.extend(&[0x48, 0x83, 0xF9, 4]); // cmp rcx, clase destino
+                    self.jcc(4, &okc_l); // je: clase Struct
+                    self.mov_rax_imm32(0);
+                    self.jmp(&end_l);
+                    self.mark(&okc_l);
+                }
                 // identidad nominal: la palabra 0 debe ser el id
                 // de un constructor con esta misma forma (una
                 // lista/mapa/otro struct no cuela por el hueco de
@@ -12750,6 +12842,36 @@ fn list_elem_hint(hint: &Ty, aliases: &Aliases) -> Option<Ty> {
     let mut acc = None;
     walk(hint, aliases, &mut acc, 0);
     acc
+}
+
+/// ¿La pista de origen admite un valor puntero de clase
+/// distinta de `want` (o un `Any`)? En ese caso el fit debe
+/// leer la palabra de clase `[ptr-8]` del candidato: sin el
+/// chequeo, una lista de `Text | [Int]` colaba como `Text`
+/// (T-0028 etapa C). Clases: 1 Text, 2 List, 3 Bytes,
+/// 4 Struct, 5 Map, 6 Closure, 7 Chan; 0 comodin (Any/handles).
+fn hint_other_class(h: &Ty, aliases: &Aliases, want: u8) -> bool {
+    fn cls(t: &Ty, aliases: &Aliases, depth: usize) -> Option<u8> {
+        if depth > 32 {
+            return None;
+        }
+        match resolve(t, aliases) {
+            Ty::Base(b) if b == "Text" => Some(1),
+            Ty::Base(b) if b == "Bytes" => Some(3),
+            Ty::List(..) => Some(2),
+            Ty::Struct(_) => Some(4),
+            Ty::Map(..) => Some(5),
+            Ty::Func(..) => Some(6),
+            Ty::Chan(..) => Some(7),
+            Ty::Any | Ty::Shared(..) | Ty::Permit(..) => Some(0),
+            Ty::Where { base, .. } => cls(&base, aliases, depth + 1),
+            _ => None,
+        }
+    }
+    union_members(h, aliases, false)
+        .iter()
+        .any(|m| matches!(cls(m, aliases, 0), Some(c) if c != want))
+        || matches!(cls(h, aliases, 0), Some(c) if c != want)
 }
 
 fn erased_mix(hint: &Ty, aliases: &Aliases, want_ptr: bool) -> bool {
