@@ -153,6 +153,8 @@ ABI exista; `extern` no es palabra reservada.
 
 - Toda brecha nueva: ticket con reproducción mínima y regresión.
 - Suite siempre verde; paridad por tupla completa (rc, stdout, stderr).
+- **T-0040** (cerrado): el lookahead de constructores del
+  espec no exigía `(` y mal-parseaba `id op id:`.
 - **T-0039** (cerrado): la salida era no determinista con
   varios structs (se iteraba el `HashMap` de alias al emitir
   impresoras); claves ordenadas, mismo SHA-256 en cada corrida.

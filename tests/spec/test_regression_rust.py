@@ -5505,5 +5505,40 @@ class TestExternHonestRFC0009(RustBase):
         self.assertEqual(tuple_c, tuple_s)
 
 
+class TestSpecCtorLookahead(RustBase):
+    # T-0040: el lookahead de constructor del espec no exigia '(';
+    # `id op id:` se mal-parseaba como constructor.
+    def test_mapa_con_clave_comparada(self):
+        files = {"main.tino":
+                 "main(): none\n"
+                 "    a: Int = 1\n"
+                 "    b: Int = 2\n"
+                 "    m = [a == b: 10, true: 20]\n"
+                 "    print(m)\n"}
+        _src, _exe, _c, tuple_c, tuple_s = self.run_both(files)
+        self.assertEqual(tuple_c, tuple_s)
+
+    def test_ctor_real_sigue(self):
+        files = {"main.tino":
+                 "Punto = (x: Int, y: Int)\n"
+                 "main(): none\n"
+                 "    print(Punto(x: 1, y: 2))\n"}
+        _src, _exe, _c, tuple_c, tuple_s = self.run_both(files)
+        self.assertEqual(tuple_c, tuple_s)
+
+    def test_if_con_literal_dos_puntos(self):
+        for rhs in ("none", "true"):
+            with self.subTest(rhs=rhs):
+                files = {"main.tino":
+                         "main(): none\n"
+                         "    x: Int = 1\n"
+                         f"    if x == {rhs}:\n"
+                         "        print(1)\n"}
+                src, _exe, _cert, rc, err = self.compile(files)
+                self.assertEqual(rc, 2, err)
+                self.assertEqual(
+                    run([sys.executable, SPEC, src]), (2, "", err))
+
+
 if __name__ == "__main__":
     unittest.main()

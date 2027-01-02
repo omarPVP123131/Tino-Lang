@@ -1163,7 +1163,8 @@ class Parser:
                         t[2], t[3], 3)
                 self.expect_op(")")
                 return _node("old", t[2], name=nt[1], col=t[3])
-            if (self.peek()[0] == "op" and self.peek(1)[0] == "id"
+            if (self.peek()[0] == "op" and self.peek()[1] == "("
+                    and self.peek(1)[0] == "id"
                     and self.peek(2)[0] == "op" and self.peek(2)[1] == ":"):
                 self.next()  # '('
                 args = []
