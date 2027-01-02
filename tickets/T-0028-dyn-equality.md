@@ -175,3 +175,28 @@ retornos e `if` como expresión, y también en `while`.
 Regresiones: `condicion_int_bool` en
 `TestDynamicEqualityT0028` y `condicion_*_no_bool` /
 `condicion_bucle_entero` en `TestAuditTail`.
+
+### Etapa D2: mapas por variable y de distinto stride imprimen (2026-12-21)
+
+La palabra de clase de un mapa guarda su forma (`5 | id<<8`):
+stride y pareados de clave/valor con las impresoras de tag 0,
+en la tabla `.MAPSHAPES`. `q_dyn` despacha la clase 5 a
+`q_dyn_map`, espejo runtime de `emit_map_printer`. `dyn_printable`
+(ambos predicados) admite mapas con clave/valor despachables,
+salvo mezclas `Bool`/numericas en la clave (su forma viaja en el
+slot, no en la palabra de clase).
+
+Dos hallazgos al cablear: (1) el checker re-tipaba un literal de
+mapa pareado hacia union mixta (`[Text: Real] | [Text: Int]`) al
+plano uniforme, perdiendo la forma flotante (los bits se
+imprimian enteros); ahora un literal ya pareado por su tipo
+propio se construye pareado con su forma y la forma viaja en el
+objeto. (2) `emit_map_setter` dereferenciaba el nodo `e` crudo,
+que en `IndexAssign` es un temporal clonado ya liberado:
+puntero colgante latente (nadie lo tocaba); el tipo valor ahora
+viaja explicito en el registro del setter.
+
+Regresiones movidas de honestos a paridad:
+`imprimir_union_mapas_distinto_stride`, `mapas_distintas_firmas`,
+`guarda_con_origen_no_despachable`, `mapas_layout_distinto`.
+Suite 404/701, oraculo 89/89.

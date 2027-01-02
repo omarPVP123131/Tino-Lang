@@ -216,6 +216,12 @@ struct Asm {
     /// palabra de clase de un cierre guarda 6 | id<<8; id 0 =
     /// literal anonimo). Vec<(nombre, blob [len][bytes])>.
     fn_names: Vec<(String, String)>,
+    /// T-0028 etapa D2: formas de mapa para q_dyn_map
+    /// (stride, clave pareada, valor pareado, impresora tag-0 de
+    /// clave, impresora tag-0 de valor) indexadas por id-1; la
+    /// palabra de clase guarda 5 | id<<8.
+    map_shapes: Vec<(i64, bool, bool, String, String)>,
+    map_shape_map: std::collections::HashMap<String, i64>,
     user_funcs: std::collections::HashSet<String>,
     /// T-0026 fase 1: tipos de parametro por funcion definida
     fn_param_tys: HashMap<String, Vec<Ty>>,
@@ -238,7 +244,7 @@ struct Asm {
     /// impresoras de mapas: (etiqueta, tipo clave, tipo valor)
     map_printers: Vec<(String, Ty, Ty)>,
     /// setters de mapas: (etiqueta, tipo clave, valor pareado, nodo)
-    map_setters: Vec<(String, Ty, bool, bool, *const tino_syntax::parser::Node)>,
+    map_setters: Vec<(String, Ty, Ty, bool, bool, *const tino_syntax::parser::Node)>,
     /// impresoras de `T or none`: (etiqueta, tipo no-none)
     opt_printers: Vec<(String, Ty)>,
 }
@@ -258,6 +264,8 @@ impl Asm {
             ctor_map: HashMap::new(),
             atom_slots: Vec::new(),
             fn_names: Vec::new(),
+            map_shapes: Vec::new(),
+            map_shape_map: std::collections::HashMap::new(),
             user_funcs: std::collections::HashSet::new(),
             fn_param_tys: HashMap::new(),
             str_n: 0,
@@ -698,6 +706,56 @@ impl Asm {
         let lbl = self.str_blob(v);
         self.fn_names.push((name.to_string(), lbl));
         self.fn_names.len() as i64
+    }
+
+    /// Impresora del payload con tag 0 (forma entera/presente)
+    /// en un mapa pareado: espejo de los brazos de tag de
+    /// emit_map_printer (bool-mix y union numerica van directos
+    /// a q_int; la base de presencia a su impresora anidada).
+    fn tag0_printer(t: &Ty, aliases: &Aliases, is_key: bool) -> String {
+        if bool_scalar_mix(t, aliases) || numeric_union_real(t, aliases) {
+            return "q_int".into();
+        }
+        let base = if is_key {
+            presence_key_base(t, aliases)
+        } else {
+            presence_strip(t, aliases)
+        };
+        match base {
+            Some(b) => q_printer_nested(&b, aliases),
+            None => q_printer_nested(t, aliases),
+        }
+    }
+
+    /// Id (1-based) de la forma de un mapa: su word de clase
+    /// (5 | id<<8) viaja con el objeto para q_dyn_map.
+    fn map_shape_id(
+        &mut self,
+        k: &Ty,
+        v: &Ty,
+        pk: bool,
+        pv: bool,
+        aliases: &Aliases,
+    ) -> i64 {
+        let key = format!(
+            "{}|{}|{}|{}",
+            list_tag(k, aliases),
+            list_tag(v, aliases),
+            pk,
+            pv
+        );
+        if let Some(&i) = self.map_shape_map.get(&key) {
+            return i;
+        }
+        register_print_ty(self, k, aliases);
+        register_print_ty(self, v, aliases);
+        let stride = map_stride(pv, pk);
+        let kpr = Self::tag0_printer(k, aliases, true);
+        let vpr = Self::tag0_printer(v, aliases, false);
+        self.map_shapes.push((stride, pk, pv, kpr, vpr));
+        let id = self.map_shapes.len() as i64;
+        self.map_shape_map.insert(key, id);
+        id
     }
 
     fn atom_id(&mut self, name: &str) -> i32 {
@@ -1365,6 +1423,15 @@ fn dyn_printable(t: &Ty, aliases: &Aliases) -> bool {
             }),
             Ty::List(e, ..) => {
                 !elem_paired(&e, aliases) && go(&e, aliases, depth + 1)
+            }
+            Ty::Map(k, v, ..) => {
+                (go(&k, aliases, depth + 1) || printable_static(&k, aliases))
+                    && (go(&v, aliases, depth + 1)
+                        || printable_static(&v, aliases))
+                    && !bool_scalar_mix(&k, aliases)
+                    && !(numeric_union_real(&k, aliases)
+                        && ty_admits_none(&k, aliases)
+                        && presence_key_base(&k, aliases).is_none())
             }
             Ty::Union(a, b) => {
                 go(&a, aliases, depth + 1) && go(&b, aliases, depth + 1)
@@ -2371,6 +2438,7 @@ fn register_lit_list_printer(a: &mut Asm, elem_printers: Vec<String>) -> String 
 fn register_map_setter(
     a: &mut Asm,
     kt: &Ty,
+    vt: &Ty,
     paired_v: bool,
     paired_k: bool,
     e: &Node,
@@ -2390,10 +2458,11 @@ fn register_map_setter(
     if paired_k {
         name.push_str("kp");
     }
-    if !a.map_setters.iter().any(|(n, _, _, _, _)| *n == name) {
+    if !a.map_setters.iter().any(|(n, _, _, _, _, _)| *n == name) {
         a.map_setters.push((
             name.clone(),
             kt.clone(),
+            vt.clone(),
             paired_v,
             paired_k,
             e as *const Node,
@@ -2535,12 +2604,13 @@ impl Asm {
     fn register_map_setter(
         &mut self,
         kt: &Ty,
+        vt: &Ty,
         paired_v: bool,
         paired_k: bool,
         e: &Node,
         aliases: &Aliases,
     ) -> Result<String, StaticError> {
-        register_map_setter(self, kt, paired_v, paired_k, e, aliases)
+        register_map_setter(self, kt, vt, paired_v, paired_k, e, aliases)
     }
 }
 
@@ -2712,6 +2782,7 @@ fn emit_map_setter(
     a: &mut Asm,
     name: &str,
     kt: &Ty,
+    vt: &Ty,
     paired_v: bool,
     paired_k: bool,
     e: &Node,
@@ -2845,7 +2916,14 @@ fn emit_map_setter(
     a.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = ndst
     a.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
-    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+    // clase Map con la forma del setter (5 | id<<8). Ojo: `e`
+    // puede ser un temporal ya liberado (IndexAssign), por eso
+    // el tipo valor viaja explicito desde el registro.
+    let _ = e;
+    let sid = a.map_shape_id(kt, vt, paired_k, paired_v, aliases);
+    let cw5: i32 = 5 | ((sid as i32) << 8);
+    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8]);
+    a.b.extend(&cw5.to_le_bytes());
 
     // [rax] = rax (vigente); [rax+8] = newcap; [rax+16] = n
     a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
@@ -3577,11 +3655,12 @@ pub fn compile(
     // ---- setters de mapas ----
     let mut si = 0;
     while si < a.map_setters.len() {
-        let (sname, skt, spaired, spk, snode) = a.map_setters[si].clone();
+        let (sname, skt, svt, spaired, spk, snode) = a.map_setters[si].clone();
         emit_map_setter(
             &mut a,
             &sname,
             &skt,
+            &svt,
             spaired,
             spk,
             unsafe { &*snode },
@@ -3620,6 +3699,19 @@ pub fn compile(
     a.mark(".FNNAMES");
     for (_n, lbl) in &fnames {
         a.abs.push((a.here(), lbl.clone()));
+        a.b.extend(&0u64.to_le_bytes());
+    }
+
+    // tabla de formas de mapa: [stride][pk][pv][kpr][vpr] (40 B)
+    let shapes = a.map_shapes.clone();
+    a.mark(".MAPSHAPES");
+    for (stride, pk, pv, kpr, vpr) in &shapes {
+        a.b.extend(&stride.to_le_bytes());
+        a.b.extend(&(*pk as i64).to_le_bytes());
+        a.b.extend(&(*pv as i64).to_le_bytes());
+        a.abs.push((a.here(), kpr.clone()));
+        a.b.extend(&0u64.to_le_bytes());
+        a.abs.push((a.here(), vpr.clone()));
         a.b.extend(&0u64.to_le_bytes());
     }
 
@@ -5469,15 +5561,27 @@ impl Asm {
                                 0,
                             )
                     });
+                let vt_lit = match resolve(&e.ty(), aliases) {
+                    Ty::Map(_, v, ..) => (*v).clone(),
+                    _ => Ty::Base("Int".into()),
+                };
                 let setter = self.register_map_setter(
-                    &kt, paired_v, paired_k, e, aliases,
+                    &kt, &vt_lit, paired_v, paired_k, e, aliases,
                 )?;
                 let npair = pairs.len() as i64;
                 heap_alloc(
                     self,
                     24 + map_stride(paired_v, paired_k) * npair,
                 );
-                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+                // clase Map con su forma (5 | id<<8)
+                let vt_of = match resolve(&e.ty(), aliases) {
+                    Ty::Map(_, v, ..) => (*v).clone(),
+                    _ => Ty::Base("Int".into()),
+                };
+                let sid = self.map_shape_id(&kt, &vt_of, paired_k, paired_v, aliases);
+                let cw5: i32 = 5 | ((sid as i32) << 8);
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8]);
+                self.b.extend(&cw5.to_le_bytes());
 
                 // [rax] = rax (vigente); [rax+8] = capacidad = npair;
                 // [rax+16] = 0 (largo)
@@ -5564,16 +5668,17 @@ impl Asm {
                     self.mark(&fail_l);
                     // mapa temporal en la forma origen
                     let src_r = resolve(&e.src_ty_or_ty(), aliases);
-                    let (skt, paired_v_s, paired_k_s) = match &src_r {
-                        Ty::Map(sk, _, ..) => (
+                    let (skt, svt_s, paired_v_s, paired_k_s) = match &src_r {
+                        Ty::Map(sk, sv, ..) => (
                             (**sk).clone(),
+                            (**sv).clone(),
                             map_paired(&src_r, aliases),
                             map_key_paired(sk, aliases),
                         ),
                         _ => unreachable!(),
                     };
                     let setter_s = self.register_map_setter(
-                        &skt, paired_v_s, paired_k_s, e, aliases,
+                        &skt, &svt_s, paired_v_s, paired_k_s, e, aliases,
                     )?;
                     heap_alloc(
                         self,
@@ -7243,7 +7348,11 @@ impl Asm {
                 self.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
                 self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
-                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+                // clase Map con la forma del destino (5 | id<<8)
+                let sid = self.map_shape_id(&dst_kty, &dst_vty, dst_pk, dst_paired_v, aliases);
+                let cw5: i32 = 5 | ((sid as i32) << 8);
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8]);
+                self.b.extend(&cw5.to_le_bytes());
 
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 // r15 = dst, r14 = origen, r13 = n, r12 = i
@@ -7627,6 +7736,10 @@ impl Asm {
                         },
                     };
                     let paired_k_step = map_key_paired(&ckt, aliases);
+                    let cvt: Ty = match resolve(&cont_ty, aliases) {
+                        Ty::Map(_, v2, ..) => (*v2).clone(),
+                        _ => Ty::Base("Int".into()),
+                    };
                     if !paired_step {
                         let dst_ty0 = path_leaf_ty(
                             &assign_dst_ty(st, frame),
@@ -7708,6 +7821,7 @@ impl Asm {
                     };
                     let setter = self.register_map_setter(
                         &kt,
+                        &cvt,
                         paired_step,
                         paired_k_step,
                         &idx_node,
@@ -17241,6 +17355,7 @@ fn emit_dyn_printer(a: &mut Asm) {
     a.b.extend(&[0x48, 0x81, 0xE0, 0xFF, 0x00, 0x00, 0x00]); // and rax, 0xFF (la clase baja; los ids van arriba)
     let text_l = a.label();
     let list_l = a.label();
+    let map_l = a.label();
     let bytes_l = a.label();
     let func_l = a.label();
     let chan_l = a.label();
@@ -17252,6 +17367,8 @@ fn emit_dyn_printer(a: &mut Asm) {
     a.jcc(4, &bytes_l); // clase Bytes
     a.b.extend(&[0x48, 0x83, 0xF8, 4]);
     a.jcc(4, &struct_l); // clase Struct (heap)
+    a.b.extend(&[0x48, 0x83, 0xF8, 5]);
+    a.jcc(4, &map_l); // clase Map
     a.b.extend(&[0x48, 0x83, 0xF8, 6]);
     a.jcc(4, &func_l); // clase Closure
     a.b.extend(&[0x48, 0x83, 0xF8, 7]);
@@ -17269,6 +17386,10 @@ fn emit_dyn_printer(a: &mut Asm) {
     a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
     a.pop_reg(Reg::Rbx);
     a.jmp("q_dyn_list");
+    a.mark(&map_l);
+    a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+    a.pop_reg(Reg::Rbx);
+    a.jmp("q_dyn_map");
     a.mark(&struct_l);
     a.b.extend(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
     a.pop_reg(Reg::Rbx);
@@ -17367,6 +17488,186 @@ fn emit_dyn_list_printer(a: &mut Asm) {
     a.b.push(0xC3); // ret
 }
 
+/// Llama a `label` con rbx/r12-r15 salvados (q_dyn_map los usa
+/// como estado del bucle; las impresoras no los preservan).
+fn saved_call_label(a: &mut Asm, label: &str) {
+    for r in [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15] {
+        a.push_reg(r);
+    }
+    a.call(label);
+    for r in [Reg::R15, Reg::R14, Reg::R13, Reg::R12, Reg::Rbx] {
+        a.pop_reg(r);
+    }
+}
+
+/// Como `saved_call_label` pero al puntero de codigo en rax.
+fn saved_call_rax(a: &mut Asm) {
+    for r in [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15] {
+        a.push_reg(r);
+    }
+    a.b.extend(&[0xFF, 0xD0]); // call rax
+    for r in [Reg::R15, Reg::R14, Reg::R13, Reg::R12, Reg::Rbx] {
+        a.pop_reg(r);
+    }
+}
+
+/// q_dyn_map: rdi = mapa; la forma ([stride][pk][pv][kpr][vpr],
+/// 40 bytes) se lee de .MAPSHAPES por el id de la palabra de
+/// clase. Espejo de emit_map_printer con la forma en runtime.
+fn emit_dyn_map_printer(a: &mut Asm) {
+    a.mark("q_dyn_map");
+    a.emit_resolve_map(Reg::Rdi); // rdi = mapa vigente
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.push_reg(Reg::R15);
+    a.mov_rr(Reg::Rbx, Reg::Rdi); // rbx = mapa
+    a.load_mem(Reg::R12, Reg::Rdi, 16); // r12 = n restante
+    a.b.extend(&[0x4D, 0x31, 0xED]); // xor r13, r13 (i)
+    a.b.extend(&[0x48, 0x8B, 0x43, 0xF8]); // mov rax, [rbx-8] (clase|forma)
+    a.b.extend(&[0x48, 0xC1, 0xE8, 0x08]); // shr rax, 8 (id de forma)
+    let noform_l = a.label();
+    a.b.extend(&[0x48, 0x85, 0xC0]); // test rax, rax
+    a.jcc(4, &noform_l); // je: sin forma (nada que recorrer con cierre)
+    a.b.extend(&[0x48, 0xFF, 0xC8]); // dec rax (indice)
+    a.b.extend(&[0x48, 0x69, 0xC0, 40, 0, 0, 0]); // imul rax, rax, 40
+    a.movabs_r64(Reg::Rcx, 0); // .MAPSHAPES
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".MAPSHAPES".into()));
+    a.b.extend(&[0x48, 0x01, 0xC1]); // add rcx, rax
+    a.mov_rr(Reg::R14, Reg::Rcx); // r14 = entrada de forma
+    a.load_mem(Reg::R15, Reg::R14, 0); // r15 = stride
+    let body_l = a.label();
+    a.jmp(&body_l);
+    a.mark(&noform_l);
+    a.b.extend(&[0x4D, 0x31, 0xE4]); // xor r12, r12 (n = 0)
+    a.mark(&body_l);
+    a.b.extend(&[0xB1, 0x5B]); // '['
+    emit_write_byte(a);
+    let loop_l = a.label();
+    let fin_l = a.label();
+    let sin_sep = a.label();
+    a.mark(&loop_l);
+    a.b.extend(&[0x49, 0x83, 0xFC, 0x00]); // cmp r12, 0
+    a.jcc(4, &fin_l); // je: fin
+    a.b.extend(&[0x4D, 0x83, 0xFD, 0x00]); // cmp r13, 0
+    a.jcc(4, &sin_sep); // je: primero, sin separador
+    a.b.extend(&[0xB1, 0x2C]); // ','
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // ' '
+    emit_write_byte(a);
+    a.mark(&sin_sep);
+    // rax = rbx + 24 + stride*i (slot de la clave)
+    a.mov_rr(Reg::Rax, Reg::R13);
+    a.mov_rr(Reg::Rcx, Reg::R15);
+    a.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+    a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
+    a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24
+    // clave: despacho por tag si pareada (2 none, 3 bool, 0 forma, 1 real)
+    a.load_mem(Reg::Rcx, Reg::R14, 8); // paired_k
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let kflat_l = a.label();
+    a.jcc(4, &kflat_l); // je: clave plana
+    a.load_mem(Reg::Rcx, Reg::R14, 16); // paired_v
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let kt16_l = a.label();
+    a.jcc(4, &kt16_l); // je: ktag a +16 (sin tag de valor)
+    a.b.extend(&[0x48, 0x8B, 0x48, 0x18]); // mov rcx, [rax+24] (ktag)
+    let ktd_l = a.label();
+    a.jmp(&ktd_l);
+    a.mark(&kt16_l);
+    a.b.extend(&[0x48, 0x8B, 0x48, 0x10]); // mov rcx, [rax+16] (ktag)
+    a.mark(&ktd_l);
+    a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax] (payload)
+    let k_none = a.label();
+    let k_bool = a.label();
+    let k_tag0 = a.label();
+    let k_fin = a.label();
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x02]);
+    a.jcc(4, &k_none); // tag 2: ausente
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x03]);
+    a.jcc(4, &k_bool); // tag 3: Bool
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    a.jcc(4, &k_tag0); // tag 0: forma entera/presente
+    saved_call_label(a, "q_real_f"); // tag 1: flotante
+    a.jmp(&k_fin);
+    a.mark(&k_none);
+    saved_call_label(a, "q_none");
+    a.jmp(&k_fin);
+    a.mark(&k_bool);
+    saved_call_label(a, "q_bool");
+    a.jmp(&k_fin);
+    a.mark(&k_tag0);
+    a.load_mem(Reg::Rax, Reg::R14, 24); // impresora de clave (tag 0)
+    saved_call_rax(a);
+    a.mark(&k_fin);
+    let kval_l = a.label();
+    a.jmp(&kval_l);
+    a.mark(&kflat_l);
+    a.b.extend(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+    a.load_mem(Reg::Rax, Reg::R14, 24);
+    saved_call_rax(a);
+    a.mark(&kval_l);
+    a.b.extend(&[0xB1, 0x3A]); // ':'
+    emit_write_byte(a);
+    a.b.extend(&[0xB1, 0x20]); // ' '
+    emit_write_byte(a);
+    // valor: rax = par (recomputado; las llamadas lo pisan)
+    a.mov_rr(Reg::Rax, Reg::R13);
+    a.mov_rr(Reg::Rcx, Reg::R15);
+    a.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+    a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
+    a.b.extend(&[0x48, 0x83, 0xC0, 0x18]); // add rax, 24 (par)
+    a.load_mem(Reg::Rcx, Reg::R14, 16); // paired_v
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let vflat_l = a.label();
+    a.jcc(4, &vflat_l); // je: valor plano
+    a.b.extend(&[0x48, 0x8B, 0x48, 0x10]); // mov rcx, [rax+16] (vtag)
+    a.b.extend(&[0x48, 0x8B, 0x78, 0x08]); // mov rdi, [rax+8] (payload)
+    let v_none = a.label();
+    let v_bool = a.label();
+    let v_tag0 = a.label();
+    let v_fin = a.label();
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x02]);
+    a.jcc(4, &v_none);
+    a.b.extend(&[0x48, 0x83, 0xF9, 0x03]);
+    a.jcc(4, &v_bool);
+    a.b.extend(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    a.jcc(4, &v_tag0);
+    saved_call_label(a, "q_real_f");
+    a.jmp(&v_fin);
+    a.mark(&v_none);
+    saved_call_label(a, "q_none");
+    a.jmp(&v_fin);
+    a.mark(&v_bool);
+    saved_call_label(a, "q_bool");
+    a.jmp(&v_fin);
+    a.mark(&v_tag0);
+    a.load_mem(Reg::Rax, Reg::R14, 32); // impresora de valor (tag 0)
+    saved_call_rax(a);
+    a.mark(&v_fin);
+    let vdone_l = a.label();
+    a.jmp(&vdone_l);
+    a.mark(&vflat_l);
+    a.b.extend(&[0x48, 0x8B, 0x78, 0x08]); // mov rdi, [rax+8]
+    a.load_mem(Reg::Rax, Reg::R14, 32);
+    saved_call_rax(a);
+    a.mark(&vdone_l);
+    a.b.extend(&[0x49, 0xFF, 0xC5]); // inc r13
+    a.b.extend(&[0x49, 0xFF, 0xCC]); // dec r12
+    a.jmp(&loop_l);
+    a.mark(&fin_l);
+    a.b.extend(&[0xB1, 0x5D]); // ']'
+    emit_write_byte(a);
+    a.pop_reg(Reg::R15);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
 fn emit_helpers(a: &mut Asm, frame: &Frame) {
     // fail_index: rdi = idx, rsi = n, rdx = line; imprime el mismo
     // mensaje que el oraculo (RFC 0004, seccion 8) y sale con codigo 1.
@@ -17380,6 +17681,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     emit_textq(a);
     emit_dyn_printer(a);
     emit_dyn_list_printer(a);
+    emit_dyn_map_printer(a);
     emit_text_cat(a);
     emit_text_len(a);
     emit_eq_bytes(a);

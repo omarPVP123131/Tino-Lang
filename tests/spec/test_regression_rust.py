@@ -534,6 +534,11 @@ class TestDynamicEqualityT0028(RustBase):
     contenedor manda el `==` de Python (True == 1)."""
 
     CASES = {
+        "imprimir_union_mapas_distinto_stride": (
+            "main(): none\n"
+            "    xs = [[[\"a\": 1, \"b\": 2.5], [\"a\": 1]]]\n"
+            "    print(xs)\n"
+        ),
         "mezcla_int_texto_escalar": (
             "main(): none\n"
             "    x: Int | Text = 1\n"
@@ -819,11 +824,6 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    x: Text | [Int] = \"a\"\n"
             "    print([x, 1] == [\"a\", 1])\n"
-        ),
-        "imprimir_union_mapas_distinto_stride": (
-            "main(): none\n"
-            "    xs = [[[\"a\": 1, \"b\": 2.5], [\"a\": 1]]]\n"
-            "    print(xs)\n"
         ),
     }
 
@@ -3576,7 +3576,18 @@ class TestUndispatchableUnionsT0029(RustBase):
             "    xs = [[1], [\"a\"]]\n"
             "    print(xs)\n"
         ),
-"mapa_o_none_en_lista": (
+        "mapas_distintas_firmas": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1, \"b\": 2.5], [\"a\": 1]]\n"
+            "    print(xs)\n"
+        ),
+        "guarda_con_origen_no_despachable": (
+            "main(): none\n"
+            "    xs: [[Text: Int] | [Text: Real]] = [[\"a\": 1]]\n"
+            "    y: Int = xs[0]\n"
+            "    print(y)\n"
+        ),
+        "mapa_o_none_en_lista": (
             "main(): none\n"
             "    xs: [[Text: Int] | none] = [[\"a\": 1], none]\n"
             "    print(xs)\n"
@@ -3593,19 +3604,7 @@ class TestUndispatchableUnionsT0029(RustBase):
         ),
     }
 
-    REJECTED = {
-        "mapas_distintas_firmas": (
-            "main(): none\n"
-            "    xs = [[\"a\": 1, \"b\": 2.5], [\"a\": 1]]\n"
-            "    print(xs)\n"
-        ),
-        "guarda_con_origen_no_despachable": (
-            "main(): none\n"
-            "    xs: [[Text: Int] | [Text: Real]] = [[\"a\": 1]]\n"
-            "    y: Int = xs[0]\n"
-            "    print(y)\n"
-        ),
-    }
+    REJECTED = {}
 
     def test_dispatchable_unions_parity(self):
         for name, text in self.PARITY.items():
@@ -4192,8 +4191,9 @@ class TestMergedContainerSigs(RustBase):
     (todas listas con igual pareado de elemento, o todos mapas
     con igual pareado de valor): un unico impresor con el tipo
     fusionado despacha por posicion, como `[Int | Text]`. Con
-    clases distintas (mapas de 16 y 24 bytes) sigue el rc 2
-    honesto. Incluye la regresion del bucle infinito: el binder
+    clases distintas (mapas de 16 y 24 bytes) despacha la forma
+    guardada en la palabra de clase (T-0028 etapa D2). Incluye
+    la regresion del bucle infinito: el binder
     duplicaba el `none` al unir asignaciones y la impresora
     opt saltaba a si misma."""
 
@@ -4235,6 +4235,13 @@ class TestMergedContainerSigs(RustBase):
             "    xs: [[Text: Int] | [Text: Text]] = [[\"a\": 1]]\n"
             "    y: Int = xs[0]\n"
             "    print(y)\n"
+        ),
+        # mapas de 16 y 24 bytes: la forma viaja en la palabra
+        # de clase y q_dyn_map despacha por stride (T-0028 D2)
+        "mapas_layout_distinto": (
+            "main(): none\n"
+            "    xs = [[\"a\": 1], [\"a\": 2.5]]\n"
+            "    print(xs)\n"
         ),
         "guarda_lista_union": (
             "main(): none\n"
@@ -4286,12 +4293,6 @@ class TestMergedContainerSigs(RustBase):
             "main(): none\n"
             "    v: [Int] | [Text] | [Bool] = [true]\n"
             "    print(v)\n"
-        ),
-        # mapas de 16 y 24 bytes: clases de layout distintas
-        "mapas_layout_distinto": (
-            "main(): none\n"
-            "    xs = [[\"a\": 1], [\"a\": 2.5]]\n"
-            "    print(xs)\n"
         ),
     }
 

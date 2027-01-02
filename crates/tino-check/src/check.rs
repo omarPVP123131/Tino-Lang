@@ -670,6 +670,14 @@ fn dyn_printable_c(t: &Ty, aliases: &Aliases) -> bool {
             Ty::List(e, ..) => {
                 !Checker::is_paired_elem_ty(&e, aliases) && go(&e, aliases, depth + 1)
             }
+            Ty::Map(k, v, ..) => {
+                (go(&k, aliases, depth + 1) || printable_arg(&k, aliases))
+                    && (go(&v, aliases, depth + 1) || printable_arg(&v, aliases))
+                    && !bool_scalar_mix_c(&k, aliases)
+                    && !(numeric_real_c(&k, aliases)
+                        && has_none(&k, aliases)
+                        && !presence_key_ok_c(&k, aliases))
+            }
             Ty::Union(a, b) => {
                 go(&a, aliases, depth + 1) && go(&b, aliases, depth + 1)
             }
@@ -5322,15 +5330,30 @@ impl<'a> Checker<'a> {
                 } else if let Some((nty, ckt, cvt)) =
                     Self::union_map_dest(dest, self.aliases)
                 {
-                    // destino union de mapas mixto: plano uniforme
-                    if node.src_ty.borrow().is_none() {
-                        let orig = node.ty.borrow().clone();
-                        node.src_ty.replace(orig);
-                    }
-                    node.ty.replace(Some(nty));
-                    for (k, v) in pairs {
-                        self.retype_to(k, &ckt);
-                        self.retype_to(v, &cvt);
+                    // Un literal ya pareado por su tipo propio
+                    // (valores `Real` hacia `[Text: Real] |
+                    // [Text: Int]`) se construye pareado con su
+                    // forma: la impresora dinamica despacha por
+                    // la forma en la palabra de clase (T-0028 D2)
+                    // y el plano uniforme perderia la forma
+                    // flotante (los bits se imprimirian enteros).
+                    let lit_paired = match resolve(&orig, self.aliases) {
+                        Ty::Map(_, lv, ..) => {
+                            Self::is_paired_elem_ty(&lv, self.aliases)
+                        }
+                        _ => false,
+                    };
+                    if !lit_paired {
+                        // destino union de mapas mixto: plano uniforme
+                        if node.src_ty.borrow().is_none() {
+                            let orig = node.ty.borrow().clone();
+                            node.src_ty.replace(orig);
+                        }
+                        node.ty.replace(Some(nty));
+                        for (k, v) in pairs {
+                            self.retype_to(k, &ckt);
+                            self.retype_to(v, &cvt);
+                        }
                     }
                 }
             }
