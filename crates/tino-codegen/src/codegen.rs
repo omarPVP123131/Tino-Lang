@@ -655,12 +655,14 @@ impl Asm {
     }
     fn text_blob(&mut self, s: &str) -> String {
         let mut v = Vec::new();
+        v.extend(&1u64.to_le_bytes()); // clase Text en [ptr-8]
         v.extend(&(s.len() as u64).to_le_bytes());
         v.extend(s.as_bytes());
         self.str_blob(v)
     }
     fn bytes_blob(&mut self, bs: &[u8]) -> String {
         let mut v = Vec::new();
+        v.extend(&3u64.to_le_bytes()); // clase Bytes en [ptr-8]
         v.extend(&(bs.len() as u64).to_le_bytes());
         v.extend(bs);
         self.str_blob(v)
@@ -2750,7 +2752,7 @@ fn emit_map_setter(
     // bytes = 24 + paso*newcap -> rdx; alloc dinamico (rax = ndst)
     a.b.extend(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
     emit_stride_i(a, Reg::Rdx, Reg::Rax, stride);
-    a.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x20]); // add rdx, 32 (clase + cabecera)
     a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
     a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
     a.b.extend(&[0x4C, 0x8B, 0x01]); // mov r8, [rcx]
@@ -2758,6 +2760,9 @@ fn emit_map_setter(
     a.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
     a.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = ndst
+    a.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
+    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+
     // [rax] = rax (vigente); [rax+8] = newcap; [rax+16] = n
     a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
     a.b.extend(&[0x48, 0x89, 0x08]); // mov [rax], rcx
@@ -3134,6 +3139,7 @@ pub fn compile(
         init_depth(&mut a);
         // la tarea inicial: main (o el fragmento superior) como cierre
         heap_alloc(&mut a, 16);
+        a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
         a.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = clos
         a.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
         if checked.has_main {
@@ -3247,6 +3253,7 @@ pub fn compile(
         // heap_alloc preserva r10 y rbx.
         if frame.ncap > 0 {
             heap_alloc(&mut a, (8 + 16 * frame.ncap) as i64);
+            a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
             a.mov_rr(Reg::Rcx, Reg::Rax); // rcx = copia nueva
             for i in 0..(2 * frame.ncap + 1) {
                 let off = 8 * i as i32;
@@ -3648,8 +3655,9 @@ fn heap_alloc(a: &mut Asm, n: i64) {
     a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
     a.b.extend(&[0x48, 0x8B, 0x11]); // mov rdx, [rcx]
     a.b.extend(&[0x49, 0x89, 0xD0]); // mov r8, rdx
+    a.b.extend(&[0x49, 0x83, 0xC0, 0x08]); // add r8, 8 (prefijo de clase)
     a.b.extend(&[0x48, 0x81, 0xC2]); // add rdx, imm32
-    a.b.extend(&(n as i32).to_le_bytes());
+    a.b.extend(&((n + 8) as i32).to_le_bytes());
     a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8
 }
@@ -4353,6 +4361,7 @@ impl Asm {
                 Lit::Text(s) => {
                     let lbl = self.text_blob(s);
                     self.movabs_rax_label(&lbl);
+                    self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // rax = blob+8 (tras la clase)
                 }
                 Lit::Float(f) => {
                     self.movabs_rcx_imm(f.to_bits() as i64);
@@ -4361,6 +4370,7 @@ impl Asm {
                 Lit::Bytes(bs) => {
                     let lbl = self.bytes_blob(bs);
                     self.movabs_rax_label(&lbl);
+                    self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // rax = blob+8 (tras la clase)
                 }
                 Lit::None_ => self.mov_rax_imm32(0), // centinela de none
             },
@@ -4408,6 +4418,7 @@ impl Asm {
                 } else {
                     // funcion global como valor: cierre {codigo, 0 capturas}
                     heap_alloc(self, 16);
+                    self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
                     self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = obj
                     self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
                     self.abs.push((self.b.len(), format!("f_{name}")));
@@ -5014,6 +5025,7 @@ impl Asm {
                 let stride: i64 = if paired { 16 } else { 8 };
                 let n = elems.len() as i64;
                 heap_alloc(self, 8 + stride * n);
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 2, 0, 0, 0]); // clase 2 en [rax-8]
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = dst
                 self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
                 self.b.extend(&n.to_le_bytes());
@@ -5075,6 +5087,7 @@ impl Asm {
                     self.mark(&fail_l);
                     // lista pareada temporal con la forma origen
                     heap_alloc(self, 8 + 16 * n);
+                    self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 2, 0, 0, 0]); // clase 2 en [rax-8]
                     self.b.extend(&[0x48, 0xBA]); // movabs rdx, n
                     self.b.extend(&n.to_le_bytes());
                     self.b.extend(&[0x48, 0x89, 0x10]); // mov [rax], rdx
@@ -5359,6 +5372,8 @@ impl Asm {
                     self,
                     24 + map_stride(paired_v, paired_k) * npair,
                 );
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+
                 // [rax] = rax (vigente); [rax+8] = capacidad = npair;
                 // [rax+16] = 0 (largo)
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax
@@ -6185,6 +6200,7 @@ impl Asm {
                 let caps = e.captures.borrow().clone().unwrap_or_default();
                 let n = caps.len() as i64;
                 heap_alloc(self, 8 + 16 * n);
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 6, 0, 0, 0]); // clase 6 en [rax-8]
                 self.b.extend(&[0x48, 0x89, 0xC1]); // mov rcx, rax = objeto
                 self.b.extend(&[0x48, 0xBA]); // movabs rdx, codigo
                 self.abs.push((self.b.len(), format!("fn_{:x}", e as *const Node as usize)));
@@ -6880,7 +6896,7 @@ impl Asm {
                     ));
                 }
                 self.b.extend(&[0x48, 0xC1, 0xE2, if dst_paired { 0x04 } else { 0x03 }]); // shl rdx,3|4
-                self.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx,8
+                self.b.extend(&[0x48, 0x83, 0xC2, 0x10]); // add rdx,16 (clase + largo)
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
                 self.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
@@ -6889,6 +6905,9 @@ impl Asm {
                 self.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
                 self.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
+                self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 2, 0, 0, 0]); // clase 2 en [rax-8]
+
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 // r15 = dst, r14 = origen, r13 = n, r12 = i
                 self.b.extend(&[0x4C, 0x8B, 0x3C, 0x24]); // mov r15,[rsp]=dst
@@ -7001,6 +7020,8 @@ impl Asm {
                 }
                 self.b.extend(&[0x50]); // push origen
                 heap_alloc(self, total as i64); // rax = dst
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 4, 0, 0, 0]); // clase 4 en [rax-8]
+
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 // palabra 0: el id nominal viaja con la copia
                 self.b.extend(&[0x48, 0x8B, 0x44, 0x24, 0x08]); // mov rax,[rsp+8]
@@ -7107,7 +7128,7 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax = n
                 // bytes = 24 + paso_dst*n
                 emit_stride_i(self, Reg::Rdx, Reg::Rax, stride_dst);
-                self.b.extend(&[0x48, 0x83, 0xC2, 0x18]); // add rdx, 24
+                self.b.extend(&[0x48, 0x83, 0xC2, 0x20]); // add rdx, 32 (clase + cabecera)
                 // alloc dinamico: rax = bytes -> rax = dst
                 self.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
                 self.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
@@ -7116,6 +7137,9 @@ impl Asm {
                 self.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
                 self.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
                 self.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
+                self.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 5, 0, 0, 0]); // clase 5 en [rax-8]
+
                 self.b.extend(&[0x50]); // push dst  (=[dst][origen])
                 // r15 = dst, r14 = origen, r13 = n, r12 = i
                 self.b.extend(&[0x4C, 0x8B, 0x3C, 0x24]); // mov r15,[rsp]=dst
@@ -8133,6 +8157,7 @@ impl Asm {
                         Some(PatVal::Text(t)) => {
                             let tl = self.text_blob(t);
                             self.mov_rcx_label(&tl);
+                            self.b.extend(&[0x48, 0x83, 0xC1, 0x08]); // rcx = blob+8
                             self.emit_eq_shape(
                                 &arm.pat, &ss, &EqShape::Text, true,
                             )?;
@@ -8143,6 +8168,7 @@ impl Asm {
                         Some(PatVal::Bytes(bs)) => {
                             let bl = self.bytes_blob(bs);
                             self.mov_rcx_label(&bl);
+                            self.b.extend(&[0x48, 0x83, 0xC1, 0x08]); // rcx = blob+8
                             self.emit_eq_shape(
                                 &arm.pat, &ss, &EqShape::Bytes, true,
                             )?;
@@ -10823,10 +10849,12 @@ impl Asm {
             PatVal::Text(t) => {
                 let tl = self.text_blob(t);
                 self.mov_r9_label(&tl);
+                self.b.extend(&[0x49, 0x83, 0xC1, 0x08]); // r9 = blob+8
             }
             PatVal::Bytes(bs) => {
                 let bl = self.bytes_blob(bs);
                 self.mov_r9_label(&bl);
+                self.b.extend(&[0x49, 0x83, 0xC1, 0x08]); // r9 = blob+8
             }
         }
         register_print_ty(self, &pty, aliases);
@@ -15678,7 +15706,20 @@ impl Asm {
                     ctx.upto,
                 );
                 self.jcc(4, &fail); // je: UTF-8 invalido
-                self.mov_rr(Reg::Rax, Reg::Rcx);
+                // copia con clase Text: el `read` trae clase Bytes
+                // y el valor devuelto ya es Text
+                self.b.extend(&[0x51]); // push rcx (bytes)
+                self.b.extend(&[0x48, 0x8B, 0x39]); // mov rdi, [rcx]
+                self.b.extend(&[0x48, 0x83, 0xC7, 0x08]); // add rdi, 8
+                self.call("r_alloc"); // rax = copia
+                self.b.extend(&[0x59]); // pop rcx
+                self.b.extend(&[0x48, 0x8B, 0x11]); // mov rdx, [rcx]
+                self.b.extend(&[0x48, 0x89, 0x10]); // mov [rax], rdx
+                self.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 1, 0, 0, 0]); // clase Text
+                self.b.extend(&[0x48, 0x8D, 0x78, 0x08]); // lea rdi, [rax+8]
+                self.b.extend(&[0x48, 0x8D, 0x71, 0x08]); // lea rsi, [rcx+8]
+                self.b.extend(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
+                self.b.extend(&[0xF3, 0xA4]); // rep movsb
             }
             _ => return Err(internal("lib builtin: name")),
         }
@@ -16220,9 +16261,11 @@ fn emit_conc_runtime(a: &mut Asm) {
     a.store_mem(Rcx, Rdx, 0);
     a.movabs_r64(Rcx, HEAP_PTR_ADDR);
     a.load_mem(Rdx, Rcx, 0);
-    a.mov_rr(R13, Rdx); // chan
-    a.add_ri32(Rdx, 80);
+    a.mov_rr(R13, Rdx); // chan (base)
+    a.add_ri32(Rdx, 88); // +8 de prefijo de clase
     a.store_mem(Rcx, Rdx, 0);
+    a.add_ri32(R13, 8); // chan = base+8 (tras la clase)
+    a.b.extend(&[0x49, 0xC7, 0x45, 0xF8, 7, 0, 0, 0]); // clase Chan en [r13-8]
     a.mov_rr(Rcx, R13);
     a.mov_ri32(Rdx, 80);
     a.mov_ri32(Rax, 0);
@@ -16999,6 +17042,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0xC1, 0xE7, 0x03]); // shl rdi, 3
     a.b.extend(&[0x48, 0x01, 0xF8]); // add rax, rdi
     a.b.extend(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+    a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8 (tras la clase)
     a.b.extend(&[0x48, 0x8B, 0x16]); // mov rdx, [rsi]
     a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8
     a.mov_eax(1);
@@ -17185,6 +17229,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0xC1, 0xE7, 0x03]); // shl rdi, 3
     a.b.extend(&[0x48, 0x01, 0xF8]); // add rax, rdi
     a.b.extend(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+    a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8 (tras la clase)
     a.b.extend(&[0x48, 0x8B, 0x16]); // mov rdx, [rsi]
     a.b.extend(&[0x48, 0x83, 0xC6, 0x08]); // add rsi, 8
     a.mov_eax(1);
@@ -17228,8 +17273,10 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0x89, 0xD0]); // mov rax, rdx
     a.b.extend(&[0x48, 0x83, 0xC7, 0x07]); // add rdi, 7
     a.b.extend(&[0x48, 0x83, 0xE7, 0xF8]); // and rdi, -8
+    a.b.extend(&[0x48, 0x83, 0xC7, 0x08]); // add rdi, 8 (prefijo de clase)
     a.b.extend(&[0x48, 0x01, 0xFA]); // add rdx, rdi
     a.b.extend(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+    a.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (objeto tras el prefijo)
     a.b.push(0xC3); // ret
 
     // r_list_push: rdi = lista, rsi = elemento -> rax = lista nueva
@@ -17245,6 +17292,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x49, 0x89, 0xCA]); // mov r10, rcx
     a.b.extend(&[0x48, 0x89, 0xD7]); // mov rdi, rdx (tamano)
     a.call("r_alloc"); // rax = destino
+    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 2, 0, 0, 0]); // clase 2 en [rax-8]
     a.b.extend(&[0x4C, 0x89, 0x10]); // mov [rax], r10
     a.b.extend(&[0x49, 0x8D, 0x70, 0x08]); // lea rsi, [r8+8]
     a.b.extend(&[0x48, 0x8D, 0x50, 0x08]); // lea rdx, [rax+8]
@@ -17278,6 +17326,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8 (bytes)
     a.b.extend(&[0x48, 0x89, 0xD7]); // mov rdi, rdx (tamano)
     a.call("r_alloc"); // rax = destino
+    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 2, 0, 0, 0]); // clase 2 en [rax-8]
     a.b.extend(&[0x4C, 0x89, 0x10]); // mov [rax], r10
     a.b.extend(&[0x41, 0x5B]); // pop r11 (tag)
     a.b.extend(&[0x50]); // push rax (destino)
@@ -17492,6 +17541,7 @@ fn emit_helpers(a: &mut Asm, frame: &Frame) {
     a.b.extend(&[0x48, 0x81, 0xC4, 0xA0, 0x00, 0x00, 0x00]); // add rsp, 160
     a.b.extend(&[0x49, 0x8D, 0x7E, 0x08]); // lea rdi, [r14+8]
     a.call("r_alloc");
+    a.b.extend(&[0x48, 0xC7, 0x40, 0xF8, 3, 0, 0, 0]); // clase 3 en [rax-8]
     a.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax (buffer)
     a.b.extend(&[0x4D, 0x8D, 0x7D, 0x08]); // lea r15, [r13+8] (cursor)
     let rd_loop = a.label();
@@ -17765,7 +17815,7 @@ fn emit_text_cat(a: &mut Asm) {
     a.b.extend(&[0x48, 0x8B, 0x03]); // mov rax, [rbx]
     a.b.extend(&[0x49, 0x03, 0x04, 0x24]); // add rax, [r12]
     a.b.extend(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-    a.b.extend(&[0x48, 0x83, 0xC2, 0x08]); // add rdx, 8
+    a.b.extend(&[0x48, 0x83, 0xC2, 0x10]); // add rdx, 16 (clase + largo)
     a.b.extend(&[0x48, 0xB9]); // movabs rcx, HEAP_PTR
     a.b.extend(&HEAP_PTR_ADDR.to_le_bytes());
     a.b.extend(&[0x4C, 0x8B, 0x01]); // mov r8, [rcx]
@@ -17773,7 +17823,9 @@ fn emit_text_cat(a: &mut Asm) {
     a.b.extend(&[0x49, 0x01, 0xD1]); // add r9, rdx
     a.b.extend(&[0x4C, 0x89, 0x09]); // mov [rcx], r9
     a.b.extend(&[0x4C, 0x89, 0xC0]); // mov rax, r8 = dst
+    a.b.extend(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8 (tras la clase)
     a.b.extend(&[0x49, 0x89, 0xC5]); // mov r13, rax = dst
+    a.b.extend(&[0x49, 0xC7, 0x45, 0xF8, 1, 0, 0, 0]); // clase Text en [r13-8]
     // [r13] = len_a + len_b
     a.b.extend(&[0x48, 0x8B, 0x03]); // mov rax, [rbx]
     a.b.extend(&[0x49, 0x03, 0x04, 0x24]); // add rax, [r12]
