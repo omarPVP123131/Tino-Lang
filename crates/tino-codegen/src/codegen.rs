@@ -3069,7 +3069,11 @@ pub fn compile(
     let mut st_seen: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut st_list: Vec<(String, Vec<(String, Ty)>)> = Vec::new();
-    for k in aliases.keys() {
+    // Orden fijo (T-0039): iterar el HashMap de alias daría un
+    // orden de impresoras distinto en cada proceso.
+    let mut alias_names: Vec<String> = aliases.keys().cloned().collect();
+    alias_names.sort();
+    for k in &alias_names {
         collect_structs(
             &Ty::Name(k.clone(), 0, 0),
             aliases,

@@ -142,13 +142,14 @@ Paso 1 (preparación) hecho: el trait `Backend` y LinuxX8664
 viven en `crates/tino-codegen/src/backend.rs` (constantes de
 layout, emisor `Asm` y primitivas, `wrap_elf`, arranque y
 salida); la salida es byte a byte la misma (suite 404/702 y
-oráculo 89/89 verdes), salvo el no-determinismo previo de
-T-0039.
+oráculo 89/89 verdes),
+oráculo 89/89 verdes). El no-determinismo de salida de
+T-0039 quedó corregido en el mismo ciclo.
 
 ## Prioridad 4 — mantener lo ganado
 
 - Toda brecha nueva: ticket con reproducción mínima y regresión.
 - Suite siempre verde; paridad por tupla completa (rc, stdout, stderr).
-- **T-0039** (abierto, baja): la salida no es determinista con
-  varios structs (orden de `HashMap` al emitir impresoras);
-  misma tupla, binario variable.
+- **T-0039** (cerrado): la salida era no determinista con
+  varios structs (se iteraba el `HashMap` de alias al emitir
+  impresoras); claves ordenadas, mismo SHA-256 en cada corrida.

@@ -4,6 +4,7 @@ Tickets: T-0002 (impresion de listas), T-0005 (.len Unicode),
 T-0006 (literal entero fuera de rango), T-0009 (diagnosticos),
 T-0010 (--help), T-0008 (profundidad del parser).
 """
+import hashlib
 import os
 import sys
 import unittest
@@ -5414,6 +5415,27 @@ class TestExactCompareT0026(RustBase):
                 rc_s, _o, _e = run([sys.executable, SPEC, src])
                 self.assertNotEqual(rc_s, 2)
 
+
+class TestDeterministicOutputT0039(RustBase):
+    # T-0039: mismo programa, mismo binario en cada proceso
+    # (el orden de impresoras de structs no sale de un HashMap).
+    def test_mismo_hash_varias_corridas(self):
+        prog = (
+            "Punto = (x: Int, y: Int)\n"
+            "Inner = (v: Int)\n"
+            "Outer = (i: Inner)\n"
+            "main(): none\n"
+            "    print(Punto(x: 1, y: 2))\n"
+            "    print(Outer(i: Inner(v: 5)))\n"
+        )
+        hashes = set()
+        for i in range(5):
+            _src, exe, _cert, rc, err = self.compile(
+                {"main.tino": prog}, name=f"det_{i}")
+            self.assertEqual(rc, 0, err)
+            with open(exe, "rb") as fh:
+                hashes.add(hashlib.sha256(fh.read()).hexdigest())
+        self.assertEqual(len(hashes), 1, hashes)
 
 if __name__ == "__main__":
     unittest.main()

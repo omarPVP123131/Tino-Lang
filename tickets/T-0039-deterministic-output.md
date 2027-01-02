@@ -1,6 +1,6 @@
 # T-0039 — La salida del compilador no es determinista en programas con varios structs
 
-- Estado: abierto
+- Estado: cerrado (ver Avance)
 - Prioridad: baja
 - Tipo: bug
 - RFC relacionado: RFC 0009 (puerta de paridad por plataforma)
@@ -32,3 +32,16 @@ inserción debería gobernar, como ya hace `ctor_id`.
 Mismo programa compilado N veces → un solo SHA-256, siempre.
 Regresión: compilar `structs.tino` (y un caso con varios
 structs anidados) varias veces en la suite y comparar hashes.
+
+## Avance
+
+Causa: la emisión de impresoras de structs iteraba
+`aliases.keys()` (un `HashMap` con orden aleatorio por
+proceso); el orden de `st_list` — y con él el despacho
+`p_st_any`, los cuerpos `p_st_<nombre>` y los `ctor_id` de
+structs no construidos — variaba entre corridas. Arreglo:
+claves ordenadas antes de iterar (mismo patrón que ya usaba
+`canonical_struct_name`). Verificado: `structs.tino` 10/10
+con el mismo SHA-256 y los 47 programas compilables del
+corpus estables en 3 corridas cada uno. Regresión:
+`TestDeterministicOutputT0039` (5 compilaciones, un hash).
