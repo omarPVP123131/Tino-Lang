@@ -138,8 +138,17 @@ frontera por copias y certificado v3, plataformas tras aislar el
 backend con puerta de paridad por plataforma (aarch64 Linux
 primero), biblioteca mayor por palabras del mecanismo del 0008
 y red pendiente de la decisión de modelo de bloqueo.
+Paso 1 (preparación) hecho: el trait `Backend` y LinuxX8664
+viven en `crates/tino-codegen/src/backend.rs` (constantes de
+layout, emisor `Asm` y primitivas, `wrap_elf`, arranque y
+salida); la salida es byte a byte la misma (suite 404/702 y
+oráculo 89/89 verdes), salvo el no-determinismo previo de
+T-0039.
 
 ## Prioridad 4 — mantener lo ganado
 
 - Toda brecha nueva: ticket con reproducción mínima y regresión.
 - Suite siempre verde; paridad por tupla completa (rc, stdout, stderr).
+- **T-0039** (abierto, baja): la salida no es determinista con
+  varios structs (orden de `HashMap` al emitir impresoras);
+  misma tupla, binario variable.

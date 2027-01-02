@@ -3,4 +3,5 @@
 //! estatico estatico, sin enlazador ni libc. Depende de la
 //! fundacion (`tino-syntax`) y del chequeador (`tino-check`).
 
+pub mod backend;
 pub mod codegen;
