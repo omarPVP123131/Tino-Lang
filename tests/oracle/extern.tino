@@ -1,0 +1,4 @@
+extern "libfoo.so"
+    suma(a: Int, b: Int): Int
+main(): none
+    print(suma(1, 2))

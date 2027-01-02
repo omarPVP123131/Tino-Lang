@@ -180,6 +180,18 @@ pub enum Item {
     Fundef { name: String, params: Vec<Param>, ret: Option<Ty>,
              body: Vec<Node>, line: usize, col: usize, len: usize,
              requires: Vec<Node>, ensures: Vec<Node> },
+    ExternDecl { path: String, sigs: Vec<ExternSig>,
+                 line: usize, col: usize },
+}
+
+/// Firma importada de una declaracion `extern` (RFC 0009).
+#[derive(Clone, Debug)]
+pub struct ExternSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<Ty>,
+    pub line: usize,
+    pub col: usize,
 }
 
 fn show_tok(t: &Token) -> String {
@@ -295,6 +307,11 @@ impl<'a> Parser<'a> {
                     col: t.col,
                 });
                 self.expect_end()?;
+            // extern "ruta": declaracion FFI (RFC 0009); solo arriba
+            } else if matches!(&t.t, Tok::Id(ref w) if w == "extern")
+                && matches!(&self.peek(1).t, Tok::Text(_))
+            {
+                items.push(self.parse_extern_decl()?);
             // fundef: nombre ( ... ) [: tipo] nl indent
             } else if matches!(&t.t, Tok::Id(_)) && self.peek(1).is_op("(")
                 && self.fundef_ahead()
@@ -550,6 +567,73 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_extern_decl(&mut self) -> Result<Item, StaticError> {
+        let kw = self.next(); // 'extern'
+        let pt = self.next(); // ruta (Text), garantizada por el despacho
+        let path = match &pt.t {
+            Tok::Text(s) => s.clone(),
+            _ => String::new(),
+        };
+        let t = self.next();
+        if !matches!(t.t, Tok::Nl) {
+            return Err(self.err_here1(
+                "expected end of line after 'extern' declaration", &t));
+        }
+        let ind = self.next();
+        if !matches!(ind.t, Tok::Indent) {
+            return Err(self.err_here1(
+                "expected an indented block after 'extern' declaration",
+                &ind));
+        }
+        let mut sigs = Vec::new();
+        loop {
+            self.skip_nls();
+            if matches!(self.peek(0).t, Tok::Dedent | Tok::Eof) {
+                break;
+            }
+            let ntok = self.next();
+            let name = match &ntok.t {
+                Tok::Id(w) => w.clone(),
+                _ => {
+                    return Err(self.err_here1(
+                        "expected function name in 'extern' declaration",
+                        &ntok));
+                }
+            };
+            if crate::diag::is_reserved(&name) {
+                return Err(self.reserved_err(&ntok));
+            }
+            self.expect_op("(")?;
+            let params = self.parse_params()?;
+            let mut ret = None;
+            if self.peek(0).is_op(":") {
+                self.next();
+                ret = Some(self.parse_type()?);
+            }
+            sigs.push(ExternSig {
+                name,
+                params,
+                ret,
+                line: ntok.line,
+                col: ntok.col,
+            });
+            let nt = self.next();
+            if !matches!(nt.t, Tok::Nl) {
+                return Err(self.err_here1(
+                    "expected end of line after 'extern' signature", &nt));
+            }
+        }
+        if matches!(self.peek(0).t, Tok::Dedent) {
+            self.next();
+        }
+        Ok(Item::ExternDecl {
+            path,
+            sigs,
+            line: kw.line,
+            col: kw.col,
+        })
+    }
+
     fn parse_params(&mut self) -> Result<Vec<Param>, StaticError> {
         let mut params = Vec::new();
         if self.peek(0).is_op(")") {
@@ -663,6 +747,21 @@ impl<'a> Parser<'a> {
                 length: 3,
                 note: None,
                 help: None,
+            });
+        }
+        if matches!(&t.t, Tok::Id(w) if w == "extern")
+            && matches!(&self.peek(1).t, Tok::Text(_))
+        {
+            return Err(StaticError {
+                file: None,
+                msg: "'extern' only at top level".to_string(),
+                line: t.line,
+                col: t.col,
+                length: 6,
+                note: None,
+                help: Some(
+                    "move the 'extern' to the top of the file".to_string(),
+                ),
             });
         }
         if let Tok::Id(w) = &t.t {

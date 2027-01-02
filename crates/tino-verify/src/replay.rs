@@ -2501,6 +2501,7 @@ pub fn enumerate_sites<'a>(
             Item::Expr(n) => visit(n, "top", 0, &mut sites, funcs),
             Item::Decl { .. } => {}
             Item::Use { .. } => {}
+            Item::ExternDecl { .. } => {}
         }
     }
     sites

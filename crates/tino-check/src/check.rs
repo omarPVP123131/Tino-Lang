@@ -4970,6 +4970,33 @@ fn run_items(
     file_of: Vec<usize>,
     mut statics: Vec<StaticError>,
 ) -> Checked {
+    // RFC 0009 (ffi-spec): ninguna declaracion 'extern' es valida
+    // todavia; se reporta antes que cualquier otro pase (espejo del
+    // ensamblado del interprete, que la rechaza al expandir modulos).
+    for (idx, it) in items.iter().enumerate() {
+        if let Item::ExternDecl { line, col, .. } = it {
+            let mut err = StaticError::new(
+                "'extern' declarations are not implemented yet".to_string(),
+                *line,
+                *col,
+                6,
+            );
+            err.help = Some(
+                "remove the 'extern' declaration until the FFI lands (RFC 0009)"
+                    .to_string(),
+            );
+            err.file = Some(file_of[idx]);
+            statics.push(err);
+            return Checked {
+                items,
+                has_main: false,
+                statics,
+                aliases: HashMap::new(),
+                atom_ids: HashMap::new(),
+                user_print: false,
+            };
+        }
+    }
 
     // pase 1: registrar todos los nombres (referencias hacia adelante)
     let mut aliases: Aliases = HashMap::new();

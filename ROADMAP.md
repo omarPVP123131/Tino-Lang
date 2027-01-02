@@ -144,6 +144,10 @@ layout, emisor `Asm` y primitivas, `wrap_elf`, arranque y
 salida); la salida es byte a byte la misma (suite 405/702 y
 oráculo 89/89 verdes). El no-determinismo de salida de
 T-0039 quedó corregido en el mismo ciclo.
+Paso 2 (ffi-spec) hecho: `extern "ruta"` con firmas se parsea en
+ambos lados y se rechaza con un único error estático honesto
+(`'extern' declarations are not implemented yet`) hasta que el
+ABI exista; `extern` no es palabra reservada.
 
 ## Prioridad 4 — mantener lo ganado
 

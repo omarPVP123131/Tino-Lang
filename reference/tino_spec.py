@@ -393,6 +393,9 @@ class Parser:
                 items.append(_node("use", utok[2], path=ptok[1],
                                    col=utok[3]))
                 self.expect_end()
+            elif t[0] == "id" and t[1] == "extern" \
+                    and self.peek(1)[0] == "text":
+                items.append(self.parse_extern())
             elif (t[0] == "id" and self.peek(1)[0] == "op"
                     and self.peek(1)[1] == "(" and self._fundef_ahead()):
                 items.append(self.parse_fundef())
@@ -517,6 +520,59 @@ class Parser:
                      ret=ret, body=body, col=name_tok[3],
                      requires=reqs, ensures=enss)
 
+    def parse_extern(self):
+        """Declaracion FFI (RFC 0009): extern "ruta" + firmas sangradas.
+
+        Hasta que el ABI exista, el ensamblado de modulos la rechaza
+        con error honesto; el nodo conserva ruta y firmas para ese
+        frente."""
+        kw = self.next()              # 'extern'
+        ptok = self.next()            # ruta (Text)
+        path = ptok[1]
+        t = self.next()
+        if t[0] != "nl":
+            raise StaticError(
+                "expected end of line after 'extern' declaration",
+                t[2], t[3], 1)
+        ind = self.next()
+        if ind[0] != "indent":
+            raise StaticError(
+                "expected an indented block after 'extern' declaration",
+                ind[2], ind[3], 1)
+        sigs = []
+        while True:
+            self.skip_nls()
+            if self.peek()[0] in ("dedent", "eof"):
+                break
+            ntok = self.next()
+            if ntok[0] != "id":
+                raise StaticError(
+                    "expected function name in 'extern' declaration",
+                    ntok[2], ntok[3], 1)
+            if ntok[1] in RESERVED:
+                raise StaticError(
+                    f"'{ntok[1]}' is a reserved name",
+                    ntok[2], ntok[3], len(ntok[1]),
+                    note="prelude names cannot be redefined "
+                         "(RFC 0002, section 1)",
+                    help="choose another name")
+            self.expect_op("(")
+            params = self.parse_params()
+            ret = None
+            if self.peek()[0] == "op" and self.peek()[1] == ":":
+                self.next()
+                ret = self.parse_type()
+            sigs.append(_node("sig", ntok[2], name=ntok[1],
+                              params=params, ret=ret, col=ntok[3]))
+            nt = self.next()
+            if nt[0] != "nl":
+                raise StaticError(
+                    "expected end of line after 'extern' signature",
+                    nt[2], nt[3], 1)
+        if self.peek()[0] == "dedent":
+            self.next()
+        return _node("extern", kw[2], path=path, sigs=sigs, col=kw[3])
+
     def parse_params(self):
         params = []
         if self.peek()[0] == "op" and self.peek()[1] == ")":
@@ -624,6 +680,10 @@ class Parser:
                 raise StaticError(
                     "'use' only at top level", t[2], t[3], 3,
                     help="move the 'use' to the top of the file")
+            if w == "extern" and self.peek(1)[0] == "text":
+                raise StaticError(
+                    "'extern' only at top level", t[2], t[3], 6,
+                    help="move the 'extern' to the top of the file")
             if w == "spawn" and (self.peek(1)[0] == "id" or
                                  (self.peek(1)[0] == "op"
                                   and self.peek(1)[1] == "(")):
@@ -6828,6 +6888,17 @@ def _tag_file(o, disp):
             _tag_file(x, disp)
 
 
+def _ffi_not_yet(it):
+    """RFC 0009 (paso ffi-spec): 'extern' se parsea, pero hasta que
+    el ABI exista ninguna declaracion FFI es valida."""
+    _err_context(it)
+    raise StaticError(
+        "'extern' declarations are not implemented yet",
+        it["line"], it.get("col", 1), 6,
+        help="remove the 'extern' declaration until the FFI lands "
+             "(RFC 0009)")
+
+
 def _expand(main_display, main_src, fetch):
     """Carga el programa principal y sus modulos (DFS en profundidad,
     deduplicado por clave canonica; los ciclos terminan por el conjunto
@@ -6892,12 +6963,17 @@ def _expand(main_display, main_src, fetch):
         for it in parsed[idx]:
             _tag_file(it, disp)
         if idx == 0:
+            for it in parsed[0]:
+                if it["k"] == "extern":
+                    _ffi_not_yet(it)
             items_all.extend(it for it in parsed[0] if it["k"] != "use")
         else:
             _err_set(disp, text)
             for it in parsed[idx]:
                 if it["k"] == "use":
                     continue
+                if it["k"] == "extern":
+                    _ffi_not_yet(it)
                 if it["k"] not in ("fundef", "decl") or (
                         it["k"] == "fundef" and it.get("name") == "main"):
                     raise StaticError(

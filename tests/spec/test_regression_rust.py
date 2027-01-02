@@ -5437,5 +5437,73 @@ class TestDeterministicOutputT0039(RustBase):
                 hashes.add(hashlib.sha256(fh.read()).hexdigest())
         self.assertEqual(len(hashes), 1, hashes)
 
+class TestExternHonestRFC0009(RustBase):
+    # RFC 0009 paso ffi-spec: 'extern' se parsea en ambos lados y se
+    # rechaza con el mismo error estatico hasta que exista el ABI.
+    EXTERN_CASES = {
+        "basico": {"main.tino":
+            "extern \"libfoo.so\"\n"
+            "    suma(a: Int, b: Int): Int\n"
+            "main(): none\n"
+            "    print(suma(1, 2))\n"},
+        "varias_firmas": {"main.tino":
+            "extern \"libm.so\"\n"
+            "    raiz(x: Real): Real\n"
+            "    avisa(codigo: Int)\n"
+            "main(): none\n"
+            "    print(1)\n"},
+        "en_funcion": {"main.tino":
+            "main(): none\n"
+            "    extern \"libfoo.so\"\n"
+            "        suma(a: Int): Int\n"},
+        "en_modulo": {
+            "main.tino":
+                "use \"lib.tino\"\n"
+                "main(): none\n"
+                "    print(doble(2))\n",
+            "lib.tino":
+                "extern \"libfoo.so\"\n"
+                "    doble(n: Int): Int\n"
+                "doble(n: Int): Int\n"
+                "    return n * 2\n"},
+        "sin_bloque": {"main.tino":
+            "extern \"libfoo.so\"\n"
+            "main(): none\n"
+            "    print(1)\n"},
+        "firma_mala": {"main.tino":
+            "extern \"libfoo.so\"\n"
+            "    suma(a: Int\n"
+            "main(): none\n"
+            "    print(1)\n"},
+        "firma_no_id": {"main.tino":
+            "extern \"libfoo.so\"\n"
+            "    5\n"
+            "main(): none\n"
+            "    print(1)\n"},
+        "firma_reservada": {"main.tino":
+            "extern \"libfoo.so\"\n"
+            "    Int(a: Int): Int\n"
+            "main(): none\n"
+            "    print(1)\n"},
+    }
+
+    def test_extern_honesto(self):
+        for name, files in self.EXTERN_CASES.items():
+            with self.subTest(program=name):
+                src, _exe, _cert, rc, err = self.compile(files)
+                self.assertEqual(rc, 2, err)
+                self.assertEqual(
+                    run([sys.executable, SPEC, src]), (2, "", err))
+
+    def test_extern_como_identificador(self):
+        # 'extern' no es reservada: sin literal de ruta es un nombre mas
+        files = {"main.tino":
+                 "main(): none\n"
+                 "    extern: Int = 5\n"
+                 "    print(extern)\n"}
+        _src, _exe, _c, tuple_c, tuple_s = self.run_both(files)
+        self.assertEqual(tuple_c, tuple_s)
+
+
 if __name__ == "__main__":
     unittest.main()

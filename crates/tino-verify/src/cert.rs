@@ -485,6 +485,7 @@ fn expand_items(
         for it in &ex.parsed[idx] {
             match it {
                 Item::Use { .. } => continue,
+                Item::ExternDecl { .. } => return Err(()),
                 Item::Decl { .. } => items.push(it.clone()),
                 Item::Fundef { name, .. } => {
                     if idx > 0 && name == "main" {

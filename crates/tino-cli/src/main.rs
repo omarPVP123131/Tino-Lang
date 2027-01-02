@@ -227,6 +227,23 @@ fn only_decl_error(line: usize, col: usize) -> check::StaticError {
     }
 }
 
+/// Error estatico de una declaracion 'extern' (RFC 0009, ffi-spec:
+/// hasta el ABI ninguna es valida; espejo de _ffi_not_yet).
+fn extern_error(line: usize, col: usize) -> check::StaticError {
+    check::StaticError {
+        msg: "'extern' declarations are not implemented yet".to_string(),
+        line,
+        col,
+        length: 6,
+        note: None,
+        help: Some(
+            "remove the 'extern' declaration until the FFI lands (RFC 0009)"
+                .to_string(),
+        ),
+        file: None,
+    }
+}
+
 /// Un archivo cargado por el cargador de modulos (RFC 0008).
 struct LoadedFile {
     display: String,
@@ -370,6 +387,9 @@ impl Loader {
             for it in &f.items {
                 match it {
                     Item::Use { .. } => continue,
+                    Item::ExternDecl { line, col, .. } => {
+                        return Err((extern_error(*line, *col), idx));
+                    }
                     Item::Decl { .. } => {
                         items.push(it.clone());
                         file_of.push(idx);
