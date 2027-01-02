@@ -6277,12 +6277,9 @@ impl Asm {
                 self.b.extend(&[0x48, 0x89, 0xC8]); // mov rax, rcx
             }
             Kind::If { cond, then, els, .. } => {
-                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
-                    return Err(unsupported(
-                        cond,
-                        "conditions of type Int | Bool are not compiled yet",
-                    ));
-                }
+                // la condicion Bool-mezcla corre la guarda de fit
+                // contra Bool al final de emit(cond) (rc 1 del
+                // espec si el tag no es la forma Bool, T-0028)
                 self.emit(cond, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.test_rax();
@@ -7794,14 +7791,9 @@ impl Asm {
                 }
             }
             Kind::If { cond, then, els, .. } => {
-                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
-                    // T-0028: la guarda de fit del espec (rc 1 con
-                    // el valor) aun no compila; nunca rc 0 dudoso
-                    return Err(unsupported(
-                        cond,
-                        "conditions of type Int | Bool are not compiled yet",
-                    ));
-                }
+                // la condicion Bool-mezcla corre la guarda de fit
+                // contra Bool al final de emit(cond) (rc 1 del
+                // espec si el tag no es la forma Bool, T-0028)
                 self.emit(cond, frame, ctx, aliases)?;
                 self.pop_rax();
                 self.test_rax();
@@ -7922,12 +7914,8 @@ impl Asm {
                 self.b.extend(&[0x8F, 0x45, frame.lp1 as u8]); // pop [rbp+lp1]
             }
             Kind::While { cond, body } => {
-                if bool_scalar_mix(&eff_ty(cond, frame, aliases), aliases) {
-                    return Err(unsupported(
-                        cond,
-                        "conditions of type Int | Bool are not compiled yet",
-                    ));
-                }
+                // como en `if`: la guarda contra Bool decide en
+                // runtime (T-0028)
                 let l_top = self.label();
                 let l_done = self.label();
                 self.mark(&l_top);

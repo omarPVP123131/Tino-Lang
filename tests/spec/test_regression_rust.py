@@ -719,6 +719,19 @@ class TestDynamicEqualityT0028(RustBase):
             "    print(xs[0] == true)\n"
             "    print(xs[0] == 1)\n"
         ),
+        "condicion_int_bool": (
+            "main(): none\n"
+            "    x: Int | Bool = true\n"
+            "    if x\n"
+            "        print(\"si\")\n"
+            "    else\n"
+            "        print(\"no\")\n"
+            "    xs: [Int | Bool] = [false]\n"
+            "    if xs[0]\n"
+            "        print(\"si\")\n"
+            "    else\n"
+            "        print(\"no\")\n"
+        ),
     }
 
     def test_dynamic_equality_parity(self):
@@ -3341,6 +3354,18 @@ class TestAuditTail(RustBase):
              'main(): none\n    xs: [Real] = [true]\n    print(xs)\n'),
             ("real_en_int",
              'main(): none\n    xs: [Int] = [1.5]\n    print(xs)\n'),
+            ("condicion_entero_no_bool",
+             'main(): none\n    x: Int | Bool = 0\n'
+             '    if x\n        print("si")\n'),
+            ("condicion_real_no_bool",
+             'main(): none\n    x: Bool | Real = 1.5\n'
+             '    if x\n        print("si")\n'),
+            ("condicion_none_no_bool",
+             'main(): none\n    x: Bool | none = none\n'
+             '    if x\n        print("si")\n'),
+            ("condicion_bucle_entero",
+             'main(): none\n    x: Int | Bool = 3\n'
+             '    while x\n        print("si")\n'),
         ]
         for name, text in cases:
             with self.subTest(program=name):

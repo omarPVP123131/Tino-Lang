@@ -156,11 +156,22 @@ en `TestDynamicEqualityT0028`; `copia_desde_lista_real` y
 `push_desde_real_a_mixta` en `TestMixedRealUnionT0026` (salieron
 de los honestos: ahora son paridad).
 
-Residual honesto (sin salida falsa): la condición `if x`
-con `x: Int | Bool` sigue rc 2 de compilación donde el espec
-da rc 1 (`value 0 does not fit Bool`); y PN7/PN8/U1 —
-imprimir e igualar por variable listas con **dos clases
-puntero** (`Text` y lista) o mapas de distinto stride —
-siguen rc 2: discriminar dos punteros exige una palabra de
-clase en el heap, cambio de layout fuera de este alcance.
-El ticket sigue abierto por ese residual.
+Residual honesto (sin salida falsa): PN7/PN8/U1 — imprimir e
+igualar por variable listas con **dos clases puntero**
+(`Text` y lista) o mapas de distinto stride — siguen rc 2:
+discriminar dos punteros exige una palabra de clase en el
+heap, cambio de layout fuera de este alcance. El ticket
+sigue abierto por ese residual.
+
+### Avance: la condición `if`/`while` Bool-mezcla corre la guarda (2026-12-21)
+
+Quitado el rc 2 honesto de las condiciones `Int | Bool`: la
+condición ya llevaba `guard = Bool` del checker (`Unknown`),
+así que `emit(cond)` corre el fit contra `Bool` por el tag
+y falla con el rc 1 del espec (`value 0 does not fit Bool`)
+o ramifica por el payload si la forma es `Bool`. Vale para
+variables, parámetros, elementos, campos, capturas,
+retornos e `if` como expresión, y también en `while`.
+Regresiones: `condicion_int_bool` en
+`TestDynamicEqualityT0028` y `condicion_*_no_bool` /
+`condicion_bucle_entero` en `TestAuditTail`.
