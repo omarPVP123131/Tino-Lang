@@ -222,6 +222,9 @@ struct Asm {
     /// palabra de clase guarda 5 | id<<8.
     map_shapes: Vec<(i64, bool, bool, String, String)>,
     map_shape_map: std::collections::HashMap<String, i64>,
+    /// T-0028 etapa D1: helpers de igualdad por constructor
+    /// para q_dyn_eq (`q_eqst_<nombre>`), deduplicados por nombre.
+    struct_eqs: Vec<(String, Vec<(String, Ty)>)>,
     user_funcs: std::collections::HashSet<String>,
     /// T-0026 fase 1: tipos de parametro por funcion definida
     fn_param_tys: HashMap<String, Vec<Ty>>,
@@ -266,6 +269,7 @@ impl Asm {
             fn_names: Vec::new(),
             map_shapes: Vec::new(),
             map_shape_map: std::collections::HashMap::new(),
+            struct_eqs: Vec::new(),
             user_funcs: std::collections::HashSet::new(),
             fn_param_tys: HashMap::new(),
             str_n: 0,
@@ -3669,6 +3673,16 @@ pub fn compile(
         si += 1;
     }
 
+    // ---- igualdad dinamica (T-0028 D1): helpers por ctor y
+    // el comparador por clase de payload
+    let mut qi = 0;
+    while qi < a.struct_eqs.len() {
+        let (sname, sfields) = a.struct_eqs[qi].clone();
+        emit_struct_eq_helper(&mut a, &sname, &sfields, aliases);
+        qi += 1;
+    }
+    emit_dyn_eq_printer(&mut a);
+
     // ---- rodata: booleanos
     a.rodata.push((".Strue".into(), b"true".to_vec()));
     a.rodata.push((".Sfalse".into(), b"false".to_vec()));
@@ -4639,7 +4653,14 @@ impl Asm {
                 );
                 if (op == "==" || op == "<>")
                     && (matches!(sha, EqShape::Mix(..))
-                        || matches!(shb, EqShape::Mix(..)))
+                        || matches!(shb, EqShape::Mix(..))
+                        || ((shape_contains_dyn(&sha)
+                            || shape_contains_dyn(&shb))
+                            && self.dyn_eq_ok(
+                                &eff_ty(a, frame, aliases),
+                                &eff_ty(b, frame, aliases),
+                                aliases,
+                            )))
                 {
                     // Igualdad con union mixta o Int~Bool: la
                     // comparacion por formas (T-0028) manda sobre
@@ -9261,6 +9282,40 @@ impl Asm {
         Ok(())
     }
 
+    /// Registra (si falta) el helper de igualdad del ctor.
+    fn register_struct_eq(
+        &mut self,
+        name: String,
+        fields: Vec<(String, Ty)>,
+    ) {
+        if !self.struct_eqs.iter().any(|(n, _)| *n == name) {
+            self.struct_eqs.push((name, fields));
+        }
+    }
+
+    /// T-0028 etapa D1: ¿ambos tipos admiten la igualdad
+    /// dinamica por clase de payload (`q_dyn_eq`)? Registra los
+    /// helpers de los structs recorridos.
+    fn dyn_eq_ok(
+        &mut self,
+        ta: &Ty,
+        tb: &Ty,
+        aliases: &Aliases,
+    ) -> bool {
+        dyn_eq_ty_ok(self, ta, false, true, aliases, 0)
+            && dyn_eq_ty_ok(self, tb, false, true, aliases, 0)
+    }
+
+    /// Igualdad dinamica: rax = a, rcx = b -> rax = 1/0 con la
+    /// semántica de contenedor (Python) en cada nivel; la
+    /// puerta `dyn_eq_ok` garantiza que en la raiz no hay hoja
+    /// `Bool`/`Real` pelona que exija la regla estricta.
+    fn emit_eq_dyn(&mut self) {
+        self.mov_rr(Reg::Rdi, Reg::Rax);
+        self.mov_rr(Reg::Rsi, Reg::Rcx);
+        self.call("q_dyn_eq");
+    }
+
     fn emit_eq_values(
         &mut self,
         e: &Node,
@@ -9298,19 +9353,30 @@ impl Asm {
             }
         }
         // T-0028 (PN8, alcance literal): con alguna forma `Dyn`
-        // en juego, dos literales lista/mapa si comparan por
+        // en juego, dos literales lista/mapa comparan por
         // posicion con las formas estaticas de cada elemento
-        // (como las impresoras por literal): ahi la clase de cada
-        // elemento ES conocida sin tag en el valor. Por variable
-        // sigue el rc 2 honesto de emit_eq_shape.
-        if (shape_contains_dyn(&sa) || shape_contains_dyn(&sb))
-            && matches!(
+        // (como las impresoras por literal) cuando la forma de
+        // cada hoja es cerrable. En el resto, la igualdad
+        // dinamica por clase de payload (etapa D1: palabra de
+        // clase + formas de mapa) si el tipo lo admite; sin eso,
+        // el rc 2 honesto de emit_eq_shape.
+        if shape_contains_dyn(&sa) || shape_contains_dyn(&sb) {
+            let both_lits = matches!(
                 (&a.kind, &b.kind),
                 (Kind::List { .. }, Kind::List { .. })
                     | (Kind::Map { .. }, Kind::Map { .. })
-            )
-        {
-            return self.emit_lit_eq(e, a, b, frame, aliases);
+            );
+            if both_lits && lit_eq_closable(a, b, frame, aliases) {
+                return self.emit_lit_eq(e, a, b, frame, aliases);
+            }
+            let (ta, tb) = (
+                eff_ty(a, frame, aliases),
+                eff_ty(b, frame, aliases),
+            );
+            if self.dyn_eq_ok(&ta, &tb, aliases) {
+                self.emit_eq_dyn();
+                return Ok(());
+            }
         }
         self.emit_eq_shape(e, &sa, &sb, true)
     }
@@ -9399,6 +9465,13 @@ impl Asm {
                         "equality of values without a static shape is not compiled yet",
                     )
                 };
+                // etapa D1: si el tipo admite la igualdad por
+                // clase, los bail de esta brazo caen a q_dyn_eq
+                let dyn_ok = self.dyn_eq_ok(
+                    &eff_ty(a, frame, aliases),
+                    &eff_ty(b, frame, aliases),
+                    aliases,
+                );
                 let key_fmts = |pairs: &Vec<(Node, Node)>| {
                     let mut seen = std::collections::HashSet::new();
                     let mut out: Vec<String> = Vec::new();
@@ -9412,21 +9485,43 @@ impl Asm {
                 };
                 let (fa, fb) = match (key_fmts(pa), key_fmts(pb)) {
                     (Some(fa), Some(fb)) => (fa, fb),
-                    _ => return Err(bail()),
+                    _ => {
+                        if dyn_ok {
+                            self.emit_eq_dyn();
+                            return Ok(());
+                        }
+                        return Err(bail());
+                    }
                 };
                 let kt_a = match resolve(&a.ty(), aliases) {
                     Ty::Map(k, ..) => (*k).clone(),
-                    _ => return Err(bail()),
+                    _ => {
+                        if dyn_ok {
+                            self.emit_eq_dyn();
+                            return Ok(());
+                        }
+                        return Err(bail());
+                    }
                 };
                 let kt_b = match resolve(&b.ty(), aliases) {
                     Ty::Map(k, ..) => (*k).clone(),
-                    _ => return Err(bail()),
+                    _ => {
+                        if dyn_ok {
+                            self.emit_eq_dyn();
+                            return Ok(());
+                        }
+                        return Err(bail());
+                    }
                 };
                 if map_paired(&a.ty(), aliases)
                     || map_key_paired(&kt_a, aliases)
                     || map_paired(&b.ty(), aliases)
                     || map_key_paired(&kt_b, aliases)
                 {
+                    if dyn_ok {
+                        self.emit_eq_dyn();
+                        return Ok(());
+                    }
                     return Err(bail());
                 }
                 if pa.len() != pb.len()
@@ -9492,6 +9587,16 @@ impl Asm {
                 let sa = eq_shape_var(a, frame, aliases);
                 let sb = eq_shape_var(b, frame, aliases);
                 if matches!(sa, EqShape::Dyn) || matches!(sb, EqShape::Dyn) {
+                    // hoja dinamica dentro de contenedores: la
+                    // igualdad por clase decide (etapa D1)
+                    let (ta, tb) = (
+                        eff_ty(a, frame, aliases),
+                        eff_ty(b, frame, aliases),
+                    );
+                    if self.dyn_eq_ok(&ta, &tb, aliases) {
+                        self.emit_eq_dyn();
+                        return Ok(());
+                    }
                     return Err(unsupported(
                         e,
                         "equality of values without a static shape is not compiled yet",
@@ -10057,6 +10162,13 @@ impl Asm {
                 );
                 if matches!(sha, EqShape::Mix(..))
                     || matches!(shb, EqShape::Mix(..))
+                    || ((shape_contains_dyn(&sha)
+                        || shape_contains_dyn(&shb))
+                        && self.dyn_eq_ok(
+                            &eff_ty(a, frame, aliases),
+                            &eff_ty(b, frame, aliases),
+                            aliases,
+                        ))
                 {
                     self.emit_eq_values(e, a, b, frame, aliases)?;
                     if op == "<>" {
@@ -12912,6 +13024,187 @@ fn eval_pred_const(pred: &Node, var: &str, v: &PatVal) -> Option<bool> {
     match eval_cv(pred, var, v) {
         Some(CV::B(b)) => Some(b),
         _ => None,
+    }
+}
+
+/// T-0028 etapa D1: ¿el tipo admite la igualdad dinamica por
+/// clase de payload? `paired_slot`: el valor viaja en un slot
+/// con tag de forma (clave/valor pareado de mapa, campo pareado
+/// de struct), donde `Real` y la ausencia se leen del tag.
+/// `top`: posicion raiz (una hoja `Bool` pelona exige la regla
+/// estricta de `_eq`, que las rutas etiquetadas ya atienden).
+/// Las listas pareadas se rechazan: su paso no viaja en el
+/// objeto (los mapas si, en la palabra de clase).
+fn dyn_eq_ty_ok(
+    a: &mut Asm,
+    t: &Ty,
+    paired_slot: bool,
+    top: bool,
+    aliases: &Aliases,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    // Struct nominal: la identidad es el nombre escrito (el id
+    // de la palabra 0 viaja con el valor, T-0030).
+    if matches!(t, Ty::Name(..)) {
+        if let Ty::Struct(fields) = resolve(t, aliases) {
+            if let Some(name) = nominal_struct_name(t, aliases) {
+                let fields = fields.clone();
+                let ok = fields.iter().all(|(_, ft)| {
+                    dyn_eq_ty_ok(
+                        a,
+                        ft,
+                        field_paired(ft, aliases),
+                        false,
+                        aliases,
+                        depth + 1,
+                    )
+                });
+                if ok {
+                    a.register_struct_eq(name, fields);
+                }
+                return ok;
+            }
+            return false;
+        }
+    }
+    match resolve(t, aliases) {
+        Ty::Union(x, y) | Ty::Inter(x, y) => {
+            dyn_eq_ty_ok(a, &x, paired_slot, top, aliases, depth + 1)
+                && dyn_eq_ty_ok(a, &y, paired_slot, top, aliases, depth + 1)
+        }
+        Ty::Where { base, .. } => {
+            dyn_eq_ty_ok(a, &base, paired_slot, top, aliases, depth + 1)
+        }
+        Ty::Base(b) => match b.as_str() {
+            "Int" | "Text" | "Bytes" => true,
+            "Bool" => !top,
+            "Real" => paired_slot,
+            _ => false,
+        },
+        Ty::Range { .. } | Ty::Never => true,
+        Ty::None_ => paired_slot,
+        Ty::List(e, ..) => {
+            !elem_paired(&e, aliases)
+                && dyn_eq_ty_ok(a, &e, false, false, aliases, depth + 1)
+        }
+        Ty::Map(k, v, ..) => {
+            dyn_eq_ty_ok(
+                a,
+                &k,
+                map_key_paired(&k, aliases),
+                false,
+                aliases,
+                depth + 1,
+            ) && dyn_eq_ty_ok(
+                a,
+                &v,
+                elem_paired(&v, aliases),
+                false,
+                aliases,
+                depth + 1,
+            )
+        }
+        Ty::Struct(fields) => {
+            let fields = fields.clone();
+            let ok = fields.iter().all(|(_, ft)| {
+                dyn_eq_ty_ok(
+                    a,
+                    ft,
+                    field_paired(ft, aliases),
+                    false,
+                    aliases,
+                    depth + 1,
+                )
+            });
+            if ok {
+                match canonical_struct_name(
+                    &Ty::Struct(fields.clone()),
+                    aliases,
+                ) {
+                    Some(name) => a.register_struct_eq(name, fields),
+                    None => return false,
+                }
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+/// Espejo compile-time de los bail de `emit_lit_eq`: dos
+/// literales comparan por posicion si cada hoja cierra sin
+/// forma `Dyn` (las disyunciones de largo/claves constantes que
+/// `emit_lit_eq` resuelve con `0` cuentan como cerrables).
+fn lit_eq_closable(
+    a: &Node,
+    b: &Node,
+    frame: &Frame,
+    aliases: &Aliases,
+) -> bool {
+    match (&a.kind, &b.kind) {
+        (Kind::List { elems: ea }, Kind::List { elems: eb }) => {
+            if ea.len() != eb.len() {
+                return true;
+            }
+            ea.iter()
+                .zip(eb.iter())
+                .all(|(x, y)| lit_eq_closable(x, y, frame, aliases))
+        }
+        (Kind::Map { pairs: pa }, Kind::Map { pairs: pb }) => {
+            let key_fmts = |pairs: &Vec<(Node, Node)>| {
+                let mut seen = std::collections::HashSet::new();
+                let mut out: Vec<String> = Vec::new();
+                for (k, _) in pairs {
+                    match const_eval(k).map(|v| v.fmt()) {
+                        Some(f) if seen.insert(f.clone()) => {
+                            out.push(f)
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            };
+            let (fa, fb) = match (key_fmts(pa), key_fmts(pb)) {
+                (Some(fa), Some(fb)) => (fa, fb),
+                _ => return false,
+            };
+            let kt_a = match resolve(&a.ty(), aliases) {
+                Ty::Map(k, ..) => (*k).clone(),
+                _ => return false,
+            };
+            let kt_b = match resolve(&b.ty(), aliases) {
+                Ty::Map(k, ..) => (*k).clone(),
+                _ => return false,
+            };
+            if map_paired(&a.ty(), aliases)
+                || map_key_paired(&kt_a, aliases)
+                || map_paired(&b.ty(), aliases)
+                || map_key_paired(&kt_b, aliases)
+            {
+                return false;
+            }
+            if pa.len() != pb.len()
+                || fa.iter().any(|f| !fb.contains(f))
+            {
+                return true;
+            }
+            let perm: Vec<usize> = fa
+                .iter()
+                .map(|f| fb.iter().position(|g| g == f).unwrap())
+                .collect();
+            pa.iter()
+                .enumerate()
+                .all(|(i, (_, va))| {
+                    lit_eq_closable(va, &pb[perm[i]].1, frame, aliases)
+                })
+        }
+        _ => {
+            !shape_contains_dyn(&eq_shape_var(a, frame, aliases))
+                && !shape_contains_dyn(&eq_shape_var(b, frame, aliases))
+        }
     }
 }
 
@@ -17660,6 +17953,589 @@ fn emit_dyn_map_printer(a: &mut Asm) {
     a.mark(&fin_l);
     a.b.extend(&[0xB1, 0x5D]); // ']'
     emit_write_byte(a);
+    a.pop_reg(Reg::R15);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// q_dyn_kind: rdi = valor -> rax = 0 escalar, 1..7 clase de
+/// payload (palabra baja de [ptr-8]), 8 struct en pila.
+/// Espejo de la cadena de rangos de q_dyn (T-0028 D1).
+fn emit_dyn_kind(a: &mut Asm) {
+    a.mark("q_dyn_kind");
+    a.mov_rr(Reg::Rax, Reg::Rdi);
+    a.cmp_rax_imm(BASE as i64);
+    let zero_l = a.label();
+    a.jcc(12, &zero_l); // jl: bajo la imagen -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .rodata_lo
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".rodata_lo".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, &zero_l); // jb: hueco bajo rodata -> escalar
+    a.movabs_r64(Reg::Rcx, 0); // .etext
+    let pos = a.here() - 8;
+    a.abs.push((pos, ".etext".into()));
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    let ptr_l = a.label();
+    a.jcc(6, &ptr_l); // jbe: dentro de rodata/atos -> puntero
+    a.cmp_rax_imm(HEAP_START as i64);
+    a.jcc(2, &zero_l); // jb: hueco entre segmentos -> escalar
+    a.movabs_r64(Reg::Rcx, HEAP_PTR_ADDR);
+    a.b.extend(&[0x48, 0x8B, 0x09]); // mov rcx, [rcx] (bump actual)
+    a.cmp_rr(Reg::Rax, Reg::Rcx);
+    a.jcc(2, &ptr_l); // jb: dentro del heap asignado -> puntero
+    a.cmp_rax_imm(STACK_FLOOR as i64);
+    let st_l = a.label();
+    a.jcc(3, &st_l); // jae: zona de pila -> struct
+    a.jmp(&zero_l);
+    a.mark(&zero_l);
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.b.push(0xC3); // ret
+    a.mark(&ptr_l);
+    a.b.extend(&[0x48, 0x8B, 0x47, 0xF8]); // mov rax, [rdi-8] (clase)
+    a.b.extend(&[0x48, 0x81, 0xE0, 0xFF, 0x00, 0x00, 0x00]); // and rax, 0xFF
+    a.b.push(0xC3); // ret
+    a.mark(&st_l);
+    a.mov_rax_imm32(8);
+    a.b.push(0xC3); // ret
+}
+
+/// q_eqst_<nombre>: rdi = a, rsi = b (mismo ctor, ya comparado
+/// por el despacho) -> rax = 1/0 campo a campo. Los campos
+/// pareados comparan con q_dyn_eq_t (tag+1; 0 = sin tag).
+fn emit_struct_eq_helper(
+    a: &mut Asm,
+    name: &str,
+    fields: &[(String, Ty)],
+    aliases: &Aliases,
+) {
+    let sty = Ty::Struct(fields.to_vec());
+    let (layout, _) = layout_of_ty(&sty, aliases);
+    a.mark(&format!("q_eqst_{name}"));
+    let false_l = a.label();
+    let done_l = a.label();
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.mov_rr(Reg::Rbx, Reg::Rdi);
+    a.mov_rr(Reg::R12, Reg::Rsi);
+    for (off, paired) in layout.iter() {
+        a.load_mem(Reg::Rdi, Reg::Rbx, *off);
+        a.load_mem(Reg::Rsi, Reg::R12, *off);
+        if *paired {
+            a.load_mem(Reg::Rdx, Reg::Rbx, off + 8);
+            a.b.extend(&[0x48, 0xFF, 0xC2]); // inc rdx (codifica el tag)
+            a.load_mem(Reg::Rcx, Reg::R12, off + 8);
+            a.b.extend(&[0x48, 0xFF, 0xC1]); // inc rcx
+            a.call("q_dyn_eq_t");
+        } else {
+            a.call("q_dyn_eq");
+        }
+        a.test_rax();
+        a.jcc(4, &false_l); // je: campo distinto
+    }
+    a.mov_rax_imm32(1);
+    a.jmp(&done_l);
+    a.mark(&false_l);
+    a.mov_rax_imm32(0);
+    a.mark(&done_l);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+}
+
+/// q_dyn_eq: rdi = a, rsi = b -> rax = 1/0 por clase de payload
+/// en runtime (palabra de clase + rangos, T-0028 etapa D1).
+/// Solo se liga donde `dyn_eq_ok` garantiza que no hay hoja
+/// `Real`/`Bool`/`none` pelona ni lista pareada. Preserva
+/// rbx y r12-r15.
+fn emit_dyn_eq_printer(a: &mut Asm) {
+    emit_dyn_kind(a);
+    a.mark("q_dyn_eq");
+    let zero_l = a.label();
+    let done_l = a.label();
+    let fb_l = a.label();
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.push_reg(Reg::R15);
+    a.mov_rr(Reg::Rbx, Reg::Rdi);
+    a.mov_rr(Reg::R12, Reg::Rsi);
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.call("q_dyn_kind");
+    a.mov_rr(Reg::R13, Reg::Rax); // ka
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.call("q_dyn_kind");
+    a.mov_rr(Reg::R14, Reg::Rax); // kb
+    // struct en pila (8) se normaliza a clase Struct (4)
+    let na1 = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x08]); // cmp r13, 8
+    a.jcc(5, &na1); // jne
+    a.b.extend(&[0x41, 0xBD, 0x04, 0x00, 0x00, 0x00]); // mov r13d, 4
+    a.mark(&na1);
+    let na2 = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x08]); // cmp r14, 8
+    a.jcc(5, &na2); // jne
+    a.b.extend(&[0x41, 0xBE, 0x04, 0x00, 0x00, 0x00]); // mov r14d, 4
+    a.mark(&na2);
+    // ambos escalares: payload crudo (la puerta excluye
+    // Bool/Real pelones en la raiz)
+    let kcmp_l = a.label();
+    a.b.extend(&[0x4D, 0x85, 0xED]); // test r13, r13
+    a.jcc(5, &kcmp_l); // jne: a no escalar
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(5, &zero_l); // jne: clases distintas
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.setcc_al(4); // sete
+    a.movzx_rax_al();
+    a.jmp(&done_l);
+    a.mark(&kcmp_l);
+    a.cmp_rr(Reg::R13, Reg::R14);
+    a.jcc(5, &zero_l); // jne: clases distintas
+    let text_l = a.label();
+    let list_l = a.label();
+    let struct_l = a.label();
+    let map_l = a.label();
+    let id_l = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x01]); // cmp r13, 1
+    a.jcc(4, &text_l); // je: Text
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x03]); // cmp r13, 3
+    a.jcc(4, &text_l); // je: Bytes
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x02]); // cmp r13, 2
+    a.jcc(4, &list_l); // je: List
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x04]); // cmp r13, 4
+    a.jcc(4, &struct_l); // je: Struct
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x05]); // cmp r13, 5
+    a.jcc(4, &map_l); // je: Map
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x06]); // cmp r13, 6
+    a.jcc(4, &id_l); // je: Closure (identidad; la puerta lo excluye)
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x07]); // cmp r13, 7
+    a.jcc(4, &id_l); // je: Chan (identidad del objeto)
+    a.jmp(&zero_l);
+    // Text/Bytes por contenido
+    a.mark(&text_l);
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rr(Reg::Rsi, Reg::R12);
+    a.call("r_eq_bytes");
+    a.jmp(&done_l);
+    // Closure/Chan: identidad de payload
+    a.mark(&id_l);
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.setcc_al(4);
+    a.movzx_rax_al();
+    a.jmp(&done_l);
+    // Lista plana: largo y elemento a elemento (paso 8)
+    a.mark(&list_l);
+    {
+        let loop_l = a.label();
+        let one_l = a.label();
+        a.load_mem(Reg::Rax, Reg::Rbx, 0); // n a
+        a.load_mem(Reg::Rcx, Reg::R12, 0); // n b
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.jcc(5, &zero_l); // jne: largos distintos
+        a.b.extend(&[0x4D, 0x31, 0xED]); // xor r13d, r13d (i)
+        a.mark(&loop_l);
+        a.load_mem(Reg::Rax, Reg::Rbx, 0);
+        a.cmp_rr(Reg::R13, Reg::Rax);
+        a.jcc(3, &one_l); // jae: fin
+        a.mov_rr(Reg::Rax, Reg::R13);
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+        a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
+        a.load_mem(Reg::Rdi, Reg::Rax, 8);
+        a.mov_rr(Reg::Rax, Reg::R13);
+        a.b.extend(&[0x48, 0xC1, 0xE0, 0x03]); // shl rax, 3
+        a.b.extend(&[0x4C, 0x01, 0xE0]); // add rax, r12
+        a.load_mem(Reg::Rsi, Reg::Rax, 8);
+        a.call("q_dyn_eq");
+        a.test_rax();
+        a.jcc(4, &zero_l); // je: elemento distinto
+        a.b.extend(&[0x49, 0xFF, 0xC5]); // inc r13
+        a.jmp(&loop_l);
+        a.mark(&one_l);
+        a.mov_rax_imm32(1);
+        a.jmp(&done_l);
+    }
+    // Struct: id nominal en la palabra 0 y helper por ctor
+    a.mark(&struct_l);
+    {
+        a.load_mem(Reg::Rax, Reg::Rbx, 0); // id a
+        a.load_mem(Reg::Rcx, Reg::R12, 0); // id b
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.jcc(5, &zero_l); // jne: otro constructor
+        let eqs = a.struct_eqs.clone();
+        let mut call_ls: Vec<String> = Vec::new();
+        for (name, _) in &eqs {
+            let id = a.ctor_id(name);
+            let call_l = a.label();
+            a.b.extend(&[0x48, 0x3D]); // cmp rax, id
+            a.b.extend(&(id as i32).to_le_bytes());
+            a.jcc(4, &call_l); // je: este ctor
+            call_ls.push(call_l);
+        }
+        a.jmp(&fb_l);
+        for ((name, _), call_l) in eqs.iter().zip(call_ls.iter()) {
+            a.mark(call_l);
+            a.mov_rr(Reg::Rdi, Reg::Rbx);
+            a.mov_rr(Reg::Rsi, Reg::R12);
+            a.call(&format!("q_eqst_{name}"));
+            a.jmp(&done_l);
+        }
+    }
+    // Mapa: mismas entradas por clave, con las formas de la
+    // palabra de clase (stride/pareados leidos de .MAPSHAPES)
+    a.mark(&map_l);
+    {
+        let map_zero_l = a.label();
+        let map_one_l = a.label();
+        let iloop_l = a.label();
+        let jloop_l = a.label();
+        let found_l = a.label();
+        let ktag16_a = a.label();
+        let ktag_enc_a = a.label();
+        let ktag_a_done = a.label();
+        let ktag16_b = a.label();
+        let ktag_enc_b = a.label();
+        let ktag_b_done = a.label();
+        let vtag_a_done = a.label();
+        let vtag_b_done = a.label();
+        a.emit_resolve_map(Reg::Rbx);
+        a.emit_resolve_map(Reg::R12);
+        // forma a -> push; forma b -> push ([rsp]=b, [rsp+8]=a)
+        for (base, load8) in [
+            (Reg::Rbx, &[0x48, 0x8B, 0x43, 0xF8][..]),
+            (Reg::R12, &[0x49, 0x8B, 0x44, 0x24, 0xF8][..]),
+        ] {
+            let _ = base;
+            a.b.extend(load8); // mov rax, [base-8] (clase|forma)
+            a.b.extend(&[0x48, 0xC1, 0xE8, 0x08]); // shr rax, 8 (id)
+            a.test_rax();
+            a.jcc(4, &fb_l); // je: sin forma (rc 2 honesto)
+            a.b.extend(&[0x48, 0xFF, 0xC8]); // dec rax
+            a.b.extend(&[0x48, 0x69, 0xC0, 40, 0, 0, 0]); // imul rax, rax, 40
+            a.movabs_r64(Reg::Rcx, 0); // .MAPSHAPES
+            let pos = a.here() - 8;
+            a.abs.push((pos, ".MAPSHAPES".into()));
+            a.b.extend(&[0x48, 0x01, 0xC1]); // add rcx, rax
+            a.push_reg(Reg::Rcx);
+        }
+        a.load_mem(Reg::Rax, Reg::Rbx, 16); // n a
+        a.load_mem(Reg::Rcx, Reg::R12, 16); // n b
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        a.jcc(5, &map_zero_l); // jne: largos distintos
+        a.b.extend(&[0x4D, 0x31, 0xED]); // xor r13d, r13d (i)
+        a.mark(&iloop_l);
+        a.load_mem(Reg::Rax, Reg::Rbx, 16);
+        a.cmp_rr(Reg::R13, Reg::Rax);
+        a.jcc(3, &map_one_l); // jae: fin
+        // r14 = entrada i de a
+        a.mov_rr(Reg::Rax, Reg::R13);
+        a.load_mem(Reg::Rcx, Reg::Rsp, 8); // shape_a
+        a.load_mem(Reg::Rcx, Reg::Rcx, 0); // stride_a
+        a.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+        a.b.extend(&[0x48, 0x01, 0xD8]); // add rax, rbx
+        a.add_ri32(Reg::Rax, 24);
+        a.mov_rr(Reg::R14, Reg::Rax);
+        a.b.extend(&[0x45, 0x31, 0xFF]); // xor r15d, r15d (j)
+        a.mark(&jloop_l);
+        a.load_mem(Reg::Rax, Reg::R12, 16);
+        a.cmp_rr(Reg::R15, Reg::Rax);
+        a.jcc(3, &map_zero_l); // jae: clave no encontrada
+        // tag de clave a en rdx (0 = sin clave pareada)
+        a.b.extend(&[0x31, 0xD2]); // xor edx, edx
+        a.load_mem(Reg::Rcx, Reg::Rsp, 8); // shape_a
+        a.load_mem(Reg::Rcx, Reg::Rcx, 8); // pk_a
+        a.test_rr(Reg::Rcx, Reg::Rcx);
+        a.jcc(4, &ktag_a_done); // je: clave plana
+        a.load_mem(Reg::Rcx, Reg::Rsp, 8);
+        a.load_mem(Reg::Rcx, Reg::Rcx, 16); // pv_a
+        a.test_rr(Reg::Rcx, Reg::Rcx);
+        a.jcc(4, &ktag16_a); // je: ktag a +16
+        a.load_mem(Reg::Rax, Reg::R14, 24); // ktag a
+        a.jmp(&ktag_enc_a);
+        a.mark(&ktag16_a);
+        a.load_mem(Reg::Rax, Reg::R14, 16);
+        a.mark(&ktag_enc_a);
+        a.mov_rr(Reg::Rdx, Reg::Rax);
+        a.b.extend(&[0x48, 0xFF, 0xC2]); // inc rdx
+        a.mark(&ktag_a_done);
+        a.load_mem(Reg::Rdi, Reg::R14, 0); // clave a
+        // entrada j de b en rax
+        a.mov_rr(Reg::Rax, Reg::R15);
+        a.load_mem(Reg::Rcx, Reg::Rsp, 0); // shape_b
+        a.load_mem(Reg::Rcx, Reg::Rcx, 0); // stride_b
+        a.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+        a.b.extend(&[0x4C, 0x01, 0xE0]); // add rax, r12
+        a.add_ri32(Reg::Rax, 24);
+        a.load_mem(Reg::Rsi, Reg::Rax, 0); // clave b
+        // tag de clave b en rcx (r8 de scratch; rax = entrada b)
+        a.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+        a.load_mem(Reg::R8, Reg::Rsp, 0);
+        a.load_mem(Reg::R8, Reg::R8, 8); // pk_b
+        a.test_rr(Reg::R8, Reg::R8);
+        a.jcc(4, &ktag_b_done); // je: clave plana
+        a.load_mem(Reg::R8, Reg::Rsp, 0);
+        a.load_mem(Reg::R8, Reg::R8, 16); // pv_b
+        a.test_rr(Reg::R8, Reg::R8);
+        a.jcc(4, &ktag16_b); // je: ktag b +16
+        a.load_mem(Reg::Rcx, Reg::Rax, 24);
+        a.jmp(&ktag_enc_b);
+        a.mark(&ktag16_b);
+        a.load_mem(Reg::Rcx, Reg::Rax, 16);
+        a.mark(&ktag_enc_b);
+        a.b.extend(&[0x48, 0xFF, 0xC1]); // inc rcx
+        a.mark(&ktag_b_done);
+        a.call("q_dyn_eq_t");
+        a.test_rax();
+        a.jcc(5, &found_l); // jne: clave encontrada
+        a.b.extend(&[0x49, 0xFF, 0xC7]); // inc r15 (j)
+        a.jmp(&jloop_l);
+        a.mark(&found_l);
+        // valor a: payload a [r14+8], tag en rdx
+        a.b.extend(&[0x31, 0xD2]); // xor edx, edx
+        a.load_mem(Reg::R8, Reg::Rsp, 8);
+        a.load_mem(Reg::R8, Reg::R8, 16); // pv_a
+        a.test_rr(Reg::R8, Reg::R8);
+        a.jcc(4, &vtag_a_done); // je: valor plano
+        a.load_mem(Reg::Rax, Reg::R14, 16); // vtag a
+        a.mov_rr(Reg::Rdx, Reg::Rax);
+        a.b.extend(&[0x48, 0xFF, 0xC2]); // inc rdx
+        a.mark(&vtag_a_done);
+        a.load_mem(Reg::Rdi, Reg::R14, 8); // valor a
+        // entrada j de b otra vez en rax
+        a.mov_rr(Reg::Rax, Reg::R15);
+        a.load_mem(Reg::Rcx, Reg::Rsp, 0);
+        a.load_mem(Reg::Rcx, Reg::Rcx, 0);
+        a.b.extend(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+        a.b.extend(&[0x4C, 0x01, 0xE0]); // add rax, r12
+        a.add_ri32(Reg::Rax, 24);
+        a.load_mem(Reg::Rsi, Reg::Rax, 8); // valor b
+        a.b.extend(&[0x31, 0xC9]); // xor ecx, ecx
+        a.load_mem(Reg::R8, Reg::Rsp, 0);
+        a.load_mem(Reg::R8, Reg::R8, 16); // pv_b
+        a.test_rr(Reg::R8, Reg::R8);
+        a.jcc(4, &vtag_b_done); // je: valor plano
+        a.load_mem(Reg::Rcx, Reg::Rax, 16); // vtag b
+        a.b.extend(&[0x48, 0xFF, 0xC1]); // inc rcx
+        a.mark(&vtag_b_done);
+        a.call("q_dyn_eq_t");
+        a.test_rax();
+        a.jcc(4, &map_zero_l); // je: valor distinto
+        a.b.extend(&[0x49, 0xFF, 0xC5]); // inc r13 (i)
+        a.jmp(&iloop_l);
+        a.mark(&map_one_l);
+        a.pop_reg(Reg::Rcx);
+        a.pop_reg(Reg::Rcx);
+        a.mov_rax_imm32(1);
+        a.jmp(&done_l);
+        a.mark(&map_zero_l);
+        a.pop_reg(Reg::Rcx);
+        a.pop_reg(Reg::Rcx);
+        a.jmp(&zero_l);
+    }
+    // Respaldo honesto: ctor sin helper o mapa sin forma
+    a.mark(&fb_l);
+    a.emit_rt_unsupported(
+        "dynamic equality reached a value without a runtime shape",
+    );
+    a.mark(&zero_l);
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.mark(&done_l);
+    a.pop_reg(Reg::R15);
+    a.pop_reg(Reg::R14);
+    a.pop_reg(Reg::R13);
+    a.pop_reg(Reg::R12);
+    a.pop_reg(Reg::Rbx);
+    a.b.push(0xC3); // ret
+
+    // q_dyn_eq_t: rdi = a, rsi = b, rdx = tag_a+1 (0 = sin tag),
+    // rcx = tag_b+1 -> rax = 1/0. Tags: 0 entero/presente,
+    // 1 flotante, 2 ausente, 3 Bool. Preserva rbx y r12-r15.
+    a.mark("q_dyn_eq_t");
+    let zero_t = a.label();
+    let done_t = a.label();
+    a.push_reg(Reg::Rbx);
+    a.push_reg(Reg::R12);
+    a.push_reg(Reg::R13);
+    a.push_reg(Reg::R14);
+    a.push_reg(Reg::R15);
+    a.mov_rr(Reg::Rbx, Reg::Rdi);
+    a.mov_rr(Reg::R12, Reg::Rsi);
+    a.mov_rr(Reg::R13, Reg::Rdx); // enca
+    a.mov_rr(Reg::R14, Reg::Rcx); // encb
+    // ausente (enc 3) contra cualquier cosa: iguales solo ambos
+    let abs_l = a.label();
+    let disp_l = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x03]); // cmp r13, 3
+    a.jcc(4, &abs_l);
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x03]); // cmp r14, 3
+    a.jcc(4, &abs_l);
+    a.jmp(&disp_l);
+    a.mark(&abs_l);
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x03]);
+    a.jcc(5, &zero_t); // jne: un solo ausente
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x03]);
+    a.jcc(5, &zero_t);
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    a.mark(&disp_l);
+    let a_plain_l = a.label();
+    let b_plain_l = a.label();
+    a.b.extend(&[0x4D, 0x85, 0xED]); // test r13, r13
+    a.jcc(4, &a_plain_l); // je: a sin tag
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(4, &b_plain_l); // je: b sin tag (a etiquetado)
+    // ambos etiquetados: decodifica ta en r13, tb en r14
+    a.b.extend(&[0x49, 0xFF, 0xCD]); // dec r13
+    a.b.extend(&[0x49, 0xFF, 0xCE]); // dec r14
+    let ta1_l = a.label();
+    let tb1_l = a.label();
+    let ff_l = a.label();
+    let ka0_l = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x01]); // cmp r13, 1
+    a.jcc(4, &ta1_l);
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x01]); // cmp r14, 1
+    a.jcc(4, &tb1_l);
+    // {0,3} x {0,3}: escalares por payload, punteros por q_dyn_eq
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.call("q_dyn_kind");
+    a.mov_rr(Reg::R13, Reg::Rax);
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.call("q_dyn_kind");
+    a.mov_rr(Reg::R14, Reg::Rax);
+    a.b.extend(&[0x4D, 0x85, 0xED]); // test r13, r13
+    a.jcc(4, &ka0_l); // je: a escalar
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(4, &zero_t); // je: puntero contra escalar
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rr(Reg::Rsi, Reg::R12);
+    a.call("q_dyn_eq");
+    a.jmp(&done_t);
+    a.mark(&ka0_l);
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(5, &zero_t); // jne: escalar contra puntero
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.setcc_al(4);
+    a.movzx_rax_al();
+    a.jmp(&done_t);
+    // a flotante (ta==1)
+    a.mark(&ta1_l);
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x01]); // cmp r14, 1
+    a.jcc(4, &ff_l); // je: ambos flotantes
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t); // jne: flotante contra puntero
+    a.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC3]); // movq xmm0, rbx
+    a.b.extend(&[0xF2, 0x49, 0x0F, 0x2A, 0xCC]); // cvtsi2sd xmm1, r12
+    a.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+    a.jcc(10, &zero_t); // jp: NaN
+    a.jcc(5, &zero_t); // jne
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    // b flotante (tb==1), a entero/Bool
+    a.mark(&tb1_l);
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t); // jne: flotante contra puntero
+    a.b.extend(&[0x66, 0x49, 0x0F, 0x6E, 0xC4]); // movq xmm0, r12
+    a.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xCB]); // cvtsi2sd xmm1, rbx
+    a.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+    a.jcc(10, &zero_t); // jp: NaN
+    a.jcc(5, &zero_t); // jne
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    // ambos flotantes: bits identicos valen (espejo de la
+    // identidad del espec para el mismo objeto; NaN distintos
+    // por construccion caen en el mismo bits si comparten
+    // payload canonico, divergencia ya aceptada en listas)
+    a.mark(&ff_l);
+    let ff_one = a.label();
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.jcc(4, &ff_one); // je: mismos bits
+    a.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC3]); // movq xmm0, rbx
+    a.b.extend(&[0x66, 0x49, 0x0F, 0x6E, 0xCC]); // movq xmm1, r12
+    a.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+    a.jcc(10, &zero_t); // jp: NaN
+    a.jcc(5, &zero_t); // jne
+    a.mark(&ff_one);
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    // un solo lado etiquetado
+    let plain_l = a.label();
+    a.mark(&a_plain_l);
+    a.b.extend(&[0x4D, 0x85, 0xF6]); // test r14, r14
+    a.jcc(4, &plain_l); // je: ninguno etiquetado
+    a.b.extend(&[0x49, 0xFF, 0xCE]); // dec r14 (tb)
+    let bfloat_l = a.label();
+    let bbool_l = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x01]); // cmp r14, 1
+    a.jcc(4, &bfloat_l);
+    a.b.extend(&[0x49, 0x83, 0xFE, 0x03]); // cmp r14, 3
+    a.jcc(4, &bbool_l);
+    a.jmp(&plain_l); // tb==0: presente -> q_dyn_eq
+    a.mark(&b_plain_l);
+    a.b.extend(&[0x49, 0xFF, 0xCD]); // dec r13 (ta)
+    let afloat_l = a.label();
+    let abool_l = a.label();
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x01]); // cmp r13, 1
+    a.jcc(4, &afloat_l);
+    a.b.extend(&[0x49, 0x83, 0xFD, 0x03]); // cmp r13, 3
+    a.jcc(4, &abool_l);
+    a.jmp(&plain_l); // ta==0: presente -> q_dyn_eq
+    a.mark(&bfloat_l); // b flotante, a plano: a debe ser escalar
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t);
+    a.b.extend(&[0x66, 0x49, 0x0F, 0x6E, 0xC4]); // movq xmm0, r12
+    a.b.extend(&[0xF2, 0x48, 0x0F, 0x2A, 0xCB]); // cvtsi2sd xmm1, rbx
+    a.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+    a.jcc(10, &zero_t);
+    a.jcc(5, &zero_t);
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    a.mark(&bbool_l); // b Bool, a plano escalar: payload (Python)
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t);
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.setcc_al(4);
+    a.movzx_rax_al();
+    a.jmp(&done_t);
+    a.mark(&afloat_l); // a flotante, b plano escalar
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t);
+    a.b.extend(&[0x66, 0x48, 0x0F, 0x6E, 0xC3]); // movq xmm0, rbx
+    a.b.extend(&[0xF2, 0x49, 0x0F, 0x2A, 0xCC]); // cvtsi2sd xmm1, r12
+    a.b.extend(&[0x66, 0x0F, 0x2F, 0xC1]); // ucomisd xmm0, xmm1
+    a.jcc(10, &zero_t);
+    a.jcc(5, &zero_t);
+    a.mov_rax_imm32(1);
+    a.jmp(&done_t);
+    a.mark(&abool_l); // a Bool, b plano escalar: payload (Python)
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.call("q_dyn_kind");
+    a.test_rax();
+    a.jcc(5, &zero_t);
+    a.cmp_rr(Reg::Rbx, Reg::R12);
+    a.setcc_al(4);
+    a.movzx_rax_al();
+    a.jmp(&done_t);
+    a.mark(&plain_l);
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rr(Reg::Rsi, Reg::R12);
+    a.call("q_dyn_eq");
+    a.jmp(&done_t);
+    a.mark(&zero_t);
+    a.b.extend(&[0x31, 0xC0]); // xor eax, eax
+    a.mark(&done_t);
     a.pop_reg(Reg::R15);
     a.pop_reg(Reg::R14);
     a.pop_reg(Reg::R13);

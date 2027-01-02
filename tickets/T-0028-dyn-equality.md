@@ -1,6 +1,6 @@
 # T-0028 — Igualdad de uniones dinámicas sin forma estática no compila (rc 2)
 
-- Estado: abierto (residual honesto; ver Avance)
+- Estado: cerrado (ver Avance)
 - Prioridad: media
 - Tipo: cobertura
 - RFC relacionado: RFC 0002
@@ -200,3 +200,39 @@ Regresiones movidas de honestos a paridad:
 `imprimir_union_mapas_distinto_stride`, `mapas_distintas_firmas`,
 `guarda_con_origen_no_despachable`, `mapas_layout_distinto`.
 Suite 404/701, oraculo 89/89.
+
+### Avance: Stage D1 — igualdad dinamica por variable (2026-12-21)
+
+Cerrado el residual: PN7/PN8/U1 comparan por variable con el
+comparador dinamico `q_dyn_eq` (y su variante con tag
+`q_dyn_eq_t`), que clasifica cada hoja en runtime con la misma
+disciplina de rangos de `q_dyn`: escalar (0), clases de heap
+1..7 enmascarando el byte bajo de la palabra de clase, y struct
+en pila normalizado a clase 4. Text/Bytes delegan en
+`r_eq_bytes`; cierres y canales comparan por identidad; listas
+planas paso a paso; structs despachan por `ctor_id` (palabra 0)
+a un helper por constructor (`q_eqst_<name>`) generado campo a
+campo con `q_dyn_eq`/`q_dyn_eq_t` segun la forma declarada;
+mapas recuperan su forma de `.MAPSHAPES` (stride, tags de
+clave/valor) y buscan cada clave en el otro lado (busqueda
+cuadratica, sin ordenar). La compuerta `dyn_eq_ty_ok` decide en
+compilacion que tipos admiten el comparador dinamico: Int,
+Text, Bytes, rangos y nunca siempre; Bool solo fuera de
+contenedor (tag 3 no viaja en slots planos); Real y `none`
+solo en slot pareado (con tag); listas y mapas recursivos segun
+la pareabilidad declarada de clave/valor; structs nominales y
+anonimos registran su helper. Los literales con hojas
+dinamicas ahora comparan por posicion con `emit_lit_eq`
+cuando cada hoja admite la ruta dinamica (antes rc 2).
+
+Un `Bool` dentro de un contenedor sin forma (p. ej.
+`[Int | Bool] | [Text]`) sigue rc 2 honesto: el slot plano no
+lleva tag 3 y el espec distingue `True == 1` dentro de listas.
+Un NaN distinto por objeto compara desigual en el espec y
+igual en el compilado (atajo de identidad por bits), misma
+clase de divergencia aceptada que la igualdad estatica de
+listas con NaN.
+
+Regresiones: `literal_con_elemento_dinamico` salio de honestos
+a paridad; `bool_en_contenedor_dinamico` quedo como unico
+honesto de la clase. Suite 404/702, oraculo 89/89.

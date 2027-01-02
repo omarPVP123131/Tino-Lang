@@ -806,6 +806,11 @@ class TestDynamicEqualityT0028(RustBase):
             "main(): none\n"
             "    f([1])\n"
         ),
+        "literal_con_elemento_dinamico": (
+            "main(): none\n"
+            "    x: Text | [Int] = \"a\"\n"
+            "    print([x, 1] == [\"a\", 1])\n"
+        ),
     }
 
     def test_fits_clase_dinamica(self):
@@ -820,10 +825,10 @@ class TestDynamicEqualityT0028(RustBase):
     # compilacion, nunca salida falsa. Lo escalar `Int | Bool`
     # salio de aqui al tag 3 (T-0028 residual).
     HONEST = {
-        "literal_con_elemento_dinamico": (
+        "bool_en_contenedor_dinamico": (
             "main(): none\n"
-            "    x: Text | [Int] = \"a\"\n"
-            "    print([x, 1] == [\"a\", 1])\n"
+            "    x: [Int | Bool] | [Text] = [1]\n"
+            "    print(x == [1])\n"
         ),
     }
 

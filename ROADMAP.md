@@ -10,8 +10,8 @@ cerrarse (reglas en `tickets/README.md`).
   stderr) en el grueso del lenguaje. RFC 0000–0008 implementados.
 - Suite verde: **403 tests, 694 subtests** (sin warnings en los crates
   de Rust); corpus oracle 89/89.
-- Cerrados: T-0001 a T-0038 salvo T-0028. Abierto:
-  T-0028 (igualdad/impresión dinámica, residual honesto).
+- Cerrados: T-0001 a T-0038 (T-0028 cerrado con la etapa D1:
+  igualdad dinamica por variable).
 
 ## Prioridad 0 — hecho (2026-12-21)
 
@@ -74,7 +74,7 @@ limitación declarada y el cambio de semántica numérica.
 
 ## Prioridad 2 — paridad restante por clase (con tags sería automática)
 
-- **T-0028** (abierto, residual honesto): igualdad de uniones
+- **T-0028** (cerrado): igualdad de uniones
   dinámicas sin forma estática (`rc 2` honesto, sin salida falsa).
   Avance (`Mix`): escalar+puntero con una sola clase escalar ya
   compara por clase en runtime, dentro y fuera de contenedores,
@@ -83,9 +83,16 @@ limitación declarada y el cambio de semántica numérica.
   cerró por fusión de forma (`39cfb2e`). Quedan honestos rc 2
   la impresión de la lista heterogénea con `Text` y lista
   (PN7) y su igualdad por variable (PN8 entre literales ya
-  compara por posicion en paridad) y los mapas de distinto
-  stride por variable (U1): necesitan tag de clase en runtime
-  (palabra de clase en el heap). La impresión e igualdad
+  compara por posicion en paridad). Los mapas por variable y
+  de distinto stride (U1) ya imprimen: la forma del mapa viaja
+  en la palabra de clase (`5 | id<<8`, tabla `.MAPSHAPES`) y
+  `q_dyn_map` despacha por stride; un literal pareado hacia
+  union mixta ya no se aplana (conserva su forma). La igualdad
+  dinamica por variable cerro con el comparador en runtime
+  `q_dyn_eq` (etapa D1): clasifica hojas por la palabra de
+  clase y los rangos de puntero, structs por `ctor_id` con un
+  helper por constructor, y mapas por `.MAPSHAPES`; queda
+  honesto un `Bool` dentro de contenedor sin forma. La impresión e igualdad
   `Int | Bool` por variable cerraron con el tag de forma
   `Bool` (3, distinto de la ausencia), con `push` convirtiendo
   la fuente al layout del tipo resultado en ambas direcciones
@@ -95,8 +102,9 @@ limitación declarada y el cambio de semántica numérica.
   tags por elemento, dos clases son indistinguibles en crudo.
   Matiz (`1d7bf3b`): las uniones de contenedores con la **misma
   clase de layout** ya imprimen y guardan en paridad con el tipo
-  fusionado (`TestMergedContainerSigs`); quedan rc 2 honesto las
-  de clase distinta (mapas de 16 y 24 bytes).
+  fusionado (`TestMergedContainerSigs`); los mapas de clase
+  distinta imprimen y comparan por su forma en `.MAPSHAPES`
+  (etapas D2/D1).
 - **T-0029** (cerrado en `0db8831`): lo despachable despacha
   (firmas idénticas, escalar+puntero con una sola clase escalar,
   uniones solo-struct por id nominal); lo demás, rc 2 honesto.
