@@ -132,7 +132,8 @@ FFI con C y bibliotecas compartidas, plataformas distintas de Linux
 x86-64, biblioteca mayor y red. Requieren su propio RFC con decisiones
 asesoradas (empaquetado, ABI, seguridad) antes de tocar código.
 El **RFC 0009** (`docs/rfc/0009-ffi-platforms-and-library.md`,
-borrador 2027-01-01) fija la dirección: FFI declarativo con
+borrador 2027-01-01, aprobado como dirección 2027-01-02) fija
+la dirección: FFI declarativo con
 frontera por copias y certificado v3, plataformas tras aislar el
 backend con puerta de paridad por plataforma (aarch64 Linux
 primero), biblioteca mayor por palabras del mecanismo del 0008

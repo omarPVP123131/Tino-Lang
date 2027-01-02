@@ -1,10 +1,10 @@
 # RFC 0009 — Dirección: FFI, plataformas y biblioteca mayor
 
-- **Estado:** borrador (propuesto, sin implementar)
-- **Fecha:** 2027-01-01
+- **Estado:** aprobado como dirección (2027-01-02); implementación por frentes.
+- **Fecha:** 2027-01-01 (borrador); aprobado 2027-01-02
 - **Decide:** la dirección de los tres frentes que el 0008 dejó fuera de alcance expresamente —FFI con C y bibliotecas compartidas, plataformas distintas de Linux x86-64, y biblioteca mayor con red— fijando las restricciones que cada uno debe cumplir para no romper las propiedades ya cerradas (el certificado liga todo lo ejecutado, 0006; un dueño por bloque, 0004; paridad espec/compilador por tupla completa, regla de mantenimiento del ROADMAP). Este RFC **no implementa nada**: deja las decisiones de diseño tomadas y los criterios de aceptación para cuando cada frente se ataque, en el orden propuesto. Recoge el paso 8 diferido del 0000 («biblioteca, bibliotecas de C, plataformas») y la línea del 0008 §Fuera de alcance («las palabras de biblioteca son el mecanismo, no un puente a C»: este RFC construye ese puente por separado, sin mezclarlo con la biblioteca).
 
-Decisiones propuestas (a aprobar con el borrador):
+Decisiones (aprobadas con el borrador, 2027-01-02):
 
 1. **El FFI es una declaración visible, nunca implícita.** Toda biblioteca nativa entra por una declaración en fuente Tino, con su firma escrita en el propio lenguaje y la ruta de la biblioteca compartida. Sin declaraciones no hay FFI: un programa sin FFI conserva intactas todas las garantías actuales (memoria segura, certificado completo). Con FFI, el certificado liga el hash de cada biblioteca cargada: el 0006 no admite ejecución fuera de la ligadura.
 2. **La frontera cruza copias, no alias.** En v1 solo viajan valores copiables por valor (escalares, `Text`/`Bytes` como buffer de solo lectura durante la llamada, y resultados recién construidos al volver). Ningun bloque Tino se entrega a código ajeno ni sobrevive a la llamada: la propiedad de un dueño (0004) no se negocia con el exterior. Los punteros opacos de C son un tipo ajeno sin operaciones del lenguaje.
@@ -85,7 +85,7 @@ Por frente, cuando se ataque:
 
 La implementación misma de ningún frente (esto es la dirección y las restricciones, no el código), FFI con contenedores o closures cruzando la frontera (exige una extensión del 0004 que este RFC no propone), carga dinámica en tiempo de ejecución decidida por el programa (la ruta es de compilación, declarativa), gestor de paquetes o registro de bibliotecas, red antes de la decisión de modelo (§4), streaming, y toda plataforma que no pase su puerta de paridad (§3).
 
-## Implementación (commits planeados, tras aprobar)
+## Implementación (commits planeados)
 
 0. `ROADMAP: RFC 0009 aprobado como direccion (borrador -> aprobado)`
 1. `RFC 0009-prep: aislamiento del backend por plataforma sin cambio de salida`
