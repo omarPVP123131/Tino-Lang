@@ -141,8 +141,7 @@ y red pendiente de la decisión de modelo de bloqueo.
 Paso 1 (preparación) hecho: el trait `Backend` y LinuxX8664
 viven en `crates/tino-codegen/src/backend.rs` (constantes de
 layout, emisor `Asm` y primitivas, `wrap_elf`, arranque y
-salida); la salida es byte a byte la misma (suite 404/702 y
-oráculo 89/89 verdes),
+salida); la salida es byte a byte la misma (suite 405/702 y
 oráculo 89/89 verdes). El no-determinismo de salida de
 T-0039 quedó corregido en el mismo ciclo.
 
